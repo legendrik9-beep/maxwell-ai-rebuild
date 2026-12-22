@@ -111,10 +111,10 @@ Jeder `Q4_S`-Tensor besteht aus zwei aufeinanderfolgenden, jeweils **256-Byte-al
 | `model.norm` (`final_norm`) | 1 | **FP32** | FP32 | Direkt vor LM-Head |
 | `q_proj`, `k_proj`, `v_proj`, `o_proj` | 112 | **Q4_S** (FP32-Scale) | FP32 | Bandbreiten-dominant |
 | `gate_proj`, `up_proj`, `down_proj` | 84 | **Q4_S** (FP32-Scale) | FP32 | Bandbreiten-dominant |
-| `embed_tokens` (`[151936, H]`) | 1 | **Q4_S** (FP32-Scale) | FP32 | Spart ~486 MB (0.6B) bzw. ~972 MB (1.7B) ggü. FP32 |
+| `embed_tokens` (`[151936, H]`) | 1 | **Q8_S** (Default-Export, FP32-Scale); `Q4_S` optional für Benchmarks | FP32 | Bessere Top-1-/Greedy-Stabilität (`+74 MiB` bei 0.6B, `+148 MiB` bei 1.7B) |
 | `lm_head` | 0 (Alias) | — | — | Bei `MXW_FLAG_TIE_WORD_EMBEDDINGS == 1` nicht doppelt gespeichert; zeigt auf `embed_tokens` |
 
-> **Option für Stufe B (Qualitäts-Fallback):** Falls `embed_tokens`/`lm_head` in `Q4_S` im Test zu starkem Top-1-Drift führt, ist `MXW_DTYPE_Q8_S` (9,0 bpw) bereits im Format vorgesehen (Mehrbedarf 0.6B: +77,8 MB; 1.7B: +155,6 MB — auch bei 1.7B bliebe das Gesamt-VRAM bei ~1.475 MB < 1.850 MB).
+> **Standard-Export (nach Phase-3-Review):** `tools/export_mxw.py` exportiert im `q4_s`-Modus standardmäßig alle Layer-Linears als `MXW_DTYPE_Q4_S` und `embed_tokens`/`lm_head` als `MXW_DTYPE_Q8_S` (`429,69 MiB` bei 0.6B; `~1.174 MiB` Gewichte / `~1.406 MiB` Total-Arena inkl. 4k INT8-KV bei 1.7B). `include/mxw_format.h` bleibt unverändert. `--embed-dtype q4_s` steht für Vergleichs-Benchmarks weiter zur Verfügung.
 
 ---
 

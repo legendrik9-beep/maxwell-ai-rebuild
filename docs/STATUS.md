@@ -1,7 +1,7 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Phase 1 abgeschlossen – bereit für Phase 2 (Agent-DataRef)**
+- **Phase 2 & 3 (Stufe A & B) abgeschlossen – bereit für Supervisor-Review & Phase 4 (Agent-CUDA)**
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
 - **Letzte Aktualisierung:** 2026-12-22
 
@@ -13,11 +13,29 @@
 - **NVIDIA-Treiber:** `580.196.07` (`nvidia-headless-580`, proprietär), **Idle-VRAM: `2 MiB / 2048 MiB`** (headless)
 - **CUDA Toolkit:** `12.8.93` (`/usr/local/cuda-12.8`, Symlink `/usr/local/cuda`, `/etc/profile.d/cuda.sh`)
 - **Build-Toolchain:** `gcc` 13.3.0, `cmake` 3.28.3
+- **Python-Venv (`artifacts/venv`):** `numpy 2.5.5`, `safetensors 0.8.0`, `torch 2.16.0+cpu` (läuft stabil ohne AVX2/FMA/BMI2)
 
 ## Gate-1-Ergebnisse (Kurzfassung)
 - **Netto-DDR3-Bandbreite (`tests/bench_bandwidth.cu`):** `25.99 – 26.07 GB/s` (~90,2–90,5 % von 28,8 GB/s brutto)
 - **`llama.cpp` Baseline (`Qwen3-0.6B-Q4_K_M`):** `pp128 = 328.65 tok/s`, `pp512 = 433.07 tok/s`, `tg128 = 33.96 tok/s`, Peak VRAM `785 MiB`
 - **`llama.cpp` Baseline (`Qwen3-1.7B-Q4_K_M`):** `pp128 = 122.27 tok/s`, `pp512 = 171.01 tok/s`, `tg128 = 15.53 tok/s`, Peak VRAM `1499 MiB`
+
+## Phase-2/3-Ergebnisse (Agent-DataRef, `Qwen3-0.6B`, Prompt `"The capital of France is"`)
+- **Standard-Exportformat für `Agent-CUDA` (ab Phase 3):**
+  - Alle Layer-Linears: `MXW_DTYPE_Q4_S` (`gemv_q4_f32`)
+  - `embed_tokens` / `lm_head` (tied): `MXW_DTYPE_Q8_S` (`gemv_q8_f32`)
+  - Größen: `429,69 MiB` bei `Qwen3-0.6B`; `~1.174 MiB` Gewichte / `~1.406 MiB` Total-Arena inkl. 4k INT8-KV bei `Qwen3-1.7B`.
+  - `include/mxw_format.h` bleibt unverändert eingefroren.
+- **`.mxw`-Export (`tools/export_mxw.py`):**
+  - `artifacts/qwen3-0.6b.mxw` (Default: `q4_s` + `embed=q8_s`): `450,563,840 B` (`429.69 MiB`, 310 Tensoren, 256B-aligned)
+  - `artifacts/qwen3-0.6b-fp32.mxw` (`FP32`): `2,384,219,904 B` (`2,273.77 MiB`, 310 Tensoren)
+- **CPU-Referenz (`tests/test_cpu_ref` vs. `artifacts/golden_qwen3-0.6b.bin`):**
+  - **Tokenizer:** `MATCH` (`[785, 6722, 315, 9625, 374]`)
+  - **`FP32` + `FP32 KV`:** `global_max_abs_err = 0.000177`, `top1_match = 5/5` (pos 4 = `' Paris'`)
+  - **`FP32` + `INT8 KV`:** `global_max_abs_err = 1.751351`, `top1_match = 5/5` (pos 4 = `' Paris'`)
+  - **`Q4_S (embed=Q8_S)` + `FP32 KV`:** `global_max_abs_err = 13.706863`, `top1_match = 4/5` (pos 4 = `' Paris' [MATCH]`)
+  - **`Q4_S (embed=Q8_S)` + `INT8 KV`:** `global_max_abs_err = 13.704526`, `top1_match = 4/5` (pos 4 = `' Paris' [MATCH]`, Greedy: `"The capital of France is Paris. What is the capital of France in the year 2023"`)
+- **Hinweis für Phase 5:** Optionaler Qualitätshebel für langen Kontext: INT8-KV-Blockgröße 32 statt 128 (+21 MiB VRAM bei 4k, rein Runtime-seitig).
 
 ## Meilensteine
 - [x] Verzeichnisstruktur & `.gitignore` angelegt
@@ -26,4 +44,6 @@
 - [x] Gate 1: R580 (`580.196.07`) + CUDA `12.8` installiert, Headless-VRAM `2 MiB` (< 20 MB) verifiziert
 - [x] Gate 1: `tests/bench_bandwidth.cu` gemessen (`~26.0 GB/s`)
 - [x] Gate 1: `llama.cpp` Baseline (`Qwen3-0.6B`, `Qwen3-1.7B` Q4_K_M) gemessen
+- [x] Phase 2 (Stufe A): `docs/SPEC_MXW.md`, `include/mxw_format.h` (eingefroren), `include/engine.h` freigegeben & committed (`70df5f3`)
+- [x] Phase 2/3 (Stufe B): `tools/export_mxw.py`, `tools/dump_golden.py`, C++-Tokenizer, `.mxw`-Loader, C++17-CPU-Referenz & `tests/test_cpu_ref.cpp`
 - [x] `docs/BENCHMARKS.md` und `docs/STATUS.md` aktualisiert
