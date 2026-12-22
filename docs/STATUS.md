@@ -1,7 +1,7 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Phase 5C abgeschlossen (`gemm_q4_f32` Custom Tiled Q4_S-GEMM & Chunked Prefill mit Batched Causal GQA-2:1 Attention, verifiziert auf `Qwen3-0.6B` & `Qwen3-1.7B` @ `INT8`-KV)**
+- **Projekt v1 abgeschlossen (Phase 0–6)** (`gemm_q4_f32` Chunked Prefill, `INT8`-KV Split-K Flash-Decoding, `mxw_chat` CLI/REPL, reproduzierbare End-Benchmarks & Clean-Build verifiziert)
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
 - **Letzte Aktualisierung:** 2026-12-22
 
@@ -53,3 +53,4 @@
 - [x] Phase 5A: `KvCacheDtype::INT8` (symmetrisch per-head-per-token + FP32-Scale, `231.0 MiB` @ 4k), GQA-2:1 Split-K Flash-Decoding mit Online-Softmax + Combine-Kernel (Zero Register Spill), `Qwen3-1.7B` exportiert (`1174.34 MiB`) und auf K620 verifiziert: `0.6B` `37/37` Top-1, `32/32` Freilauf, `691 MiB` (`nvidia-smi`), `40.94 tok/s` (`tg128`) / `25.11 tok/s` (4k); `1.7B` `1435 MiB` Peak (`nvidia-smi`, Gate `<= 1760 MiB`), `17.00 tok/s` (`tg128`, `+9.5 %` vs. `llama.cpp` `15.53 tok/s`) / `13.48 tok/s` (4k), `pos=4095 finite=OK`
 - [x] Phase 5B: `src/cli/main.cpp` + CMake-Target `mxw_chat` (Qwen3-ChatML mit Special-Token-IDs aus `MxwHeader`, `--no-think`, Multi-Turn-KV-Reuse per Delta-Prefill, UTF-8-Streaming-Puffer, `--stats`, REPL-Befehle `/reset`, `/stats`, `/quit`/`/exit`). Verifiziert auf K620 mit `Qwen3-1.7B` (`--kv int8`, Arena `1406.16 MiB`): Thinking `29.07 tok/s` Prefill / `16.74 tok/s` Decode, Non-Thinking `28.18 tok/s` Prefill / `16.88 tok/s` Decode, 2-Turn-REPL inkl. Emoji (`🌸`) + `/reset` (`ctx: 93 -> 160 -> 0/4096`)
 - [x] Phase 5C: Custom Tiled `gemm_q4_f32` (`sm_50`, kein cuBLAS, `BM=128/BN=64/BK=32` mit Software-Prefetch + `64×32` Small-N-Pfad, `0 B` Spill, bis `498.04 GFLOP/s`), Batched Prefill-Helper + 2-Token-GQA-2:1 Online-Softmax Causal Attention, Arena-Aliasing (`+4.06 MiB` 0.6B / `+8.06 MiB` 1.7B). Verifiziert auf K620 (`3× RESULT: PASS`, inkl. Rand-Kacheln & Multi-Turn `13+135@13` auf 0.6B & 1.7B): `0.6B` `pp128=439.57` / `pp512=354.80` / `tg128=40.96 tok/s`, Peak `695 MiB`; `1.7B` `pp128=156.88` / `pp512=145.69` / `tg128=16.94 tok/s`, Peak `1443 MiB` (`nvidia-smi`, Hard Gate `<= 1760 MiB`)
+- [x] Phase 6: Clean-Build-Check (alle Targets `test_cpu_ref`, `test_cuda_kernels`, `test_cuda_engine`, `mxw_chat` ohne Compiler-Warnings, ohne `-mavx2`/`-mfma`/`-mbmi2`), reproduzierbares Benchmark-Skript `scripts/run_benchmarks.sh` ausgeführt (`0.6B`: `pp128=439.17`, `pp512=354.87`, `tg128=41.07`, `2k=30.90`, `4k=25.15 tok/s`, `695 MiB`; `1.7B`: `pp128=156.98`, `pp512=145.47`, `tg128=16.97`, `2k=14.94`, `4k=13.46 tok/s`, `1443 MiB`), `README.md` und `docs/BENCHMARKS.md` finalisiert

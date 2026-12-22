@@ -121,3 +121,13 @@ Occupancy: K≤3072 → 4 Blöcke/SMM (32 Warps); K=6144 (27.648 B Shmem) → 2 
 |---|---:|---:|---:|---:|---:|---|
 | **Qwen3-0.6B** | **`439.57`** / `439.79 tok/s` | `354.80` / `354.99 tok/s` | **`40.96 tok/s`** | `30.87` / `25.12 tok/s` (`4095 OK`) | **`695 MiB`** / `665.6 MiB` (Akt. `4.89 MiB`) | `328.65` / `433.07` / `33.96 tok/s`, `785 MiB` |
 | **Qwen3-1.7B** | **`156.88`** / `157.04 tok/s` | `145.69` / `145.80 tok/s` | **`16.94 tok/s`** | `14.93` / `13.44 tok/s` (`4095 OK`) | **`1443 MiB`** / `1416.2 MiB` (Akt. `8.91 MiB`) | `122.27` / `171.01` / `15.53 tok/s`, `1499 MiB` |
+
+## 8. Reproduzierter End-Benchmark (Phase 6, `scripts/run_benchmarks.sh`)
+Reproduzierter End-to-End-Lauf nach Clean-Build (`./scripts/run_benchmarks.sh`, `test_cuda_engine --no-cpu --skip-f6`, `INT8 KV`, `max_seq=4096`, `chunk=128`, Idle-VRAM `2 MiB`):
+
+| Modell | Engine / Quant | `pp128` (tok/s) | `pp512` (tok/s) | `tg128` (tok/s) | `2k` / `4k` Decode (tok/s) | Peak VRAM (`nvidia-smi` / Delta) |
+|---|---|---:|---:|---:|---:|---:|
+| **Qwen3-0.6B** | `maxwell-llm` (`Q4_S`+`Q8_S`, `INT8 KV`) | **`439.17`** (`+33.6%`) | `354.87` (`-18.1%`) | **`41.07`** (`+20.9%`) | `30.90` / `25.15` | **`695 MiB`** (`-11.5%`) / `667.6 MiB` |
+| **Qwen3-0.6B** | `llama.cpp` (`Q4_K_M`, `-ngl 99 -t 4`) | `328.65` | `433.07` | `33.96` | n/a | `785 MiB` |
+| **Qwen3-1.7B** | `maxwell-llm` (`Q4_S`+`Q8_S`, `INT8 KV`) | **`156.98`** (`+28.4%`) | `145.47` (`-14.9%`) | **`16.97`** (`+9.3%`) | `14.94` / `13.46` | **`1443 MiB`** (`-3.7%`) / `1416.2 MiB` |
+| **Qwen3-1.7B** | `llama.cpp` (`Q4_K_M`, `-ngl 99 -t 4`) | `122.27` | `171.01` | `15.53` | n/a | `1499 MiB` |
