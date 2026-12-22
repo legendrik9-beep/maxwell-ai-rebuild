@@ -58,3 +58,30 @@ Occupancy: K≤3072 → 4 Blöcke/SMM (32 Warps); K=6144 (27.648 B Shmem) → 2 
 | Decode-Speed (128 Tokens, Greedy, 4B D2H/Token) | **`41.30 tok/s`** (`24.21 ms/Token`) | `llama.cpp` `tg128`: `33.96 tok/s` |
 | Peak-VRAM (`cudaMemGetInfo` Delta) | `1326.4 MiB` | Arena: `429.7` Gew. + `896.0` FP32-KV + `0.70` Akt. MiB |
 | Peak-VRAM (`nvidia-smi`) | `1355 MiB` | vor Laden: `29 MiB` |
+
+## 6. CUDA-Engine Phase 5A (`INT8 KV`, Split-K GQA 2:1, `max_seq_len=4096`, `tests/test_cuda_engine.cpp`)
+`nvcc -O3 -arch=sm_50`, symmetrischer per-head-per-token INT8-KV-Cache (`231.0 MiB` @ 4k), GQA-2:1 Split-K Flash-Decoding mit Online-Softmax + Combine-Kernel (`regs=40`, `static_smem=4160 B`, `local(spill)=0 B`). Isolierter Split-K-Unit-Test (`len = 1, 37, 256, 257, 300, 1024, 4096`): alle `OK` (`rel <= 2.235e-08` @ `300`, `<= 9.313e-09` @ `4096`).
+
+### 6.1 `Qwen3-0.6B` (`artifacts/qwen3-0.6b.mxw`, `429.69 MiB`)
+| Metrik | Wert | Referenz / Hinweis |
+|---|---:|---|
+| Logit `max_abs_err` vs. CPU (`INT8 KV`) | `5.2738e-01` | `max_rel_err = 2.468e-02`, `mean_rel = 1.249e-02` |
+| Teacher-forced Top-1 Match (`INT8 KV`) | `37/37` | 5 Prompt + 32 Greedy-Schritte |
+| Freilauf (CUDA `prefill` + Greedy vs. CPU) | `32/32` | Text 100 % identisch |
+| Regression `FP32 KV` (5 Prompt-Tokens) | `5/5` Top-1 | `max_rel = 5.114e-06` |
+| Sampling (64 Ziehungen, `T=0.8`, `top_k=40`, `top_p=0.9`) | `0` außerhalb Top-40 | 24 distinct; `fixed-seed=42`: 30 distinct |
+| Decode-Speed kurz (`tg128`, `pos 5..132`) | **`40.94 tok/s`** (`24.43 ms/Token`) | `llama.cpp` `tg128`: `33.96 tok/s` |
+| Decode-Speed 2k (`64 tok @ pos 2049..2112`) | `30.86 tok/s` (`32.41 ms/Token`) | |
+| Decode-Speed 4k (`64 tok @ pos 4001..4064`) | `25.11 tok/s` (`39.82 ms/Token`) | `pos=4095 finite=OK` |
+| Peak-VRAM (`cudaMemGetInfo` Delta) | `661.5 MiB` | Arena: `429.7` Gew. + `231.0` KV + `0.82` Akt. MiB |
+| Peak-VRAM (`nvidia-smi`) | `691 MiB` | vor Laden: `29 MiB` (`llama.cpp`: `785 MiB`) |
+
+### 6.2 `Qwen3-1.7B` (`artifacts/qwen3-1.7b.mxw`, `1174.34 MiB`, `310` Tensoren)
+| Metrik | Wert | Referenz / Hard Gate |
+|---|---:|---|
+| Decode-Speed kurz (`tg128`, `pos 5..132`) | **`17.00 tok/s`** (`58.82 ms/Token`) | `llama.cpp` `tg128`: `15.53 tok/s` (`+9.5 %`) |
+| Decode-Speed 2k (`64 tok @ pos 2049..2112`) | `14.97 tok/s` (`66.82 ms/Token`) | |
+| Decode-Speed 4k (`64 tok @ pos 4001..4064`) | `13.48 tok/s` (`74.20 ms/Token`) | `pos=4095 finite=OK` |
+| Sampling (64 Ziehungen, `T=0.8`, `top_k=40`, `top_p=0.9`) | `0` außerhalb Top-40 | 25 distinct; `fixed-seed=42`: 29 distinct |
+| Peak-VRAM (`cudaMemGetInfo` Delta) | `1408.2 MiB` | nach Load: `1406.2 MiB` (Arena: `1174.3` Gew. + `231.0` KV + `0.84` Akt. MiB) |
+| Peak-VRAM (`nvidia-smi`) | **`1435 MiB`** | vor Laden: `27 MiB`; Hard Gate `<= 1760 MiB` (`llama.cpp`: `1499 MiB`) |

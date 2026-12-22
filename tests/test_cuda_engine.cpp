@@ -1,4 +1,5 @@
-// Stage B2 verification: CUDA engine (FP32 KV) vs CPU reference on artifacts/qwen3-0.6b.mxw.
+// Phase 5A verification: CUDA engine (INT8 KV + FP32 KV regression, Split-K GQA 2:1, 4k stability)
+// vs CPU reference on artifacts/qwen3-0.6b.mxw (and optional --no-cpu mode for qwen3-1.7b.mxw).
 #include "engine.h"
 #include "tokenizer.h"
 #include "../src/cuda/kernels.cuh"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <string>
@@ -78,95 +80,251 @@ static bool bench_f6() {
     return ok;
 }
 
-int main(int argc, char** argv) {
-    const std::string mxw = argc > 1 ? argv[1] : "artifacts/qwen3-0.6b.mxw";
-    const std::string model_dir = argc > 2 ? argv[2] : "artifacts/qwen3-0.6b";
-    const bool f6_ok = bench_f6();
+static bool check_logits_finite(const std::vector<float>& lg) {
+    for (float v : lg) if (!std::isfinite(v)) return false;
+    return true;
+}
 
-    mxw::EngineConfig cfg; cfg.max_seq_len = 4096; cfg.kv_dtype = mxw::KvCacheDtype::FP32;
-    std::string err;
-    {
-        // (a) load() must reject KvCacheDtype::INT8 in Stage B2
-        mxw::EngineConfig icfg = cfg; icfg.kv_dtype = mxw::KvCacheDtype::INT8;
-        auto tmp = mxw::create_cuda_engine();
-        std::string ierr;
-        const bool rejected = !tmp->load(mxw, icfg, &ierr);
-        printf("[reject] INT8 KV load rejected: %s (%s)\n", rejected ? "OK" : "FAIL", ierr.c_str());
-        if (!rejected) return 1;
+// Isolated Split-K GQA 2:1 attention test (verifies num_splits = 1, 3, 6, 12 + combine against CPU ref)
+static bool test_attention_splitk() {
+    using namespace mxw_cuda;
+    const int nH = 16, nKV = 8, D = 128, max_seq = 4096;
+    const int lens[] = {1, 37, 256, 257, 300, 1024, 4096};
+    std::vector<float> hq(nH * D), hk((size_t)nKV * max_seq * D), hv((size_t)nKV * max_seq * D);
+    std::vector<int8_t> hki((size_t)nKV * max_seq * D), hvi((size_t)nKV * max_seq * D);
+    std::vector<float> hks((size_t)nKV * max_seq), hvs((size_t)nKV * max_seq);
+    srand(123);
+    auto rnd = []() { return (rand() % 2001 - 1000) / 1000.f; };
+    for (auto& v : hq) v = rnd();
+    for (int kvh = 0; kvh < nKV; ++kvh) {
+        for (int t = 0; t < max_seq; ++t) {
+            const size_t slot = (size_t)kvh * max_seq + t;
+            float kmax = 0.f, vmax = 0.f;
+            for (int d = 0; d < D; ++d) {
+                const float kf = rnd(), vf = rnd();
+                hk[slot * D + d] = kf; hv[slot * D + d] = vf;
+                kmax = std::max(kmax, std::fabs(kf)); vmax = std::max(vmax, std::fabs(vf));
+            }
+            const float ks = kmax / 127.f, vs = vmax / 127.f;
+            hks[slot] = ks; hvs[slot] = vs;
+            const float iks = ks > 0.f ? 1.f / ks : 0.f, ivs = vs > 0.f ? 1.f / vs : 0.f;
+            for (int d = 0; d < D; ++d) {
+                hki[slot * D + d] = (int8_t)std::max(-127, std::min(127, (int)std::rint(hk[slot * D + d] * iks)));
+                hvi[slot * D + d] = (int8_t)std::max(-127, std::min(127, (int)std::rint(hv[slot * D + d] * ivs)));
+            }
+        }
     }
-    auto cpu = mxw::create_cpu_engine();
-    if (!cpu->load(mxw, cfg, &err)) { std::cerr << "CPU load: " << err << "\n"; return 1; }
-    const size_t v0 = vram_used(); const long smi0 = smi_used_mib();
+    float *dq, *dk, *dv, *dks, *dvs, *dout, *dpo, *dpm, *dpl;
+    int8_t *dki, *dvi;
+    const size_t part_n = (size_t)nH * kAttnMaxSplits;
+    TCK(cudaMalloc(&dq, hq.size() * 4));
+    TCK(cudaMalloc(&dk, hk.size() * 4)); TCK(cudaMalloc(&dv, hv.size() * 4));
+    TCK(cudaMalloc(&dki, hki.size()));   TCK(cudaMalloc(&dvi, hvi.size()));
+    TCK(cudaMalloc(&dks, hks.size() * 4)); TCK(cudaMalloc(&dvs, hvs.size() * 4));
+    TCK(cudaMalloc(&dout, nH * D * 4));
+    TCK(cudaMalloc(&dpo, part_n * D * 4)); TCK(cudaMalloc(&dpm, part_n * 4)); TCK(cudaMalloc(&dpl, part_n * 4));
+    TCK(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
+    TCK(cudaMemcpy(dk, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice));
+    TCK(cudaMemcpy(dv, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice));
+    TCK(cudaMemcpy(dki, hki.data(), hki.size(), cudaMemcpyHostToDevice));
+    TCK(cudaMemcpy(dvi, hvi.data(), hvi.size(), cudaMemcpyHostToDevice));
+    TCK(cudaMemcpy(dks, hks.data(), hks.size() * 4, cudaMemcpyHostToDevice));
+    TCK(cudaMemcpy(dvs, hvs.data(), hvs.size() * 4, cudaMemcpyHostToDevice));
+
+    bool all_ok = true;
+    const float inv_sd = 1.f / std::sqrt((float)D);
+    std::vector<float> got(nH * D), ref(nH * D);
+    for (int len : lens) {
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool is_i8 = (mode == 1);
+            if (is_i8) TCK(attention_decode_i8(dq, dki, dks, dvi, dvs, dout, dpo, dpm, dpl, len, max_seq, nH, nKV, 0));
+            else       TCK(attention_decode(dq, dk, dv, dout, dpo, dpm, dpl, len, max_seq, nH, nKV, 0));
+            TCK(cudaDeviceSynchronize());
+            TCK(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost));
+            // CPU exact reference
+            for (int h = 0; h < nH; ++h) {
+                const int kvh = h / (nH / nKV);
+                std::vector<double> sc(len);
+                double mx = -1e300;
+                for (int t = 0; t < len; ++t) {
+                    const size_t slot = (size_t)kvh * max_seq + t;
+                    double dot = 0.0;
+                    if (is_i8) {
+                        for (int d = 0; d < D; ++d) dot += (double)hq[h * D + d] * (double)hki[slot * D + d];
+                        dot *= (double)hks[slot];
+                    } else {
+                        for (int d = 0; d < D; ++d) dot += (double)hq[h * D + d] * (double)hk[slot * D + d];
+                    }
+                    sc[t] = dot * (double)inv_sd;
+                    mx = std::max(mx, sc[t]);
+                }
+                double sum = 0.0;
+                for (int t = 0; t < len; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int t = 0; t < len; ++t) {
+                        const size_t slot = (size_t)kvh * max_seq + t;
+                        const double v = is_i8 ? ((double)hvi[slot * D + d] * (double)hvs[slot]) : (double)hv[slot * D + d];
+                        acc += sc[t] * v;
+                    }
+                    ref[h * D + d] = (float)(acc / sum);
+                }
+            }
+            double ma = 0.0, mr = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                ma = std::max(ma, (double)std::fabs(got[i] - ref[i]));
+                mr = std::max(mr, (double)std::fabs(ref[i]));
+            }
+            const double rel = ma / std::max(1.0, mr);
+            const bool ok = (rel < 1e-5);
+            all_ok = all_ok && ok;
+            if (!ok || len == 4096 || len == 300)
+                printf("  [attn split-k %s len=%4d] max_abs=%.3e rel=%.3e [%s]\n",
+                       is_i8 ? "INT8" : "FP32", len, ma, rel, ok ? "OK" : "FAIL");
+        }
+    }
+    TCK(cudaFree(dq)); TCK(cudaFree(dk)); TCK(cudaFree(dv)); TCK(cudaFree(dki)); TCK(cudaFree(dvi));
+    TCK(cudaFree(dks)); TCK(cudaFree(dvs)); TCK(cudaFree(dout)); TCK(cudaFree(dpo)); TCK(cudaFree(dpm)); TCK(cudaFree(dpl));
+    return all_ok;
+}
+
+int main(int argc, char** argv) {
+    std::string mxw = "artifacts/qwen3-0.6b.mxw";
+    std::string model_dir = "artifacts/qwen3-0.6b";
+    bool no_cpu = false;
+    bool skip_f6 = false;
+    bool skip_4k = false;
+    int gen_tokens = 32;
+    int pos_arg = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-cpu") == 0) { no_cpu = true; }
+        else if (std::strcmp(argv[i], "--skip-f6") == 0) { skip_f6 = true; }
+        else if (std::strcmp(argv[i], "--skip-4k") == 0) { skip_4k = true; }
+        else if (std::strcmp(argv[i], "--gen") == 0 && i + 1 < argc) { gen_tokens = std::atoi(argv[++i]); }
+        else if (pos_arg == 0) { mxw = argv[i]; ++pos_arg; }
+        else if (pos_arg == 1) { model_dir = argv[i]; ++pos_arg; }
+    }
+
+    const bool f6_ok = skip_f6 ? true : bench_f6();
+    const bool attn_ok = skip_f6 ? true : test_attention_splitk();
+
+    mxw::EngineConfig cfg;
+    cfg.max_seq_len = 4096;
+    cfg.kv_dtype = mxw::KvCacheDtype::INT8;
+    std::string err;
+
+    std::unique_ptr<mxw::InferenceEngine> cpu;
+    if (!no_cpu) {
+        cpu = mxw::create_cpu_engine();
+        if (!cpu->load(mxw, cfg, &err)) { std::cerr << "CPU load (INT8 KV): " << err << "\n"; return 1; }
+    }
+
+    const size_t v0 = vram_used();
+    const long smi0 = smi_used_mib();
     auto gpu = mxw::create_cuda_engine();
-    if (!gpu->load(mxw, cfg, &err)) { std::cerr << "CUDA load: " << err << "\n"; return 1; }
+    if (!gpu->load(mxw, cfg, &err)) { std::cerr << "CUDA load (INT8 KV): " << err << "\n"; return 1; }
     const size_t v1 = vram_used();
     auto mu = gpu->memory_usage();
-    printf("\n[VRAM] after load: cudaMemGetInfo delta=%.1f MiB (arena: weights %.1f + KV %.1f + act %.2f MiB), nvidia-smi=%ld MiB (before %ld)\n",
-           (v1 - v0) / 1048576.0, mu.weights_bytes / 1048576.0, mu.kv_cache_bytes / 1048576.0, mu.activations_bytes / 1048576.0, smi_used_mib(), smi0);
+    printf("\n[VRAM] INT8 KV after load: cudaMemGetInfo delta=%.1f MiB (arena: weights %.1f + KV %.1f + act %.2f MiB), nvidia-smi=%ld MiB (before %ld)\n",
+           (v1 - v0) / 1048576.0, mu.weights_bytes / 1048576.0, mu.kv_cache_bytes / 1048576.0,
+           mu.activations_bytes / 1048576.0, smi_used_mib(), smi0);
 
-    mxw::Tokenizer tok; std::string terr;
+    mxw::Tokenizer tok;
+    std::string terr;
     const bool have_tok = tok.load(model_dir, &terr);
     std::vector<uint32_t> prompt = {785, 6722, 315, 9625, 374};
-    if (have_tok) { auto e = tok.encode("The capital of France is"); printf("[tok] encode %s\n", e == prompt ? "MATCH" : "MISMATCH"); if (e != prompt) prompt = e; }
+    if (have_tok) {
+        auto e = tok.encode("The capital of France is");
+        printf("[tok] encode %s\n", e == prompt ? "MATCH" : "MISMATCH");
+        if (e != prompt) prompt = e;
+    }
 
     const int V = (int)gpu->model_config().vocab_size;
     std::vector<float> lc(V), lg(V);
-    const int NG = 32;
-    int steps = 0, top1 = 0; double max_abs = 0, max_rel = 0, sum_rel = 0;
-    std::vector<uint32_t> seq = prompt, cpu_gen;
+    const int NG = gen_tokens;
+    int steps = 0, top1 = 0;
+    double max_abs = 0, max_rel = 0, sum_rel = 0;
+    std::vector<uint32_t> cpu_gen;
     mxw::SamplingParams greedy;
-    uint32_t cur = 0;
-    const int total = (int)prompt.size() + NG;
-    printf("\n[verify] teacher-forced (CPU token fed to both): %zu prompt + %d greedy steps\n", prompt.size(), NG);
-    for (int i = 0; i < total; ++i) {
-        uint32_t t = i < (int)prompt.size() ? prompt[i] : cur;
-        if (!cpu->forward_token(t, i, true, &err) || !gpu->forward_token(t, i, true, &err)) { std::cerr << "forward: " << err << "\n"; return 1; }
-        if (!cpu->copy_logits(lc.data(), V) || !gpu->copy_logits(lg.data(), V)) { std::cerr << "copy_logits failed\n"; return 1; }
-        double ma = 0, mref = 0;
-        for (int k = 0; k < V; ++k) { ma = std::max(ma, (double)std::fabs(lc[k] - lg[k])); mref = std::max(mref, (double)std::fabs(lc[k])); }
-        const double rel = ma / mref;
-        const uint32_t ct = cpu->sample_next_token(greedy), gt = gpu->sample_next_token(greedy);
-        const bool m = (ct == gt) && (gt == argmax(lg));
-        ++steps; top1 += m; max_abs = std::max(max_abs, ma); max_rel = std::max(max_rel, rel); sum_rel += rel;
-        if (i < 5 || i % 8 == 0 || !m) printf("  pos %2d: max_abs=%.4e rel=%.3e cpu_top1=%u gpu_top1=%u %s\n", i, ma, rel, ct, gt, m ? "OK" : "MISMATCH");
-        cur = ct; if (i >= (int)prompt.size() - 1) { cpu_gen.push_back(ct); }
+    bool verify_ok = true;
+    int same = NG;
+
+    if (!no_cpu) {
+        uint32_t cur = 0;
+        const int total = (int)prompt.size() + NG;
+        printf("\n[verify INT8 KV] teacher-forced (CPU token fed to both): %zu prompt + %d greedy steps\n", prompt.size(), NG);
+        for (int i = 0; i < total; ++i) {
+            uint32_t t = i < (int)prompt.size() ? prompt[i] : cur;
+            if (!cpu->forward_token(t, i, true, &err) || !gpu->forward_token(t, i, true, &err)) {
+                std::cerr << "forward: " << err << "\n"; return 1;
+            }
+            if (!cpu->copy_logits(lc.data(), V) || !gpu->copy_logits(lg.data(), V)) {
+                std::cerr << "copy_logits failed\n"; return 1;
+            }
+            double ma = 0, mref = 0;
+            for (int k = 0; k < V; ++k) {
+                ma = std::max(ma, (double)std::fabs(lc[k] - lg[k]));
+                mref = std::max(mref, (double)std::fabs(lc[k]));
+            }
+            const double rel = ma / std::max(1.0, mref);
+            const uint32_t ct = cpu->sample_next_token(greedy), gt = gpu->sample_next_token(greedy);
+            const bool m = (ct == gt) && (gt == argmax(lg));
+            ++steps; top1 += m; max_abs = std::max(max_abs, ma); max_rel = std::max(max_rel, rel); sum_rel += rel;
+            if (i < 5 || i % 8 == 0 || !m)
+                printf("  pos %2d: max_abs=%.4e rel=%.3e cpu_top1=%u gpu_top1=%u %s\n", i, ma, rel, ct, gt, m ? "OK" : "MISMATCH");
+            cur = ct;
+            if (i >= (int)prompt.size() - 1) cpu_gen.push_back(ct);
+        }
+        printf("[verify INT8 KV] max_abs_err=%.4e  max_rel_err(max|d|/max|ref|)=%.3e  mean_rel=%.3e  top1_match=%d/%d\n",
+               max_abs, max_rel, sum_rel / steps, top1, steps);
+        if (have_tok)
+            printf("[text] CPU greedy (INT8 KV): \"The capital of France is%s\"\n",
+                   tok.decode(std::vector<uint32_t>(cpu_gen.begin(), cpu_gen.end() - 1)).c_str());
+        verify_ok = (top1 == steps) && (max_rel < 5e-2);
     }
-    printf("[verify] max_abs_err=%.4e  max_rel_err(max|d|/max|ref|)=%.3e  mean_rel=%.3e  top1_match=%d/%d\n", max_abs, max_rel, sum_rel / steps, top1, steps);
-    if (have_tok) printf("[text] CPU greedy: \"The capital of France is%s\"\n", tok.decode(std::vector<uint32_t>(cpu_gen.begin(), cpu_gen.end() - 1)).c_str());
 
     // free-run on CUDA only: prefill() (compute_logits=false for intermediates) + own greedy
     gpu->reset_kv_cache();
     if (!gpu->prefill(prompt.data(), prompt.size(), 0, &err)) { std::cerr << err << "\n"; return 1; }
-    std::vector<uint32_t> gen; uint32_t t = gpu->sample_next_token(greedy);
-    int same = 0;
+    std::vector<uint32_t> gen;
+    uint32_t t = gpu->sample_next_token(greedy);
+    same = 0;
     for (int i = 0; i < NG; ++i) {
-        gen.push_back(t); if (t == cpu_gen[i]) ++same;
-        if (!gpu->forward_token(t, (uint32_t)prompt.size() + i, true, &err)) return 1;
-        t = gpu->sample_next_token(greedy);
+        gen.push_back(t);
+        if (!no_cpu && i < (int)cpu_gen.size() && t == cpu_gen[i]) ++same;
+        if (i + 1 < NG) {
+            if (!gpu->forward_token(t, (uint32_t)prompt.size() + i, true, &err)) { std::cerr << err << "\n"; return 1; }
+            t = gpu->sample_next_token(greedy);
+        }
     }
-    printf("[free-run] CUDA own-greedy vs CPU greedy tokens identical: %d/%d\n", same, NG);
-    if (have_tok) printf("[text] CUDA greedy: \"The capital of France is%s\"\n", tok.decode(gen).c_str());
+    if (!no_cpu) printf("[free-run INT8 KV] CUDA own-greedy vs CPU greedy tokens identical: %d/%d\n", same, NG);
+    if (have_tok) printf("[text] CUDA greedy (%d tok, INT8 KV): \"The capital of France is%s\"\n", NG, tok.decode(gen).c_str());
 
     // sampling sanity: top-k=40, top-p=0.9, T=0.8 -> token must lie in top-40 of the logits
-    if (!gpu->forward_token(prompt[0], 0, true, &err) || !gpu->copy_logits(lg.data(), V)) { std::cerr << "sampling forward/copy: " << err << "\n"; return 1; }
-    std::vector<int> idx(V); for (int k = 0; k < V; ++k) idx[k] = k;
-    std::partial_sort(idx.begin(), idx.begin() + 40, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    std::set<int> top40(idx.begin(), idx.begin() + 40); std::set<uint32_t> seen; int bad = 0;
-    for (int s = 0; s < 64; ++s) {
-        mxw::SamplingParams sp; sp.temperature = 0.8f; sp.top_k = 40; sp.top_p = 0.9f; sp.seed = 1000 + s;
-        uint32_t r = gpu->sample_next_token(sp); seen.insert(r); if (!top40.count((int)r)) ++bad;
+    int bad = 0;
+    bool counter_ok = true;
+    {
+        if (!gpu->forward_token(prompt[0], 0, true, &err) || !gpu->copy_logits(lg.data(), V)) {
+            std::cerr << "sampling forward/copy: " << err << "\n"; return 1;
+        }
+        std::vector<int> idx(V); for (int k = 0; k < V; ++k) idx[k] = k;
+        std::partial_sort(idx.begin(), idx.begin() + 40, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+        std::set<int> top40(idx.begin(), idx.begin() + 40);
+        std::set<uint32_t> seen, fixed_seen;
+        for (int s = 0; s < 64; ++s) {
+            mxw::SamplingParams sp; sp.temperature = 0.8f; sp.top_k = 40; sp.top_p = 0.9f; sp.seed = 1000 + s;
+            uint32_t r = gpu->sample_next_token(sp); seen.insert(r); if (!top40.count((int)r)) ++bad;
+        }
+        for (int s = 0; s < 64; ++s) {
+            mxw::SamplingParams sp; sp.temperature = 1.0f; sp.top_k = 40; sp.top_p = 0.95f; sp.seed = 42;
+            uint32_t r = gpu->sample_next_token(sp); fixed_seen.insert(r); if (!top40.count((int)r)) ++bad;
+        }
+        counter_ok = fixed_seen.size() > 1;
+        printf("[sampling] 64 draws T=0.8 top_k=40 top_p=0.9: %zu distinct, %d outside top-40; fixed-seed=42: %zu distinct [%s]\n",
+               seen.size(), bad, fixed_seen.size(), counter_ok ? "OK" : "FAIL");
     }
-    // (b) fixed seed across multiple calls must progress sample_counter_ and yield distinct tokens
-    std::set<uint32_t> fixed_seen;
-    for (int s = 0; s < 64; ++s) {
-        mxw::SamplingParams sp; sp.temperature = 1.0f; sp.top_k = 40; sp.top_p = 0.95f; sp.seed = 42;
-        uint32_t r = gpu->sample_next_token(sp); fixed_seen.insert(r); if (!top40.count((int)r)) ++bad;
-    }
-    const bool counter_ok = fixed_seen.size() > 1;
-    printf("[sampling] 64 draws T=0.8 top_k=40 top_p=0.9: %zu distinct, %d outside top-40; fixed-seed=42: %zu distinct [%s]\n",
-           seen.size(), bad, fixed_seen.size(), counter_ok ? "OK" : "FAIL");
 
-    // decode speed: 128 tokens (greedy, token id is the only host<->device traffic)
+    // decode speed: 128 tokens (short context, pos = 5..132, greedy, 4B D2H/token)
     gpu->reset_kv_cache();
     if (!gpu->prefill(prompt.data(), prompt.size(), 0, &err)) { std::cerr << "speed prefill: " << err << "\n"; return 1; }
     t = gpu->sample_next_token(greedy);
@@ -175,11 +333,96 @@ int main(int argc, char** argv) {
         if (!gpu->forward_token(t, (uint32_t)prompt.size() + i, true, &err)) { std::cerr << "speed forward: " << err << "\n"; return 1; }
         t = gpu->sample_next_token(greedy);
     }
-    const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
-    printf("[speed] decode 128 tokens: %.3f s -> %.2f tok/s (%.2f ms/token)\n", sec, 128 / sec, sec * 1000 / 128);
-    printf("[VRAM] peak: cudaMemGetInfo delta=%.1f MiB, nvidia-smi=%ld MiB (idle before: %ld MiB)\n", (vram_used() - v0) / 1048576.0, smi_used_mib(), smi0);
+    const double sec_short = std::chrono::duration<double>(Clock::now() - t0).count();
+    printf("[speed short] tg128 (pos 5..132, INT8 KV): %.3f s -> %.2f tok/s (%.2f ms/token)\n",
+           sec_short, 128.0 / sec_short, sec_short * 1000.0 / 128.0);
 
-    const bool pass = f6_ok && (top1 == steps) && max_rel < 1e-3 && same >= NG - 2 && bad == 0 && counter_ok;
+    // 4k stability & long-context speed check (pos = 2048 and pos = 4000, up to pos = 4095)
+    bool long_ok = true;
+    if (!skip_4k) {
+        printf("\n[4k check] filling KV cache to pos=2047 and pos=3999 (INT8 KV)...\n");
+        gpu->reset_kv_cache();
+        uint32_t pos = 0;
+        for (; pos < 2048; ++pos) {
+            const uint32_t tok_in = prompt[pos % prompt.size()];
+            if (!gpu->forward_token(tok_in, pos, false, &err)) { std::cerr << "4k fill2k: " << err << "\n"; return 1; }
+        }
+        // Measure 64 decode tokens at pos = 2048..2111
+        if (!gpu->forward_token(prompt[0], pos++, true, &err)) { std::cerr << "4k 2k step: " << err << "\n"; return 1; }
+        if (!gpu->copy_logits(lg.data(), V) || !check_logits_finite(lg)) {
+            std::cerr << "NaN/Inf at pos=2048!\n"; long_ok = false;
+        }
+        t = gpu->sample_next_token(greedy);
+        const auto t2k = Clock::now();
+        for (int i = 0; i < 64; ++i) {
+            if (!gpu->forward_token(t, pos++, true, &err)) { std::cerr << "4k 2k dec: " << err << "\n"; return 1; }
+            t = gpu->sample_next_token(greedy);
+        }
+        const double sec_2k = std::chrono::duration<double>(Clock::now() - t2k).count();
+        printf("[speed 2k]    64 tokens @ pos=2049..2112: %.3f s -> %.2f tok/s (%.2f ms/token)\n",
+               sec_2k, 64.0 / sec_2k, sec_2k * 1000.0 / 64.0);
+
+        for (; pos < 4000; ++pos) {
+            const uint32_t tok_in = prompt[pos % prompt.size()];
+            if (!gpu->forward_token(tok_in, pos, false, &err)) { std::cerr << "4k fill4k: " << err << "\n"; return 1; }
+        }
+        if (!gpu->forward_token(prompt[0], pos++, true, &err)) { std::cerr << "4k 4k step: " << err << "\n"; return 1; }
+        if (!gpu->copy_logits(lg.data(), V) || !check_logits_finite(lg)) {
+            std::cerr << "NaN/Inf at pos=4000!\n"; long_ok = false;
+        }
+        t = gpu->sample_next_token(greedy);
+        const auto t4k = Clock::now();
+        for (int i = 0; i < 64; ++i) {
+            if (!gpu->forward_token(t, pos++, true, &err)) { std::cerr << "4k 4k dec: " << err << "\n"; return 1; }
+            t = gpu->sample_next_token(greedy);
+        }
+        const double sec_4k = std::chrono::duration<double>(Clock::now() - t4k).count();
+        // Also touch the very last valid slot pos = 4095
+        for (; pos < 4095; ++pos) {
+            if (!gpu->forward_token(prompt[pos % prompt.size()], pos, false, &err)) { std::cerr << "4k fill4095: " << err << "\n"; return 1; }
+        }
+        if (!gpu->forward_token(prompt[0], 4095, true, &err) || !gpu->copy_logits(lg.data(), V) || !check_logits_finite(lg)) {
+            std::cerr << "NaN/Inf or error at pos=4095!\n"; long_ok = false;
+        }
+        printf("[speed 4k]    64 tokens @ pos=4001..4064: %.3f s -> %.2f tok/s (%.2f ms/token), pos=4095 finite=%s\n",
+               sec_4k, 64.0 / sec_4k, sec_4k * 1000.0 / 64.0, long_ok ? "OK" : "FAIL");
+    }
+
+    printf("[VRAM] peak (INT8 KV): cudaMemGetInfo delta=%.1f MiB, nvidia-smi=%ld MiB (idle before: %ld MiB)\n",
+           (vram_used() - v0) / 1048576.0, smi_used_mib(), smi0);
+
+    // Quick FP32 KV regression check (only in full 0.6B verification mode)
+    bool fp32_ok = true;
+    if (!no_cpu) {
+        gpu.reset();
+        cpu.reset();
+        mxw::EngineConfig fcfg;
+        fcfg.max_seq_len = 512;
+        fcfg.kv_dtype = mxw::KvCacheDtype::FP32;
+        auto cpu_f = mxw::create_cpu_engine();
+        auto gpu_f = mxw::create_cuda_engine();
+        if (!cpu_f->load(mxw, fcfg, &err) || !gpu_f->load(mxw, fcfg, &err)) {
+            std::cerr << "FP32 KV regression load failed: " << err << "\n";
+            fp32_ok = false;
+        } else {
+            double f_mrel = 0.0;
+            int f_top1 = 0;
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                if (!cpu_f->forward_token(prompt[i], (uint32_t)i, true, &err) ||
+                    !gpu_f->forward_token(prompt[i], (uint32_t)i, true, &err)) { fp32_ok = false; break; }
+                if (!cpu_f->copy_logits(lc.data(), V) || !gpu_f->copy_logits(lg.data(), V)) { fp32_ok = false; break; }
+                double ma = 0, mr = 0;
+                for (int k = 0; k < V; ++k) { ma = std::max(ma, (double)std::fabs(lc[k] - lg[k])); mr = std::max(mr, (double)std::fabs(lc[k])); }
+                f_mrel = std::max(f_mrel, ma / std::max(1.0, mr));
+                if (cpu_f->sample_next_token(greedy) == gpu_f->sample_next_token(greedy)) ++f_top1;
+            }
+            fp32_ok = fp32_ok && (f_top1 == (int)prompt.size()) && (f_mrel < 1e-4);
+            printf("[regression FP32 KV] %zu prompt tokens: max_rel=%.3e top1=%d/%zu [%s]\n",
+                   prompt.size(), f_mrel, f_top1, prompt.size(), fp32_ok ? "OK" : "FAIL");
+        }
+    }
+
+    const bool pass = f6_ok && attn_ok && verify_ok && (no_cpu || same >= NG - 2) && bad == 0 && counter_ok && long_ok && fp32_ok;
     printf("\nRESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 2;
 }

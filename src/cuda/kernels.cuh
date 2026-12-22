@@ -26,13 +26,22 @@ cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st);
 // F1+F2: RMSNorm prolog + fused Q/K/V projection (all Q4_S). out = [q(Mq) | k(Mk) | v(Mk)]
 cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const float* const sc[3], const float* x, const float* norm_w,
                          float* out, int Mq, int Mk, int K, float eps, cudaStream_t st);
-// F3: per-head QK-RMSNorm + RoPE (in place on q/k inside qkv) + KV write at `pos` (FP32 KV).
-// kc/vc are the per-layer bases, layout [nKV][max_seq][D].
+// F3: per-head QK-RMSNorm + RoPE (in place on q/k inside qkv) + KV write at `pos`.
+// kc/vc are the per-layer bases, layout [nKV][max_seq][D]; scales layout [nKV][max_seq].
 cudaError_t qknorm_rope_kv(float* qkv, const float* q_norm, const float* k_norm, const float* cs, float* kc, float* vc,
                            int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
-// GQA decode attention over positions 0..len-1 (FP32 KV, D == 128).
+cudaError_t qknorm_rope_kv_i8(float* qkv, const float* q_norm, const float* k_norm, const float* cs,
+                              int8_t* kc, float* kc_sc, int8_t* vc, float* vc_sc,
+                              int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
+// GQA decode attention over positions 0..len-1 (D == 128), Split-K Flash-Decoding with Online-Softmax.
+static constexpr int kAttnMaxSplits = 16;
 cudaError_t attention_decode(const float* q, const float* kc, const float* vc, float* out,
+                             float* part_o, float* part_m, float* part_l,
                              int len, int max_seq, int nH, int nKV, cudaStream_t st);
+cudaError_t attention_decode_i8(const float* q, const int8_t* kc, const float* kc_sc,
+                                const int8_t* vc, const float* vc_sc, float* out,
+                                float* part_o, float* part_m, float* part_l,
+                                int len, int max_seq, int nH, int nKV, cudaStream_t st);
 // F5: out[row] = resid[row] + W[row,:] * x   (Q4_S; resid may alias out)
 cudaError_t gemv_q4_resid(const uint32_t* qs, const float* scales, const float* x, const float* resid, float* out,
                           int M, int K, cudaStream_t st);

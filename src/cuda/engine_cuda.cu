@@ -1,4 +1,4 @@
-// Maxwell-LLM CUDA engine (Stage B2: FP32 KV, decode via fused kernels, token-by-token prefill).
+// Maxwell-LLM CUDA engine (Phase 5A: FP32 & INT8 KV, Split-K GQA 2:1 Flash-Decoding, fused decode kernels).
 // One cudaMalloc (DeviceArena) in load(); no allocation in forward_token()/sample_next_token().
 #define MXW_ENABLE_CUDA 1
 #include "engine.h"
@@ -44,10 +44,11 @@ public:
         loaded_ = false;
         if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
         if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; }
-        if (cfg.kv_dtype != KvCacheDtype::FP32) {
-            set_err(err, "CUDA engine Stufe B2: nur FP32-KV (INT8-KV folgt in Stufe C)");
+        if (cfg.kv_dtype != KvCacheDtype::FP32 && cfg.kv_dtype != KvCacheDtype::INT8) {
+            set_err(err, "unsupported kv_dtype");
             return false;
         }
+        kv_dtype_ = cfg.kv_dtype;
         CK(cudaSetDevice(cfg.device_id), "cudaSetDevice");
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) { set_err(err, "cannot open " + path); return false; }
@@ -67,8 +68,9 @@ public:
         V_ = (int)hdr_.vocab_size; eps_ = hdr_.rms_norm_eps; theta_ = hdr_.rope_theta;
         max_seq_ = (int)cfg.max_seq_len;
         if (L_ <= 0 || H_ <= 0 || I_ <= 0 || nH_ <= 0 || nKV_ <= 0 || V_ <= 0 || max_seq_ <= 0 ||
+            max_seq_ > (int)hdr_.max_position_embeddings ||
             D_ != 128 || nH_ % nKV_ || H_ % 128 || I_ % 128 || (nH_ * D_) % 128 || (nKV_ * D_) % 2 ||
-            (size_t)max_seq_ * 4 > 47 * 1024) {
+            mxw_cuda::gemv_smem_bytes(std::max({H_, I_, nH_ * D_})) > 48 * 1024) {
             set_err(err, "unsupported model shape / max_seq_len for CUDA engine"); return false;
         }
 
@@ -110,20 +112,36 @@ public:
         if (fnorm->dtype != MXW_DTYPE_FP32) { set_err(err, "final norm must be FP32"); return false; }
         embed_dt_ = (int)embed->dtype; head_dt_ = (int)lm_head->dtype;
 
-        // ---- arena sizing: weights payload + KV + activations ----
+        // ---- arena sizing: weights payload + KV (FP32 or INT8) + activations ----
         const size_t payload = (size_t)(hdr_.total_file_size - hdr_.data_offset);
         auto A = [](size_t n) { return mxw_cuda::DeviceArena::align_up(n); };
-        const size_t kv_per = (size_t)L_ * nKV_ * max_seq_ * D_ * sizeof(float);
+        const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
+        const size_t kv_slots = (size_t)L_ * nKV_ * max_seq_;
+        const size_t kv_q_per = kv_slots * D_ * (is_i8 ? sizeof(int8_t) : sizeof(float));
+        const size_t kv_s_per = is_i8 ? (kv_slots * sizeof(float)) : 0;
+        const size_t kv_arena = 2 * A(kv_q_per) + (is_i8 ? 2 * A(kv_s_per) : 0);
         const size_t qkv_n = (size_t)(nH_ + 2 * nKV_) * D_;
         const int    nblk  = mxw_cuda::lmhead_num_blocks(V_);
+        const size_t part_n = (size_t)nH_ * mxw_cuda::kAttnMaxSplits;
         const size_t act = A(H_ * 4) + A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) + A((size_t)I_ * 4) + A(D_ * 4) +
+                           A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
                            A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256);
-        const size_t total = A(payload) + 2 * A(kv_per) + act + 4096;
+        const size_t total = A(payload) + kv_arena + act + 4096;
         CK(arena_.init(total), "cudaMalloc(arena)");   // <-- the single cudaMalloc
 
         char* wbase = static_cast<char*>(arena_.alloc(payload));
-        kc_ = static_cast<float*>(arena_.alloc(kv_per));
-        vc_ = static_cast<float*>(arena_.alloc(kv_per));
+        kc_f32_ = vc_f32_ = nullptr;
+        kc_i8_ = vc_i8_ = nullptr;
+        kc_sc_ = vc_sc_ = nullptr;
+        if (is_i8) {
+            kc_i8_ = static_cast<int8_t*>(arena_.alloc(kv_q_per));
+            vc_i8_ = static_cast<int8_t*>(arena_.alloc(kv_q_per));
+            kc_sc_ = static_cast<float*>(arena_.alloc(kv_s_per));
+            vc_sc_ = static_cast<float*>(arena_.alloc(kv_s_per));
+        } else {
+            kc_f32_ = static_cast<float*>(arena_.alloc(kv_q_per));
+            vc_f32_ = static_cast<float*>(arena_.alloc(kv_q_per));
+        }
         const size_t before_act = arena_.used();
         d_x_ = arena_.alloc_n<float>(H_);
         d_xn_ = arena_.alloc_n<float>(H_);
@@ -131,15 +149,20 @@ public:
         d_attn_ = arena_.alloc_n<float>((size_t)nH_ * D_);
         d_act_ = arena_.alloc_n<float>(I_);
         d_cs_ = arena_.alloc_n<float>(D_);
+        d_part_o_ = arena_.alloc_n<float>(part_n * D_);
+        d_part_m_ = arena_.alloc_n<float>(part_n);
+        d_part_l_ = arena_.alloc_n<float>(part_n);
         d_logits_ = arena_.alloc_n<float>(V_);
         d_bval_ = arena_.alloc_n<float>(nblk);
         d_bidx_ = arena_.alloc_n<int>(nblk);
         d_argmax_ = arena_.alloc_n<int>(4);
         d_sample_ = arena_.alloc_n<int>(4);
-        if (!wbase || !kc_ || !vc_ || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ || !d_logits_ || !d_bval_ ||
+        const bool kv_ok = is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_);
+        if (!wbase || !kv_ok || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
+            !d_part_o_ || !d_part_m_ || !d_part_l_ || !d_logits_ || !d_bval_ ||
             !d_bidx_ || !d_argmax_ || !d_sample_) { set_err(err, "arena overflow"); return false; }
         mem_.weights_bytes = payload;
-        mem_.kv_cache_bytes = 2 * kv_per;
+        mem_.kv_cache_bytes = 2 * (kv_q_per + kv_s_per);
         mem_.activations_bytes = arena_.used() - before_act;
 
         CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -204,15 +227,28 @@ public:
         const int len = (int)pos + 1;
         CK(K::embed_lookup(embed_dt_, embed_qs_, embed_sc_, (int)token, d_x_, H_, st), "embed");
         CK(K::rope_table((int)pos, theta_, D_, d_cs_, st), "rope_table");
-        const size_t kv_layer = (size_t)nKV_ * max_seq_ * D_;
+        const size_t kv_layer_slots = (size_t)nKV_ * max_seq_;
+        const size_t kv_layer = kv_layer_slots * D_;
+        const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
         for (int l = 0; l < L_; ++l) {
             const LayerW& w = layers_[l];
             const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
             const float* sc3[3] = {w.sc[W_Q], w.sc[W_K], w.sc[W_V]};
             CK(K::qkv_fused_q4(qs3, sc3, d_x_, w.in_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
-            CK(K::qknorm_rope_kv(d_qkv_, w.q_norm, w.k_norm, d_cs_, kc_ + l * kv_layer, vc_ + l * kv_layer,
-                                 (int)pos, max_seq_, nH_, nKV_, eps_, st), "qknorm_rope_kv");
-            CK(K::attention_decode(d_qkv_, kc_ + l * kv_layer, vc_ + l * kv_layer, d_attn_, len, max_seq_, nH_, nKV_, st), "attention");
+            if (is_i8) {
+                CK(K::qknorm_rope_kv_i8(d_qkv_, w.q_norm, w.k_norm, d_cs_,
+                                        kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
+                                        vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
+                                        (int)pos, max_seq_, nH_, nKV_, eps_, st), "qknorm_rope_kv_i8");
+                CK(K::attention_decode_i8(d_qkv_, kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
+                                          vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
+                                          d_attn_, d_part_o_, d_part_m_, d_part_l_, len, max_seq_, nH_, nKV_, st), "attention_i8");
+            } else {
+                CK(K::qknorm_rope_kv(d_qkv_, w.q_norm, w.k_norm, d_cs_, kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
+                                     (int)pos, max_seq_, nH_, nKV_, eps_, st), "qknorm_rope_kv");
+                CK(K::attention_decode(d_qkv_, kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
+                                       d_attn_, d_part_o_, d_part_m_, d_part_l_, len, max_seq_, nH_, nKV_, st), "attention");
+            }
             CK(K::gemv_q4_resid(w.qs[W_O], w.sc[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_, st), "o_proj");
             CK(K::gateup_swiglu_q4(w.qs[W_GATE], w.sc[W_GATE], w.qs[W_UP], w.sc[W_UP], d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
             CK(K::gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_x_, d_x_, H_, I_, st), "down_proj");
@@ -261,14 +297,18 @@ private:
     cudaStream_t stream_ = nullptr;
     int* h_scalar_ = nullptr;
     bool loaded_ = false;
+    KvCacheDtype kv_dtype_ = KvCacheDtype::INT8;
     int L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, max_seq_ = 0, pos_valid_ = 0;
     int embed_dt_ = 0, head_dt_ = 0;
     float eps_ = 1e-6f, theta_ = 1e6f;
     std::vector<LayerW> layers_;
     const void *embed_qs_ = nullptr, *head_qs_ = nullptr;
     const float *embed_sc_ = nullptr, *head_sc_ = nullptr, *final_norm_ = nullptr;
-    float *kc_ = nullptr, *vc_ = nullptr, *d_x_ = nullptr, *d_xn_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr, *d_act_ = nullptr,
-          *d_cs_ = nullptr, *d_logits_ = nullptr, *d_bval_ = nullptr;
+    float *kc_f32_ = nullptr, *vc_f32_ = nullptr, *kc_sc_ = nullptr, *vc_sc_ = nullptr;
+    int8_t *kc_i8_ = nullptr, *vc_i8_ = nullptr;
+    float *d_x_ = nullptr, *d_xn_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr, *d_act_ = nullptr,
+          *d_cs_ = nullptr, *d_part_o_ = nullptr, *d_part_m_ = nullptr, *d_part_l_ = nullptr,
+          *d_logits_ = nullptr, *d_bval_ = nullptr;
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
 };
