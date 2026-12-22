@@ -54,3 +54,10 @@ if(CMAKE_CUDA_COMPILER)
     add_executable(test_cuda_engine tests/test_cuda_engine.cpp)
     target_link_libraries(test_cuda_engine PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
 endif()
+
+# ---- Phase 5B: lightweight Chat & Inference CLI
+add_executable(mxw_chat src/cli/main.cpp)
+target_link_libraries(mxw_chat PRIVATE mxw_cpu mxw_common)
+if(CMAKE_CUDA_COMPILER)
+    target_link_libraries(mxw_chat PRIVATE mxw_cuda_engine CUDA::cudart)
+endif()

@@ -1,7 +1,7 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Phase 5A abgeschlossen (INT8-KV-Cache, Split-K GQA 2:1, Qwen3-1.7B @ 4k verifiziert) – nächster Schritt: Phase 5B (`src/cli/` Chat-CLI), danach Phase 5C (Chunked Prefill GEMM)**
+- **Phase 5B abgeschlossen (`src/cli/main.cpp`, `build/mxw_chat` verifiziert auf `Qwen3-1.7B` @ `INT8`-KV) – nächster Schritt: Phase 5C (Chunked Prefill GEMM)**
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
 - **Letzte Aktualisierung:** 2026-12-22
 
@@ -51,3 +51,4 @@
 - [x] Phase 4 (Stufe B1): `src/cuda/kernels.{cuh,cu}`, `tests/test_cuda_kernels.cu`, CUDA-Targets in `CMakeLists.txt` (`-arch=sm_50`). Gate bestanden: Q4 72–90 % (alle Modell-Shapes ≥ 19,5 GB/s außer 0.6B k/v_proj 18,77 GB/s, via QKV-Fusion in B2), Q8 88–99 %, rel. Fehler ≤ 1,4e-7
 - [x] Phase 4 (Stufe B2): `src/cuda/arena.cuh`, `src/cuda/engine_cuda.cu`, Fusionen F1–F6 (inkl. ausgelagertem 1-Block-`final_rms_norm`), GQA-Attention (FP32-KV), GPU-Sampling, `tests/test_cuda_engine.cpp`. Verifiziert auf `Qwen3-0.6B` (`FP32 KV`): `37/37` Top-1, `32/32` Freilauf identisch, `max_abs_err = 8.2016e-05`, `F6` `7.359 ms` (`23.78 GB/s`), Decode `41.30 tok/s` (`24.21 ms/Token`), Peak-VRAM `1326.4 MiB` (`cudaMemGetInfo`) / `1355 MiB` (`nvidia-smi`)
 - [x] Phase 5A: `KvCacheDtype::INT8` (symmetrisch per-head-per-token + FP32-Scale, `231.0 MiB` @ 4k), GQA-2:1 Split-K Flash-Decoding mit Online-Softmax + Combine-Kernel (Zero Register Spill), `Qwen3-1.7B` exportiert (`1174.34 MiB`) und auf K620 verifiziert: `0.6B` `37/37` Top-1, `32/32` Freilauf, `691 MiB` (`nvidia-smi`), `40.94 tok/s` (`tg128`) / `25.11 tok/s` (4k); `1.7B` `1435 MiB` Peak (`nvidia-smi`, Gate `<= 1760 MiB`), `17.00 tok/s` (`tg128`, `+9.5 %` vs. `llama.cpp` `15.53 tok/s`) / `13.48 tok/s` (4k), `pos=4095 finite=OK`
+- [x] Phase 5B: `src/cli/main.cpp` + CMake-Target `mxw_chat` (Qwen3-ChatML mit Special-Token-IDs aus `MxwHeader`, `--no-think`, Multi-Turn-KV-Reuse per Delta-Prefill, UTF-8-Streaming-Puffer, `--stats`, REPL-Befehle `/reset`, `/stats`, `/quit`/`/exit`). Verifiziert auf K620 mit `Qwen3-1.7B` (`--kv int8`, Arena `1406.16 MiB`): Thinking `29.07 tok/s` Prefill / `16.74 tok/s` Decode, Non-Thinking `28.18 tok/s` Prefill / `16.88 tok/s` Decode, 2-Turn-REPL inkl. Emoji (`🌸`) + `/reset` (`ctx: 93 -> 160 -> 0/4096`)
