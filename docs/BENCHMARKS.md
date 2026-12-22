@@ -24,3 +24,22 @@ Laufparameter: `llama-bench -p 128,512 -n 128 -ngl 99 -t 4`, Peak-VRAM via `nvid
 |---|---|---|---|---|---|---|
 | Qwen3-0.6B | Q4_K_M | 372.65 MiB / 596.05 M | `328.65 ± 0.25` | `433.07 ± 0.13` | `33.96 ± 0.00` | `785` |
 | Qwen3-1.7B | Q4_K_M | 1.03 GiB / 1.72 B | `122.27 ± 0.25` | `171.01 ± 0.11` | `15.53 ± 0.00` | `1499` |
+
+## 4. CUDA-Kernel B1: `gemv_q4_f32` / `gemv_q8_f32` (`tests/test_cuda_kernels.cu`)
+`nvcc -O3 -arch=sm_50`, `rows_per_warp=2`, `__launch_bounds__(256,4)` (64 Regs; Q8 spillt 40 B lokal), `cudaEventRecord`, Gewichtskopien rotiert (> 96 MB, L2 umgangen). Bytes = qs + Scales + x + y. Toleranz `max|Δ|/max(1,max|ref|) < 1e-4`; Gate >= 19,5 GB/s (75 % von 26,0).
+
+| Shape | Typ | max rel. Fehler | GB/s | % von 26,0 |
+|---|---|---:|---:|---:|
+| 0.6B k/v_proj 1024×1024 | Q4 | 9,9e-8 | 18,77 | 72,2 (nicht gegatet, Launch-dominiert) |
+| 0.6B q_proj 2048×1024 | Q4 | 1,1e-7 | 19,91 | 76,6 |
+| 0.6B o_proj 1024×2048 | Q4 | 9,3e-8 | 21,22 | 81,6 |
+| 0.6B gate/up 3072×1024 | Q4 | 1,1e-7 | 20,58 | 79,2 |
+| 0.6B down 1024×3072 | Q4 | 1,0e-7 | 23,36 | 89,8 |
+| 1.7B q/o 2048×2048 | Q4 | 9,7e-8 | 22,28 | 85,7 |
+| 1.7B gate/up 6144×2048 | Q4 | 8,5e-8 | 23,13 | 89,0 |
+| 1.7B down 2048×6144 | Q4 | 1,1e-7 | 22,80 | 87,7 |
+| 0.6B lm_head 151936×1024 | Q8 | 1,1e-7 | 25,70 | 98,9 |
+| 1.7B lm_head 151936×2048 | Q8 | 1,2e-7 | 25,48 | 98,0 |
+| 2048×1024 | Q8 | 1,3e-7 | 22,86 | 87,9 |
+
+Occupancy: K≤3072 → 4 Blöcke/SMM (32 Warps); K=6144 (27.648 B Shmem) → 2 Blöcke/SMM.

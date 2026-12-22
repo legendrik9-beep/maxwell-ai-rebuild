@@ -1,7 +1,7 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Phase 2 & 3 (Stufe A & B) abgeschlossen – bereit für Supervisor-Review & Phase 4 (Agent-CUDA)**
+- **Phase 4 Stufe B1 abgeschlossen (`gemv_q4_f32` / `gemv_q8_f32`, Gate bestanden) – nächster Schritt: Stufe B2 (Layer-Kernel + `engine_cuda.cu`)**
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
 - **Letzte Aktualisierung:** 2026-12-22
 
@@ -47,3 +47,5 @@
 - [x] Phase 2 (Stufe A): `docs/SPEC_MXW.md`, `include/mxw_format.h` (eingefroren), `include/engine.h` freigegeben & committed (`70df5f3`)
 - [x] Phase 2/3 (Stufe B): `tools/export_mxw.py`, `tools/dump_golden.py`, C++-Tokenizer, `.mxw`-Loader, C++17-CPU-Referenz & `tests/test_cpu_ref.cpp`
 - [x] `docs/BENCHMARKS.md` und `docs/STATUS.md` aktualisiert
+- [x] Phase 4 (Stufe A): CUDA-Architekturplan vom Supervisor freigegeben
+- [x] Phase 4 (Stufe B1): `src/cuda/kernels.{cuh,cu}`, `tests/test_cuda_kernels.cu`, CUDA-Targets in `CMakeLists.txt` (`-arch=sm_50`). Gate bestanden: Q4 72–90 % (alle Modell-Shapes ≥ 19,5 GB/s außer 0.6B k/v_proj 18,77 GB/s, via QKV-Fusion in B2), Q8 88–99 %, rel. Fehler ≤ 1,4e-7
