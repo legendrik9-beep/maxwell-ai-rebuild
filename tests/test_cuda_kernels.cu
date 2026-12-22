@@ -80,7 +80,7 @@ static Result run(const Shape& s, int R) {
         maxabs = std::max(maxabs, d); maxref = std::max(maxref, std::fabs(ref[r]));
     }
 
-    const int WARM = 3, ITERS = std::max(20, copies * 2);
+    const int WARM = std::max(10, copies), ITERS = std::max(20, copies * 2);
     for (int i = 0; i < WARM; ++i) launch(i % copies);
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     CK(cudaEventRecord(e0));
@@ -98,6 +98,14 @@ static Result run(const Shape& s, int R) {
 int main(int argc, char** argv) {
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
     printf("Device: %s sm_%d%d, %d SMM, %.0f MiB\n", p.name, p.major, p.minor, p.multiProcessorCount, p.totalGlobalMem / 1048576.0);
+    // One-time GPU warmup (~40 ms) so clocks boost to P0 before measuring small shapes.
+    {
+        void* dw = nullptr;
+        CK(cudaMalloc(&dw, 16u << 20));
+        for (int i = 0; i < 60; ++i) CK(cudaMemsetAsync(dw, i, 16u << 20));
+        CK(cudaDeviceSynchronize());
+        CK(cudaFree(dw));
+    }
     const Shape shapes[] = {
         {"0.6B k_proj/v_proj  Q4", 1024, 1024, false},
         {"0.6B q_proj         Q4", 2048, 1024, false},
@@ -122,7 +130,7 @@ int main(int argc, char** argv) {
         printf("%-24s %7s %5s | %-10s %-10s | %8s %7s | gate\n", "shape", "M", "K", "abs_err", "rel_err", "GB/s", "%base");
         for (const Shape& s : shapes) {
             Result r = run(s, R);
-            bool big = (size_t)s.M * s.K >= 2000000;  // gate only for model-sized shapes (>= 1M weights)
+            bool big = (size_t)s.M * s.K >= 2000000;  // gate only for model-sized shapes (>= 2M weights)
             bool err_ok = r.err_rel < 1e-4;
             bool bw_ok = !big || r.gbs >= GATE_GBS;
             bool is_odd = s.name[0] == 'o';

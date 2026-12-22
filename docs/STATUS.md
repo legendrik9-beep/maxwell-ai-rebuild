@@ -1,7 +1,7 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Phase 4 Stufe B1 abgeschlossen (`gemv_q4_f32` / `gemv_q8_f32`, Gate bestanden) – nächster Schritt: Stufe B2 (Layer-Kernel + `engine_cuda.cu`)**
+- **Phase 4 Stufe B2 abgeschlossen (volle CUDA-Engine auf FP32-KV, verifiziert gegen CPU-Referenz) – nächster Schritt: Stufe C (INT8-KV)**
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
 - **Letzte Aktualisierung:** 2026-12-22
 
@@ -49,3 +49,4 @@
 - [x] `docs/BENCHMARKS.md` und `docs/STATUS.md` aktualisiert
 - [x] Phase 4 (Stufe A): CUDA-Architekturplan vom Supervisor freigegeben
 - [x] Phase 4 (Stufe B1): `src/cuda/kernels.{cuh,cu}`, `tests/test_cuda_kernels.cu`, CUDA-Targets in `CMakeLists.txt` (`-arch=sm_50`). Gate bestanden: Q4 72–90 % (alle Modell-Shapes ≥ 19,5 GB/s außer 0.6B k/v_proj 18,77 GB/s, via QKV-Fusion in B2), Q8 88–99 %, rel. Fehler ≤ 1,4e-7
+- [x] Phase 4 (Stufe B2): `src/cuda/arena.cuh`, `src/cuda/engine_cuda.cu`, Fusionen F1–F6 (inkl. ausgelagertem 1-Block-`final_rms_norm`), GQA-Attention (FP32-KV), GPU-Sampling, `tests/test_cuda_engine.cpp`. Verifiziert auf `Qwen3-0.6B` (`FP32 KV`): `37/37` Top-1, `32/32` Freilauf identisch, `max_abs_err = 8.2016e-05`, `F6` `7.359 ms` (`23.78 GB/s`), Decode `41.30 tok/s` (`24.21 ms/Token`), Peak-VRAM `1326.4 MiB` (`cudaMemGetInfo`) / `1355 MiB` (`nvidia-smi`)

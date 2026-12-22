@@ -1,0 +1,280 @@
+// Maxwell-LLM CUDA engine (Stage B2: FP32 KV, decode via fused kernels, token-by-token prefill).
+// One cudaMalloc (DeviceArena) in load(); no allocation in forward_token()/sample_next_token().
+#define MXW_ENABLE_CUDA 1
+#include "engine.h"
+#include "arena.cuh"
+#include "kernels.cuh"
+
+#include <cstdio>
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace mxw {
+namespace {
+
+struct LayerW {
+    const uint32_t* qs[7]  = {};   // q,k,v,o,gate,up,down
+    const float*    sc[7]  = {};
+    const float*    in_norm = nullptr;
+    const float*    post_norm = nullptr;
+    const float*    q_norm = nullptr;
+    const float*    k_norm = nullptr;
+};
+enum { W_Q = 0, W_K, W_V, W_O, W_GATE, W_UP, W_DOWN };
+
+
+#define CK(call, msg)                                                                      \
+    do {                                                                                   \
+        cudaError_t e_ = (call);                                                           \
+        if (e_ != cudaSuccess) { set_err(err, std::string(msg) + ": " + cudaGetErrorString(e_)); return false; } \
+    } while (0)
+
+void set_err(std::string* err, const std::string& m) { if (err) *err = m; }
+
+class CudaEngine final : public InferenceEngine {
+public:
+    ~CudaEngine() override {
+        if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); }
+        if (h_scalar_) cudaFreeHost(h_scalar_);
+        // arena_ releases the single device allocation in its destructor
+    }
+
+    bool load(const std::string& path, const EngineConfig& cfg, std::string* err) override {
+        loaded_ = false;
+        if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
+        if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; }
+        if (cfg.kv_dtype != KvCacheDtype::FP32) {
+            set_err(err, "CUDA engine Stufe B2: nur FP32-KV (INT8-KV folgt in Stufe C)");
+            return false;
+        }
+        CK(cudaSetDevice(cfg.device_id), "cudaSetDevice");
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { set_err(err, "cannot open " + path); return false; }
+        struct Closer { FILE* f; ~Closer() { if (f) std::fclose(f); } } closer{f};
+
+        if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.version != MXW_FORMAT_VERSION ||
+            hdr_.arch_id != MXW_ARCH_QWEN3) {
+            set_err(err, "bad .mxw header"); return false;
+        }
+        std::vector<MxwTensorDesc> td(hdr_.num_tensors);
+        if (fseeko(f, (off_t)hdr_.tensor_table_offset, SEEK_SET) != 0 ||
+            std::fread(td.data(), sizeof(MxwTensorDesc), td.size(), f) != td.size()) {
+            set_err(err, "cannot read tensor table"); return false;
+        }
+        L_ = (int)hdr_.num_hidden_layers; H_ = (int)hdr_.hidden_size; I_ = (int)hdr_.intermediate_size;
+        nH_ = (int)hdr_.num_attention_heads; nKV_ = (int)hdr_.num_key_value_heads; D_ = (int)hdr_.head_dim;
+        V_ = (int)hdr_.vocab_size; eps_ = hdr_.rms_norm_eps; theta_ = hdr_.rope_theta;
+        max_seq_ = (int)cfg.max_seq_len;
+        if (L_ <= 0 || H_ <= 0 || I_ <= 0 || nH_ <= 0 || nKV_ <= 0 || V_ <= 0 || max_seq_ <= 0 ||
+            D_ != 128 || nH_ % nKV_ || H_ % 128 || I_ % 128 || (nH_ * D_) % 128 || (nKV_ * D_) % 2 ||
+            (size_t)max_seq_ * 4 > 47 * 1024) {
+            set_err(err, "unsupported model shape / max_seq_len for CUDA engine"); return false;
+        }
+
+        // ---- map tensors ----
+        std::vector<LayerW> lw(L_);
+        const MxwTensorDesc *embed = nullptr, *lm_head = nullptr, *fnorm = nullptr;
+        std::vector<std::vector<const MxwTensorDesc*>> lt(L_, std::vector<const MxwTensorDesc*>(11, nullptr));
+        for (const auto& d : td) {
+            if (d.layer_idx < 0) {
+                if (d.role == MXW_TENSOR_EMBED_TOKENS) embed = &d;
+                else if (d.role == MXW_TENSOR_LM_HEAD) lm_head = &d;
+                else if (d.role == MXW_TENSOR_FINAL_NORM) fnorm = &d;
+                continue;
+            }
+            if (d.layer_idx >= L_) { set_err(err, "layer index out of range"); return false; }
+            int s = -1;
+            switch (d.role) {
+                case MXW_TENSOR_Q_PROJ: s = 0; break;  case MXW_TENSOR_K_PROJ: s = 1; break;
+                case MXW_TENSOR_V_PROJ: s = 2; break;  case MXW_TENSOR_O_PROJ: s = 3; break;
+                case MXW_TENSOR_GATE_PROJ: s = 4; break; case MXW_TENSOR_UP_PROJ: s = 5; break;
+                case MXW_TENSOR_DOWN_PROJ: s = 6; break;
+                case MXW_TENSOR_INPUT_NORM: s = 7; break; case MXW_TENSOR_POST_ATTN_NORM: s = 8; break;
+                case MXW_TENSOR_Q_NORM: s = 9; break;   case MXW_TENSOR_K_NORM: s = 10; break;
+                default: break;
+            }
+            if (s >= 0) lt[d.layer_idx][s] = &d;
+        }
+        if (!lm_head) lm_head = embed;   // tied
+        if (!embed || !fnorm || !lm_head) { set_err(err, "missing global tensors"); return false; }
+        for (int l = 0; l < L_; ++l)
+            for (int s = 0; s < 11; ++s) {
+                const MxwTensorDesc* d = lt[l][s];
+                if (!d) { set_err(err, "missing layer tensor"); return false; }
+                if (s < 7 && d->dtype != MXW_DTYPE_Q4_S) { set_err(err, "CUDA engine: layer linears must be Q4_S"); return false; }
+                if (s >= 7 && d->dtype != MXW_DTYPE_FP32) { set_err(err, "CUDA engine: norms must be FP32"); return false; }
+            }
+        for (auto* d : {embed, lm_head})
+            if (d->dtype != MXW_DTYPE_Q4_S && d->dtype != MXW_DTYPE_Q8_S) { set_err(err, "embed/lm_head must be Q4_S or Q8_S"); return false; }
+        if (fnorm->dtype != MXW_DTYPE_FP32) { set_err(err, "final norm must be FP32"); return false; }
+        embed_dt_ = (int)embed->dtype; head_dt_ = (int)lm_head->dtype;
+
+        // ---- arena sizing: weights payload + KV + activations ----
+        const size_t payload = (size_t)(hdr_.total_file_size - hdr_.data_offset);
+        auto A = [](size_t n) { return mxw_cuda::DeviceArena::align_up(n); };
+        const size_t kv_per = (size_t)L_ * nKV_ * max_seq_ * D_ * sizeof(float);
+        const size_t qkv_n = (size_t)(nH_ + 2 * nKV_) * D_;
+        const int    nblk  = mxw_cuda::lmhead_num_blocks(V_);
+        const size_t act = A(H_ * 4) + A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) + A((size_t)I_ * 4) + A(D_ * 4) +
+                           A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256);
+        const size_t total = A(payload) + 2 * A(kv_per) + act + 4096;
+        CK(arena_.init(total), "cudaMalloc(arena)");   // <-- the single cudaMalloc
+
+        char* wbase = static_cast<char*>(arena_.alloc(payload));
+        kc_ = static_cast<float*>(arena_.alloc(kv_per));
+        vc_ = static_cast<float*>(arena_.alloc(kv_per));
+        const size_t before_act = arena_.used();
+        d_x_ = arena_.alloc_n<float>(H_);
+        d_xn_ = arena_.alloc_n<float>(H_);
+        d_qkv_ = arena_.alloc_n<float>(qkv_n);
+        d_attn_ = arena_.alloc_n<float>((size_t)nH_ * D_);
+        d_act_ = arena_.alloc_n<float>(I_);
+        d_cs_ = arena_.alloc_n<float>(D_);
+        d_logits_ = arena_.alloc_n<float>(V_);
+        d_bval_ = arena_.alloc_n<float>(nblk);
+        d_bidx_ = arena_.alloc_n<int>(nblk);
+        d_argmax_ = arena_.alloc_n<int>(4);
+        d_sample_ = arena_.alloc_n<int>(4);
+        if (!wbase || !kc_ || !vc_ || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ || !d_logits_ || !d_bval_ ||
+            !d_bidx_ || !d_argmax_ || !d_sample_) { set_err(err, "arena overflow"); return false; }
+        mem_.weights_bytes = payload;
+        mem_.kv_cache_bytes = 2 * kv_per;
+        mem_.activations_bytes = arena_.used() - before_act;
+
+        CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
+        CK(cudaMallocHost(reinterpret_cast<void**>(&h_scalar_), 256), "cudaMallocHost(scalar)");
+
+        // ---- weight upload: file payload -> arena through 2 x 8 MiB pinned staging halves ----
+        {
+            mxw_cuda::PinnedStaging stg;
+            CK(stg.init(), "cudaMallocHost(staging 16MiB)");
+            struct EventGuard {
+                cudaEvent_t ev[2] = {nullptr, nullptr};
+                ~EventGuard() {
+                    if (ev[0]) cudaEventDestroy(ev[0]);
+                    if (ev[1]) cudaEventDestroy(ev[1]);
+                }
+            } eg;
+            CK(cudaEventCreateWithFlags(&eg.ev[0], cudaEventDisableTiming), "event");
+            CK(cudaEventCreateWithFlags(&eg.ev[1], cudaEventDisableTiming), "event");
+            if (fseeko(f, (off_t)hdr_.data_offset, SEEK_SET) != 0) { set_err(err, "seek failed"); return false; }
+            size_t done = 0; int h = 0; bool ok = true;
+            while (done < payload) {
+                const size_t n = std::min(mxw_cuda::PinnedStaging::kHalf, payload - done);
+                if (cudaEventSynchronize(eg.ev[h]) != cudaSuccess) { ok = false; break; }  // half h free again
+                if (std::fread(stg.half(h), 1, n, f) != n) { ok = false; break; }
+                if (cudaMemcpyAsync(wbase + done, stg.half(h), n, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { ok = false; break; }
+                if (cudaEventRecord(eg.ev[h], stream_) != cudaSuccess) { ok = false; break; }
+                done += n; h ^= 1;
+            }
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) ok = false;
+            if (!ok) { set_err(err, "weight upload failed"); return false; }
+        }  // staging released here
+
+        auto base = [&](const MxwTensorDesc* d) { return wbase + (d->data_offset - hdr_.data_offset); };
+        auto scl  = [&](const MxwTensorDesc* d) { return reinterpret_cast<const float*>(base(d) + d->scales_offset); };
+        for (int l = 0; l < L_; ++l) {
+            for (int s = 0; s < 7; ++s) { lw[l].qs[s] = reinterpret_cast<const uint32_t*>(base(lt[l][s])); lw[l].sc[s] = scl(lt[l][s]); }
+            lw[l].in_norm = reinterpret_cast<const float*>(base(lt[l][7]));
+            lw[l].post_norm = reinterpret_cast<const float*>(base(lt[l][8]));
+            lw[l].q_norm = reinterpret_cast<const float*>(base(lt[l][9]));
+            lw[l].k_norm = reinterpret_cast<const float*>(base(lt[l][10]));
+        }
+        layers_ = std::move(lw);
+        embed_qs_ = base(embed); embed_sc_ = scl(embed);
+        head_qs_ = base(lm_head); head_sc_ = scl(lm_head);
+        final_norm_ = reinterpret_cast<const float*>(base(fnorm));
+        loaded_ = true;
+        pos_valid_ = 0;
+        return true;
+    }
+
+    void reset_kv_cache() override { sample_counter_ = 0; }   // KV is position-indexed; nothing to clear
+
+    const MxwHeader& model_config() const override { return hdr_; }
+    EngineMemoryUsage memory_usage() const override { return mem_; }
+    BackendKind backend_kind() const override { return BackendKind::CUDA; }
+
+    bool forward_token(uint32_t token, uint32_t pos, bool compute_logits, std::string* err) override {
+        if (!loaded_) { set_err(err, "engine not loaded"); return false; }
+        if (token >= (uint32_t)V_ || pos >= (uint32_t)max_seq_) { set_err(err, "token/pos out of range"); return false; }
+        namespace K = mxw_cuda;
+        cudaStream_t st = stream_;
+        const int len = (int)pos + 1;
+        CK(K::embed_lookup(embed_dt_, embed_qs_, embed_sc_, (int)token, d_x_, H_, st), "embed");
+        CK(K::rope_table((int)pos, theta_, D_, d_cs_, st), "rope_table");
+        const size_t kv_layer = (size_t)nKV_ * max_seq_ * D_;
+        for (int l = 0; l < L_; ++l) {
+            const LayerW& w = layers_[l];
+            const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
+            const float* sc3[3] = {w.sc[W_Q], w.sc[W_K], w.sc[W_V]};
+            CK(K::qkv_fused_q4(qs3, sc3, d_x_, w.in_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+            CK(K::qknorm_rope_kv(d_qkv_, w.q_norm, w.k_norm, d_cs_, kc_ + l * kv_layer, vc_ + l * kv_layer,
+                                 (int)pos, max_seq_, nH_, nKV_, eps_, st), "qknorm_rope_kv");
+            CK(K::attention_decode(d_qkv_, kc_ + l * kv_layer, vc_ + l * kv_layer, d_attn_, len, max_seq_, nH_, nKV_, st), "attention");
+            CK(K::gemv_q4_resid(w.qs[W_O], w.sc[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_, st), "o_proj");
+            CK(K::gateup_swiglu_q4(w.qs[W_GATE], w.sc[W_GATE], w.qs[W_UP], w.sc[W_UP], d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+            CK(K::gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_x_, d_x_, H_, I_, st), "down_proj");
+        }
+        if (compute_logits) {
+            CK(K::final_rms_norm(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
+            CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st), "lm_head(F6)");
+            CK(K::argmax_final(d_bval_, d_bidx_, K::lmhead_num_blocks(V_), d_argmax_, st), "argmax");
+        }
+        return true;
+    }
+
+    // Prefill: all intermediate tokens skip final norm + lm_head; only the last token produces logits.
+    bool prefill(const uint32_t* tokens, size_t count, uint32_t start_pos, std::string* err) override {
+        for (size_t i = 0; i < count; ++i)
+            if (!forward_token(tokens[i], start_pos + (uint32_t)i, /*compute_logits=*/i + 1 == count, err)) return false;
+        return true;
+    }
+
+    uint32_t sample_next_token(const SamplingParams& p) override {
+        if (!loaded_) return 0;
+        namespace K = mxw_cuda;
+        int* src = d_argmax_;
+        if (p.temperature > 0.f && p.top_k != 1) {
+            if (p.seed != last_seed_) { last_seed_ = p.seed; sample_counter_ = 0; }
+            if (K::sample_logits(d_logits_, V_, p.temperature, (int)p.top_k, p.top_p, p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
+                return 0;
+            src = d_sample_;
+        }
+        // the only decode-path transfer: 4 bytes
+        if (cudaMemcpyAsync(h_scalar_, src, sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return 0;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return 0;
+        return (uint32_t)h_scalar_[0];
+    }
+
+    bool copy_logits(float* out, size_t n) const override {
+        if (!loaded_ || n != (size_t)V_) return false;
+        return cudaMemcpyAsync(out, d_logits_, n * sizeof(float), cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
+               cudaStreamSynchronize(stream_) == cudaSuccess;
+    }
+
+private:
+    MxwHeader hdr_{};
+    EngineMemoryUsage mem_{};
+    mxw_cuda::DeviceArena arena_;
+    cudaStream_t stream_ = nullptr;
+    int* h_scalar_ = nullptr;
+    bool loaded_ = false;
+    int L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, max_seq_ = 0, pos_valid_ = 0;
+    int embed_dt_ = 0, head_dt_ = 0;
+    float eps_ = 1e-6f, theta_ = 1e6f;
+    std::vector<LayerW> layers_;
+    const void *embed_qs_ = nullptr, *head_qs_ = nullptr;
+    const float *embed_sc_ = nullptr, *head_sc_ = nullptr, *final_norm_ = nullptr;
+    float *kc_ = nullptr, *vc_ = nullptr, *d_x_ = nullptr, *d_xn_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr, *d_act_ = nullptr,
+          *d_cs_ = nullptr, *d_logits_ = nullptr, *d_bval_ = nullptr;
+    int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
+    uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
+};
+
+}  // namespace
+
+std::unique_ptr<InferenceEngine> create_cuda_engine() { return std::make_unique<CudaEngine>(); }
+
+}  // namespace mxw

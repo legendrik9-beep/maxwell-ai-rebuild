@@ -17,4 +17,38 @@ cudaError_t gemv_q8_f32(const int8_t* qs, const float* scales, const float* x, f
 size_t gemv_smem_bytes(int K);
 void   gemv_print_attrs(int rows_per_warp);  // regs / smem / occupancy via CUDA runtime
 
+// ===================== Stage B2: fused layer kernels (decode, B=1, FP32 activations) =====================
+// dtype codes: 1 = Q4_S, 2 = Q8_S (== MxwDtype).
+// Embedding lookup: x[H] = dequant_row(embed, token)
+cudaError_t embed_lookup(int dtype, const void* qs, const float* scales, int token, float* x, int H, cudaStream_t st);
+// cs[0..D/2) = cos, cs[D/2..D) = sin of pos * theta^(-2j/D) (computed in double)
+cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st);
+// F1+F2: RMSNorm prolog + fused Q/K/V projection (all Q4_S). out = [q(Mq) | k(Mk) | v(Mk)]
+cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const float* const sc[3], const float* x, const float* norm_w,
+                         float* out, int Mq, int Mk, int K, float eps, cudaStream_t st);
+// F3: per-head QK-RMSNorm + RoPE (in place on q/k inside qkv) + KV write at `pos` (FP32 KV).
+// kc/vc are the per-layer bases, layout [nKV][max_seq][D].
+cudaError_t qknorm_rope_kv(float* qkv, const float* q_norm, const float* k_norm, const float* cs, float* kc, float* vc,
+                           int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
+// GQA decode attention over positions 0..len-1 (FP32 KV, D == 128).
+cudaError_t attention_decode(const float* q, const float* kc, const float* vc, float* out,
+                             int len, int max_seq, int nH, int nKV, cudaStream_t st);
+// F5: out[row] = resid[row] + W[row,:] * x   (Q4_S; resid may alias out)
+cudaError_t gemv_q4_resid(const uint32_t* qs, const float* scales, const float* x, const float* resid, float* out,
+                          int M, int K, cudaStream_t st);
+// F4: RMSNorm prolog + gate/up + SwiGLU:  out[i] = silu(gate_i . xn) * (up_i . xn)   (Q4_S)
+cudaError_t gateup_swiglu_q4(const uint32_t* gq, const float* gs, const uint32_t* uq, const float* us,
+                             const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st);
+// F6: final RMSNorm (1 block, xn -> scratch, K <= 4096) then LM head (Q4_S/Q8_S) reading xn
+//     + logit write + per-block argmax partials.
+cudaError_t final_rms_norm(const float* x, const float* norm_w, float* xn, int K, float eps, cudaStream_t st);
+int         lmhead_num_blocks(int M);
+cudaError_t lmhead_fused(int dtype, const void* qs, const float* scales, const float* xn,
+                         float* logits, float* blk_val, int* blk_idx, int M, int K, cudaStream_t st);
+cudaError_t argmax_final(const float* blk_val, const int* blk_idx, int n, int* out_idx, cudaStream_t st);
+// GPU sampling (temperature / top-k / top-p), single block; result token written to out[0].
+cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
+                          uint64_t seed, uint64_t counter, int* out, cudaStream_t st);
+void fused_print_attrs();
+
 } // namespace mxw_cuda

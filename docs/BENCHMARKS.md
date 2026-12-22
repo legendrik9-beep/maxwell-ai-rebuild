@@ -43,3 +43,18 @@ Laufparameter: `llama-bench -p 128,512 -n 128 -ngl 99 -t 4`, Peak-VRAM via `nvid
 | 2048×1024 | Q8 | 1,3e-7 | 22,86 | 87,9 |
 
 Occupancy: K≤3072 → 4 Blöcke/SMM (32 Warps); K=6144 (27.648 B Shmem) → 2 Blöcke/SMM.
+
+## 5. CUDA-Engine B2 (`Qwen3-0.6B`, `FP32 KV`, `tests/test_cuda_engine.cpp`)
+`artifacts/qwen3-0.6b.mxw` (`Q4_S` Layer-Linears, `Q8_S` tied `embed_tokens`/`lm_head`), `max_seq_len=4096`, `nvcc -O3 -arch=sm_50`, Prompt `"The capital of France is"` (5 Tokens) + 32 Greedy-Schritte.
+
+| Metrik | Wert | Referenz / Hinweis |
+|---|---:|---|
+| Logit `max_abs_err` vs. CPU | `8.2016e-05` | `max_rel_err = 5.084e-06`, `mean_rel = 1.966e-06` |
+| Teacher-forced Top-1 Match | `37/37` | 5 Prompt + 32 Greedy-Schritte |
+| Freilauf (CUDA `prefill` + Greedy vs. CPU) | `32/32` | `compute_logits=false` für Zwischen-Tokens |
+| Sampling (64 Ziehungen, `T=0.8`, `top_k=40`, `top_p=0.9`) | `0` außerhalb Top-40 | 26 distinct; `fixed-seed=42`: 30 distinct |
+| F6 `lm_head` Q8 allein (`151936×1024`, 175,0 MB) | `7.341 ms` (`23.84 GB/s`) | B1 `gemv_q8_f32`: `6.825 ms` (`25.65 GB/s`), `max|Δ|=0` |
+| F6 `final_rms_norm` + `lm_head` + `argmax_final` | `7.359 ms` (`23.78 GB/s`) | 1-Block-`final_rms_norm` in 4-KiB-Scratch |
+| Decode-Speed (128 Tokens, Greedy, 4B D2H/Token) | **`41.30 tok/s`** (`24.21 ms/Token`) | `llama.cpp` `tg128`: `33.96 tok/s` |
+| Peak-VRAM (`cudaMemGetInfo` Delta) | `1326.4 MiB` | Arena: `429.7` Gew. + `896.0` FP32-KV + `0.70` Akt. MiB |
+| Peak-VRAM (`nvidia-smi`) | `1355 MiB` | vor Laden: `29 MiB` |
