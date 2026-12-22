@@ -1,0 +1,111 @@
+#pragma once
+
+#include "mxw_format.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace mxw {
+
+/* KV-cache storage precision.
+ * On Quadro K620 (2 GiB DDR3), INT8 per-head-per-token symmetric KV with FP32 scale
+ * keeps Qwen3-1.7B @ 4k context comfortably below 1.85 GiB VRAM. */
+enum class KvCacheDtype : uint32_t {
+    FP32 = 0,
+    INT8 = 1
+};
+
+enum class BackendKind : uint32_t {
+    CPU  = 0,
+    CUDA = 1
+};
+
+struct EngineConfig {
+    uint32_t     max_seq_len       = 4096;
+    uint32_t     prefill_chunk_size = 128; /* Static arena reservation for chunked prefill */
+    KvCacheDtype kv_dtype          = KvCacheDtype::INT8;
+    uint32_t     num_threads       = 0;    /* 0 = auto (CPU backend) */
+    int32_t      device_id         = 0;    /* CUDA device index */
+};
+
+struct SamplingParams {
+    float    temperature = 0.0f;    /* 0.0 = greedy argmax */
+    float    top_p       = 1.0f;    /* (0, 1]; 1.0 disables nucleus filtering */
+    uint32_t top_k       = 0;       /* 0 disables top-k filtering */
+    uint64_t seed        = 42;
+};
+
+struct EngineMemoryUsage {
+    uint64_t weights_bytes     = 0;
+    uint64_t kv_cache_bytes    = 0;
+    uint64_t activations_bytes = 0;
+
+    uint64_t total_bytes() const {
+        return weights_bytes + kv_cache_bytes + activations_bytes;
+    }
+};
+
+/* Backend-agnostic inference contract for CPU reference and CUDA (sm_50).
+ *
+ * Hot-path invariants:
+ * - Zero dynamic memory allocation inside forward_token() / sample_next_token().
+ * - Zero PCIe bulk traffic during decode: only the 4-byte token ID crosses
+ *   between host and device (use copy_logits() only for verification/golden tests).
+ */
+class InferenceEngine {
+public:
+    virtual ~InferenceEngine() = default;
+
+    /* Load .mxw weights and pre-allocate static arenas (KV cache + scratchpad). */
+    virtual bool load(const std::string& mxw_path,
+                      const EngineConfig& cfg,
+                      std::string* err = nullptr) = 0;
+
+    /* Reset KV cache state for a new sequence without freeing arenas. */
+    virtual void reset_kv_cache() = 0;
+
+    virtual const MxwHeader&  model_config() const = 0;
+    virtual EngineMemoryUsage memory_usage() const = 0;
+    virtual BackendKind       backend_kind() const = 0;
+
+    /* Run one transformer forward step for token_id at sequence position pos.
+     * When compute_logits is true, leaves output logits inside the engine's internal buffer.
+     * When false, skips final norm + lm_head (useful for intermediate prefill tokens). */
+    virtual bool forward_token(uint32_t token_id,
+                               uint32_t pos,
+                               bool compute_logits = true,
+                               std::string* err = nullptr) = 0;
+
+    /* Sample the next token ID from the internal logits buffer. */
+    virtual uint32_t sample_next_token(const SamplingParams& params) = 0;
+
+    /* Prefill a sequence of tokens starting at start_pos.
+     * Backends (e.g., CUDA) may override this with batched matrix-matrix kernels. */
+    virtual bool prefill(const uint32_t* tokens,
+                         size_t count,
+                         uint32_t start_pos,
+                         std::string* err = nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+            const bool compute_logits = (i + 1 == count);
+            if (!forward_token(tokens[i], start_pos + static_cast<uint32_t>(i), compute_logits, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* Verification hook: copy the current logits vector (length == vocab_size) to host memory.
+     * Must NOT be called on the decode hot path. */
+    virtual bool copy_logits(float* out_logits, size_t vocab_size) const = 0;
+};
+
+/* Backend factory functions. */
+std::unique_ptr<InferenceEngine> create_cpu_engine();
+
+#ifdef MXW_ENABLE_CUDA
+std::unique_ptr<InferenceEngine> create_cuda_engine();
+#endif
+
+} /* namespace mxw */
