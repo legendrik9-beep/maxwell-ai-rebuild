@@ -95,6 +95,84 @@ static Result run(const Shape& s, int R) {
     return {maxabs, maxabs / maxref, gbs};
 }
 
+struct GemmShape { const char* name; int M, N, K; bool resid; };
+struct GemmResult { double err_abs, err_rel, gflops; };
+
+static GemmResult run_gemm(const GemmShape& s) {
+    const int bpr = s.K / 32;
+    const size_t nb = (size_t)s.M * bpr;
+    const size_t qbytes = nb * 16;
+    std::vector<uint8_t> hq(qbytes);
+    std::vector<float> hs(nb), hx((size_t)s.N * s.K), hres((size_t)s.N * s.M), hy((size_t)s.N * s.M);
+    for (size_t i = 0; i < qbytes; i += 4) { uint32_t v = rnd() ^ (rnd() << 16); memcpy(&hq[i], &v, 4); }
+    for (auto& v : hs) v = (0.002f + 0.01f * (rnd() & 0xFFFF) / 65536.0f);
+    for (auto& v : hx) v = rndf();
+    for (auto& v : hres) v = s.resid ? rndf() : 0.f;
+
+    // CPU reference (double) on a sample of rows (all rows for small shapes, up to 256 rows for large)
+    std::vector<double> ref((size_t)s.N * s.M, 0.0);
+    // Dequantize W once into double [M, K] only for checked rows to keep test fast
+    const int check_n = s.N;
+    const int step_m = (s.M > 512 && s.N > 32) ? 7 : 1;
+    std::vector<float> wrow(s.K);
+    for (int m = 0; m < s.M; m += step_m) {
+        for (int b = 0; b < bpr; ++b) {
+            const size_t bi = (size_t)m * bpr + b;
+            const uint32_t* q = (const uint32_t*)&hq[bi * 16];
+            const float sc = hs[bi];
+            for (int i = 0; i < 32; ++i)
+                wrow[b * 32 + i] = (float)((int)((q[i >> 3] >> ((i & 7) << 2)) & 0xF) - 8) * sc;
+        }
+        for (int n = 0; n < check_n; ++n) {
+            double acc = s.resid ? (double)hres[(size_t)n * s.M + m] : 0.0;
+            const float* xn = &hx[(size_t)n * s.K];
+            for (int k = 0; k < s.K; ++k) acc += (double)wrow[k] * (double)xn[k];
+            ref[(size_t)n * s.M + m] = acc;
+        }
+    }
+
+    uint32_t* dq; float *ds, *dx, *dy;
+    CK(cudaMalloc(&dq, qbytes)); CK(cudaMalloc(&ds, nb * 4));
+    CK(cudaMalloc(&dx, hx.size() * 4)); CK(cudaMalloc(&dy, hy.size() * 4));
+    CK(cudaMemcpy(dq, hq.data(), qbytes, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(ds, hs.data(), nb * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    if (s.resid) CK(cudaMemcpy(dy, hres.data(), hres.size() * 4, cudaMemcpyHostToDevice));
+    else         CK(cudaMemset(dy, 0xFF, hy.size() * 4));
+
+    // Verify in-place residual aliasing (y == resid) when s.resid == true
+    CK(mxw_cuda::gemm_q4_f32(dq, ds, dx, dy, s.resid ? dy : nullptr, s.M, s.N, s.K, 0));
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(hy.data(), dy, hy.size() * 4, cudaMemcpyDeviceToHost));
+
+    double maxabs = 0, maxref = 1.0;
+    for (int m = 0; m < s.M; m += step_m) {
+        for (int n = 0; n < check_n; ++n) {
+            const size_t idx = (size_t)n * s.M + m;
+            double d = std::fabs((double)hy[idx] - ref[idx]);
+            if (!(d == d)) d = 1e30;
+            maxabs = std::max(maxabs, d);
+            maxref = std::max(maxref, std::fabs(ref[idx]));
+        }
+    }
+
+    // Benchmark GFLOP/s
+    const int WARM = 5, ITERS = (s.N >= 64 && s.K >= 2048) ? 20 : 40;
+    for (int i = 0; i < WARM; ++i)
+        CK(mxw_cuda::gemm_q4_f32(dq, ds, dx, dy, s.resid ? dy : nullptr, s.M, s.N, s.K, 0));
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    CK(cudaEventRecord(e0));
+    for (int i = 0; i < ITERS; ++i)
+        CK(mxw_cuda::gemm_q4_f32(dq, ds, dx, dy, s.resid ? dy : nullptr, s.M, s.N, s.K, 0));
+    CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+    float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
+    const double flops = 2.0 * (double)s.M * (double)s.N * (double)s.K;
+    const double gflops = flops / ((ms / ITERS) * 1e-3) / 1e9;
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    cudaFree(dq); cudaFree(ds); cudaFree(dx); cudaFree(dy);
+    return {maxabs, maxabs / maxref, gflops};
+}
+
 int main(int argc, char** argv) {
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
     printf("Device: %s sm_%d%d, %d SMM, %.0f MiB\n", p.name, p.major, p.minor, p.multiProcessorCount, p.totalGlobalMem / 1048576.0);
@@ -140,6 +218,38 @@ int main(int argc, char** argv) {
             if (!err_ok || (R == 2 && !bw_ok)) ++fails;  // R=2 is the production variant; R=1 only informational for BW
         }
     }
+
+    printf("\n=== Phase 5C: gemm_q4_f32 (sm_50 custom tiled GEMM) ===\n");
+    mxw_cuda::gemm_print_attrs();
+    const GemmShape gshapes[] = {
+        {"odd N=1  K=1024",        1024,   1, 1024, false},
+        {"odd N=7  K=1024",        2048,   7, 1024, false},
+        {"odd M=777 N=29 K=128",    777,  29,  128, false},
+        {"odd M=777 N=29 rs",       777,  29,  128, true},
+        {"odd N=29 K=2048",        2048,  29, 2048, false},
+        {"odd M=777 N=67 K=128",    777,  67,  128, false},
+        {"odd M=777 N=67 rs",       777,  67,  128, true},
+        {"0.6B q_proj  N=64",      2048,  64, 1024, false},
+        {"0.6B q_proj  N=128",     2048, 128, 1024, false},
+        {"0.6B gate/up N=128",     3072, 128, 1024, false},
+        {"1.7B q/o     N=64",      2048,  64, 2048, false},
+        {"1.7B q/o     N=128",     2048, 128, 2048, false},
+        {"1.7B o+resid N=128",     2048, 128, 2048, true},
+        {"1.7B gate/up N=128",     6144, 128, 2048, false},
+        {"1.7B down    N=128",     2048, 128, 6144, false},
+        {"1.7B down+rs N=128",     2048, 128, 6144, true},
+    };
+    printf("%-24s %6s %4s %5s %5s | %-10s %-10s | %9s | status\n",
+           "shape", "M", "N", "K", "resid", "abs_err", "rel_err", "GFLOP/s");
+    for (const GemmShape& gs : gshapes) {
+        GemmResult r = run_gemm(gs);
+        bool err_ok = r.err_rel < 1e-4;
+        printf("%-24s %6d %4d %5d %5s | %-10.3e %-10.3e | %9.2f | %s\n",
+               gs.name, gs.M, gs.N, gs.K, gs.resid ? "yes" : "no", r.err_abs, r.err_rel, r.gflops,
+               err_ok ? "OK" : "FAIL");
+        if (!err_ok) ++fails;
+    }
+
     printf("\nTolerance: max|d| / max(1, max|ref|) < 1e-4 ; gate >= %.1f GB/s (%.0f%% of %.1f)\n", GATE_GBS, 100 * GATE_GBS / BASELINE_GBS, BASELINE_GBS);
     printf("RESULT: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

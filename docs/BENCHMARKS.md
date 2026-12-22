@@ -85,3 +85,39 @@ Occupancy: K≤3072 → 4 Blöcke/SMM (32 Warps); K=6144 (27.648 B Shmem) → 2 
 | Sampling (64 Ziehungen, `T=0.8`, `top_k=40`, `top_p=0.9`) | `0` außerhalb Top-40 | 25 distinct; `fixed-seed=42`: 29 distinct |
 | Peak-VRAM (`cudaMemGetInfo` Delta) | `1408.2 MiB` | nach Load: `1406.2 MiB` (Arena: `1174.3` Gew. + `231.0` KV + `0.84` Akt. MiB) |
 | Peak-VRAM (`nvidia-smi`) | **`1435 MiB`** | vor Laden: `27 MiB`; Hard Gate `<= 1760 MiB` (`llama.cpp`: `1499 MiB`) |
+
+## 7. CUDA-Engine Phase 5C (Chunked Prefill: Custom `gemm_q4_f32` & Batched Causal GQA-2:1 Attention)
+`nvcc -O3 -arch=sm_50`, kein cuBLAS, genau ein `cudaMalloc` (`DeviceArena`), kein FP16-Math, kein `dp4a`. Alle GEMM-Kernel: `local(spill)=0 B`.
+- `gemm_q4_128x64` (`N > 32`): `regs=89` (`_rs`: `80`), `static_smem=25600 B`, `2 blk/SMM (16 warps)`, Software-Prefetch + `uint2` Q4_S-Loads.
+- `gemm_q4_64x32` (`N <= 32`): `regs=48` (`_rs`: `47`), `static_smem=13312 B`, `4 blk/SMM (16 warps)`.
+
+### 7.1 Isolierter `gemm_q4_f32`-Unit-Test (`tests/test_cuda_kernels.cu`)
+| Shape | M | N | K | resid | `max_rel` (`< 1e-4`) | GFLOP/s | Status |
+|---|---:|---:|---:|:---:|---:|---:|:---:|
+| `odd N=1 K=1024` | 1024 | 1 | 1024 | no | `8.362e-07` | `9.48` | OK |
+| `odd N=7 K=1024` | 2048 | 7 | 1024 | no | `1.180e-06` | `75.13` | OK |
+| `odd M=777 N=29 K=128` | 777 | 29 | 128 | no | `4.616e-07` | `158.63` | OK |
+| `odd M=777 N=29 rs` | 777 | 29 | 128 | yes | `2.489e-07` | `141.75` | OK |
+| `odd N=29 K=2048` | 2048 | 29 | 2048 | no | `1.349e-06` | `264.69` | OK |
+| `odd M=777 N=67 K=128` | 777 | 67 | 128 | no | `3.256e-07` | `163.32` | OK |
+| `odd M=777 N=67 rs` | 777 | 67 | 128 | yes | `1.744e-07` | `148.55` | OK |
+| `0.6B q_proj N=64` | 2048 | 64 | 1024 | no | `1.263e-06` | `439.27` | OK |
+| `0.6B q_proj N=128` | 2048 | 128 | 1024 | no | `1.021e-06` | `460.37` | OK |
+| `0.6B gate/up N=128` | 3072 | 128 | 1024 | no | `1.097e-06` | `493.70` | OK |
+| `1.7B q/o N=64` | 2048 | 64 | 2048 | no | `1.564e-06` | `440.87` | OK |
+| `1.7B q/o N=128` | 2048 | 128 | 2048 | no | `1.433e-06` | `468.42` | OK |
+| `1.7B o+resid N=128` | 2048 | 128 | 2048 | yes | `1.737e-06` | `465.33` | OK |
+| `1.7B gate/up N=128` | 6144 | 128 | 2048 | no | `1.476e-06` | **`498.04`** | OK |
+| `1.7B down N=128` | 2048 | 128 | 6144 | no | `2.511e-06` | `477.09` | OK |
+| `1.7B down+rs N=128` | 2048 | 128 | 6144 | yes | `2.925e-06` | `458.30` | OK |
+
+### 7.2 End-to-End Prefill-Äquivalenz & Benchmarks (`INT8 KV`, `max_seq=4096`, `chunk=128`)
+- **Äquivalenz (`prefill()` vs. token-weises `forward_token()` + 16 Greedy-Folgetokens):**
+  - `Qwen3-0.6B` `INT8 KV`: `count=5` (`rel=1.032e-02`, `16/16`), `count=37` (`rel=8.712e-03`, `16/16`), `count=150` (`rel=7.141e-03`, `16/16`), `multi(13+135@13)` (`rel=1.189e-02`, `16/16`) — alle `MATCH [OK]`.
+  - `Qwen3-0.6B` `FP32 KV`: `count=5` (`rel=4.301e-06`, `16/16`), `count=37` (`rel=1.789e-06`, `16/16`), `count=150` (`rel=1.573e-06`, `16/16`), `multi(13+135@13)` (`rel=1.057e-06`, `16/16`) — alle `MATCH [OK]`.
+  - `Qwen3-1.7B` `INT8 KV`: `count=5` (`rel=4.198e-03`, `16/16`), `count=37` (`rel=6.285e-03`, `16/16`), `count=150` (`rel=5.133e-03`, `16/16`), `multi(13+135@13)` (`rel=5.500e-03`, `16/16`) — alle `MATCH [OK]`.
+
+| Modell | `pp128` (avg / best) | `pp512` (avg / best) | `tg128` | `2k` / `4k` Decode | Peak VRAM (`nvidia-smi` / `cudaMemGetInfo`) | `llama.cpp` Baseline |
+|---|---:|---:|---:|---:|---:|---|
+| **Qwen3-0.6B** | **`439.57`** / `439.79 tok/s` | `354.80` / `354.99 tok/s` | **`40.96 tok/s`** | `30.87` / `25.12 tok/s` (`4095 OK`) | **`695 MiB`** / `665.6 MiB` (Akt. `4.89 MiB`) | `328.65` / `433.07` / `33.96 tok/s`, `785 MiB` |
+| **Qwen3-1.7B** | **`156.88`** / `157.04 tok/s` | `145.69` / `145.80 tok/s` | **`16.94 tok/s`** | `14.93` / `13.44 tok/s` (`4095 OK`) | **`1443 MiB`** / `1416.2 MiB` (Akt. `8.91 MiB`) | `122.27` / `171.01` / `15.53 tok/s`, `1499 MiB` |

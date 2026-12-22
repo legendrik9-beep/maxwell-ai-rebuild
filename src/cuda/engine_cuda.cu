@@ -1,5 +1,5 @@
-// Maxwell-LLM CUDA engine (Phase 5A: FP32 & INT8 KV, Split-K GQA 2:1 Flash-Decoding, fused decode kernels).
-// One cudaMalloc (DeviceArena) in load(); no allocation in forward_token()/sample_next_token().
+// Maxwell-LLM CUDA engine (Phase 5C: Chunked Prefill Q4_S GEMM + FP32/INT8 KV + Split-K GQA 2:1).
+// One cudaMalloc (DeviceArena) in load(); no allocation in forward_token()/prefill()/sample_next_token().
 #define MXW_ENABLE_CUDA 1
 #include "engine.h"
 #include "arena.cuh"
@@ -43,7 +43,7 @@ public:
     bool load(const std::string& path, const EngineConfig& cfg, std::string* err) override {
         loaded_ = false;
         if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
-        if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; }
+        if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; h_tokens_ = nullptr; }
         if (cfg.kv_dtype != KvCacheDtype::FP32 && cfg.kv_dtype != KvCacheDtype::INT8) {
             set_err(err, "unsupported kv_dtype");
             return false;
@@ -123,9 +123,23 @@ public:
         const size_t qkv_n = (size_t)(nH_ + 2 * nKV_) * D_;
         const int    nblk  = mxw_cuda::lmhead_num_blocks(V_);
         const size_t part_n = (size_t)nH_ * mxw_cuda::kAttnMaxSplits;
+        prefill_chunk_ = (cfg.prefill_chunk_size > 1) ? (int)std::min<uint32_t>(cfg.prefill_chunk_size, (uint32_t)max_seq_) : 0;
+        size_t prefill_act = 0;
+        size_t p_attn_q = 0, p_attn_k = 0, p_attn_v = 0, p_attn_o = 0, p_mlp_g = 0, p_slab_bytes = 0;
+        if (prefill_chunk_ > 0) {
+            const size_t C = (size_t)prefill_chunk_;
+            p_attn_q = A(C * nH_ * D_ * sizeof(float));
+            p_attn_k = A(C * nKV_ * D_ * sizeof(float));
+            p_attn_v = A(C * nKV_ * D_ * sizeof(float));
+            p_attn_o = A(C * nH_ * D_ * sizeof(float));
+            p_mlp_g  = A(C * I_ * sizeof(float));
+            p_slab_bytes = std::max(p_attn_q + p_attn_k + p_attn_v + p_attn_o, 2 * p_mlp_g);
+            prefill_act = 2 * A(C * H_ * sizeof(float)) + p_slab_bytes +
+                          A(C * D_ * sizeof(float)) + A(C * sizeof(uint32_t));
+        }
         const size_t act = A(H_ * 4) + A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) + A((size_t)I_ * 4) + A(D_ * 4) +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
-                           A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256);
+                           A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) + prefill_act;
         const size_t total = A(payload) + kv_arena + act + 4096;
         CK(arena_.init(total), "cudaMalloc(arena)");   // <-- the single cudaMalloc
 
@@ -157,8 +171,29 @@ public:
         d_bidx_ = arena_.alloc_n<int>(nblk);
         d_argmax_ = arena_.alloc_n<int>(4);
         d_sample_ = arena_.alloc_n<int>(4);
+        d_px_ = d_pxn_ = d_pq_ = d_pk_ = d_pv_ = d_pattn_ = d_pgate_ = d_pup_ = d_pcs_ = nullptr;
+        d_ptok_ = nullptr;
+        bool prefill_ok = true;
+        if (prefill_chunk_ > 0) {
+            const size_t C = (size_t)prefill_chunk_;
+            d_px_  = arena_.alloc_n<float>(C * H_);
+            d_pxn_ = arena_.alloc_n<float>(C * H_);
+            char* p_slab = static_cast<char*>(arena_.alloc(p_slab_bytes));
+            d_pcs_ = arena_.alloc_n<float>(C * D_);
+            d_ptok_ = arena_.alloc_n<uint32_t>(C);
+            if (!d_px_ || !d_pxn_ || !p_slab || !d_pcs_ || !d_ptok_) {
+                prefill_ok = false;
+            } else {
+                d_pq_    = reinterpret_cast<float*>(p_slab);
+                d_pk_    = reinterpret_cast<float*>(p_slab + p_attn_q);
+                d_pv_    = reinterpret_cast<float*>(p_slab + p_attn_q + p_attn_k);
+                d_pattn_ = reinterpret_cast<float*>(p_slab + p_attn_q + p_attn_k + p_attn_v);
+                d_pgate_ = reinterpret_cast<float*>(p_slab);
+                d_pup_   = reinterpret_cast<float*>(p_slab + p_mlp_g);
+            }
+        }
         const bool kv_ok = is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_);
-        if (!wbase || !kv_ok || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
+        if (!wbase || !kv_ok || !prefill_ok || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
             !d_part_o_ || !d_part_m_ || !d_part_l_ || !d_logits_ || !d_bval_ ||
             !d_bidx_ || !d_argmax_ || !d_sample_) { set_err(err, "arena overflow"); return false; }
         mem_.weights_bytes = payload;
@@ -166,7 +201,11 @@ public:
         mem_.activations_bytes = arena_.used() - before_act;
 
         CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
-        CK(cudaMallocHost(reinterpret_cast<void**>(&h_scalar_), 256), "cudaMallocHost(scalar)");
+        const size_t h_pin_bytes = 256 + (prefill_chunk_ > 0 ? A((size_t)prefill_chunk_ * sizeof(uint32_t)) : 0);
+        CK(cudaMallocHost(reinterpret_cast<void**>(&h_scalar_), h_pin_bytes), "cudaMallocHost(scalar+tokens)");
+        h_tokens_ = (prefill_chunk_ > 0)
+                        ? reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(h_scalar_) + 256)
+                        : nullptr;
 
         // ---- weight upload: file payload -> arena through 2 x 8 MiB pinned staging halves ----
         {
@@ -261,10 +300,79 @@ public:
         return true;
     }
 
-    // Prefill: all intermediate tokens skip final norm + lm_head; only the last token produces logits.
+    // Chunked Prefill (Phase 5C): batched Q4_S GEMM + Causal GQA-2:1 Attention; only last token runs lm_head.
     bool prefill(const uint32_t* tokens, size_t count, uint32_t start_pos, std::string* err) override {
-        for (size_t i = 0; i < count; ++i)
-            if (!forward_token(tokens[i], start_pos + (uint32_t)i, /*compute_logits=*/i + 1 == count, err)) return false;
+        if (!loaded_) { set_err(err, "engine not loaded"); return false; }
+        if (count == 0) return true;
+        if (!tokens) { set_err(err, "null tokens"); return false; }
+        if ((size_t)start_pos + count > (size_t)max_seq_) { set_err(err, "pos out of range"); return false; }
+        for (size_t i = 0; i < count; ++i) {
+            if (tokens[i] >= (uint32_t)V_) { set_err(err, "token out of range"); return false; }
+        }
+        if (prefill_chunk_ <= 1 || count == 1) {
+            for (size_t i = 0; i < count; ++i)
+                if (!forward_token(tokens[i], start_pos + (uint32_t)i, /*compute_logits=*/i + 1 == count, err)) return false;
+            return true;
+        }
+
+        namespace K = mxw_cuda;
+        cudaStream_t st = stream_;
+        const size_t kv_layer_slots = (size_t)nKV_ * max_seq_;
+        const size_t kv_layer = kv_layer_slots * D_;
+        const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
+
+        for (size_t off = 0; off < count; ) {
+            const int C = (int)std::min<size_t>(count - off, (size_t)prefill_chunk_);
+            const uint32_t chunk_pos = start_pos + (uint32_t)off;
+            const bool is_last = (off + (size_t)C == count);
+            if (C == 1) {
+                if (!forward_token(tokens[off], chunk_pos, is_last, err)) return false;
+                off += 1;
+                continue;
+            }
+            if (off > 0) CK(cudaStreamSynchronize(st), "prefill chunk sync");
+            std::memcpy(h_tokens_, tokens + off, (size_t)C * sizeof(uint32_t));
+            CK(cudaMemcpyAsync(d_ptok_, h_tokens_, (size_t)C * sizeof(uint32_t), cudaMemcpyHostToDevice, st), "H2D tokens");
+            CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_, d_px_, C, H_, st), "embed_batched");
+            CK(K::rope_table_batched((int)chunk_pos, C, theta_, D_, d_pcs_, st), "rope_batched");
+
+            for (int l = 0; l < L_; ++l) {
+                const LayerW& w = layers_[l];
+                CK(K::rmsnorm_batched(d_px_, w.in_norm, d_pxn_, C, H_, eps_, st), "in_norm");
+                CK(K::gemm_q4_f32(w.qs[W_Q], w.sc[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_, st), "q_proj");
+                CK(K::gemm_q4_f32(w.qs[W_K], w.sc[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_, st), "k_proj");
+                CK(K::gemm_q4_f32(w.qs[W_V], w.sc[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_, st), "v_proj");
+                if (is_i8) {
+                    CK(K::qknorm_rope_kv_batched_i8(d_pq_, d_pk_, d_pv_, w.q_norm, w.k_norm, d_pcs_,
+                                                    kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
+                                                    vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
+                                                    (int)chunk_pos, C, max_seq_, nH_, nKV_, eps_, st), "qknorm_kv_batched_i8");
+                    CK(K::attention_prefill_i8(d_pq_, kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
+                                               vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
+                                               d_pattn_, (int)chunk_pos, C, max_seq_, nH_, nKV_, st), "attn_prefill_i8");
+                } else {
+                    CK(K::qknorm_rope_kv_batched(d_pq_, d_pk_, d_pv_, w.q_norm, w.k_norm, d_pcs_,
+                                                 kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
+                                                 (int)chunk_pos, C, max_seq_, nH_, nKV_, eps_, st), "qknorm_kv_batched");
+                    CK(K::attention_prefill(d_pq_, kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
+                                            d_pattn_, (int)chunk_pos, C, max_seq_, nH_, nKV_, st), "attn_prefill");
+                }
+                CK(K::gemm_q4_f32(w.qs[W_O], w.sc[W_O], d_pattn_, d_px_, d_px_, H_, C, nH_ * D_, st), "o_proj");
+                CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
+                CK(K::gemm_q4_f32(w.qs[W_GATE], w.sc[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_, st), "gate_proj");
+                CK(K::gemm_q4_f32(w.qs[W_UP], w.sc[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_, st), "up_proj");
+                CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
+                CK(K::gemm_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_pgate_, d_px_, d_px_, H_, C, I_, st), "down_proj");
+            }
+            if (is_last) {
+                const float* last_x = d_px_ + (size_t)(C - 1) * H_;
+                CK(K::final_rms_norm(last_x, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
+                CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st), "lm_head(F6)");
+                CK(K::argmax_final(d_bval_, d_bidx_, K::lmhead_num_blocks(V_), d_argmax_, st), "argmax");
+            }
+            off += (size_t)C;
+        }
+        CK(cudaStreamSynchronize(st), "prefill sync");
         return true;
     }
 
@@ -296,9 +404,11 @@ private:
     mxw_cuda::DeviceArena arena_;
     cudaStream_t stream_ = nullptr;
     int* h_scalar_ = nullptr;
+    uint32_t* h_tokens_ = nullptr;
     bool loaded_ = false;
     KvCacheDtype kv_dtype_ = KvCacheDtype::INT8;
     int L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, max_seq_ = 0, pos_valid_ = 0;
+    int prefill_chunk_ = 0;
     int embed_dt_ = 0, head_dt_ = 0;
     float eps_ = 1e-6f, theta_ = 1e6f;
     std::vector<LayerW> layers_;
@@ -309,6 +419,9 @@ private:
     float *d_x_ = nullptr, *d_xn_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr, *d_act_ = nullptr,
           *d_cs_ = nullptr, *d_part_o_ = nullptr, *d_part_m_ = nullptr, *d_part_l_ = nullptr,
           *d_logits_ = nullptr, *d_bval_ = nullptr;
+    float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr, *d_pv_ = nullptr,
+          *d_pattn_ = nullptr, *d_pgate_ = nullptr, *d_pup_ = nullptr, *d_pcs_ = nullptr;
+    uint32_t* d_ptok_ = nullptr;
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
 };

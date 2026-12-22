@@ -85,6 +85,181 @@ static bool check_logits_finite(const std::vector<float>& lg) {
     return true;
 }
 
+// Phase 5C: End-to-end equivalence of chunked prefill() vs token-by-token forward_token()
+static bool test_prefill_equivalence(mxw::InferenceEngine* gpu, const char* kv_label,
+                                     const std::vector<uint32_t>& base_prompt) {
+    const int V = (int)gpu->model_config().vocab_size;
+    std::vector<float> l_ref(V), l_pre(V);
+    const size_t counts[] = {5, 37, 150};
+    const int follow_steps = 16;
+    mxw::SamplingParams greedy;
+    std::string err;
+    bool all_ok = true;
+
+    printf("\n[prefill equiv %s] comparing chunked prefill() vs token-wise forward_token()\n", kv_label);
+    for (size_t cnt : counts) {
+        std::vector<uint32_t> toks(cnt);
+        for (size_t i = 0; i < cnt; ++i) toks[i] = base_prompt[i % base_prompt.size()];
+
+        // 1) Token-wise reference
+        gpu->reset_kv_cache();
+        for (size_t i = 0; i < cnt; ++i) {
+            if (!gpu->forward_token(toks[i], (uint32_t)i, i + 1 == cnt, &err)) {
+                fprintf(stderr, "prefill equiv ref forward failed: %s\n", err.c_str());
+                return false;
+            }
+        }
+        if (!gpu->copy_logits(l_ref.data(), V)) return false;
+        std::vector<uint32_t> ref_follow(follow_steps);
+        uint32_t t = gpu->sample_next_token(greedy);
+        for (int s = 0; s < follow_steps; ++s) {
+            ref_follow[s] = t;
+            if (s + 1 < follow_steps) {
+                if (!gpu->forward_token(t, (uint32_t)cnt + s, true, &err)) return false;
+                t = gpu->sample_next_token(greedy);
+            }
+        }
+
+        // 2) Chunked prefill
+        gpu->reset_kv_cache();
+        if (!gpu->prefill(toks.data(), cnt, 0, &err)) {
+            fprintf(stderr, "prefill equiv prefill() failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!gpu->copy_logits(l_pre.data(), V)) return false;
+        std::vector<uint32_t> pre_follow(follow_steps);
+        t = gpu->sample_next_token(greedy);
+        for (int s = 0; s < follow_steps; ++s) {
+            pre_follow[s] = t;
+            if (s + 1 < follow_steps) {
+                if (!gpu->forward_token(t, (uint32_t)cnt + s, true, &err)) return false;
+                t = gpu->sample_next_token(greedy);
+            }
+        }
+
+        double ma = 0.0, mref = 1.0;
+        for (int k = 0; k < V; ++k) {
+            ma = std::max(ma, (double)std::fabs(l_ref[k] - l_pre[k]));
+            mref = std::max(mref, (double)std::fabs(l_ref[k]));
+        }
+        const double rel = ma / mref;
+        const bool is_i8 = (std::strstr(kv_label, "INT8") != nullptr);
+        const double tol = is_i8 ? 5e-2 : 1e-4;
+        const bool top1_ok = (ref_follow[0] == pre_follow[0]);
+        int follow_match = 0;
+        for (int s = 0; s < follow_steps; ++s) if (ref_follow[s] == pre_follow[s]) ++follow_match;
+        const bool ok = top1_ok && (follow_match == follow_steps) && (rel < tol);
+        all_ok = all_ok && ok;
+        printf("  count=%3zu: max_abs=%.4e max_rel=%.3e top1=%s (%u vs %u) greedy_follow=%d/%d [%s]\n",
+               cnt, ma, rel, top1_ok ? "MATCH" : "DIFF", ref_follow[0], pre_follow[0],
+               follow_match, follow_steps, ok ? "OK" : "FAIL");
+    }
+
+    // Multi-turn case: Turn 1 (13 tokens @ start_pos=0), then Turn 2 (135 tokens @ start_pos=13, chunk 128+7)
+    {
+        const size_t t1_cnt = 13, t2_cnt = 135;
+        std::vector<uint32_t> t1(t1_cnt), t2(t2_cnt);
+        for (size_t i = 0; i < t1_cnt; ++i) t1[i] = base_prompt[i % base_prompt.size()];
+        for (size_t i = 0; i < t2_cnt; ++i) t2[i] = base_prompt[(i + 2) % base_prompt.size()];
+
+        // 1) Token-wise reference
+        gpu->reset_kv_cache();
+        for (size_t i = 0; i < t1_cnt; ++i) {
+            if (!gpu->forward_token(t1[i], (uint32_t)i, false, &err)) {
+                fprintf(stderr, "prefill multi-turn ref t1 failed: %s\n", err.c_str());
+                return false;
+            }
+        }
+        for (size_t i = 0; i < t2_cnt; ++i) {
+            if (!gpu->forward_token(t2[i], (uint32_t)(t1_cnt + i), i + 1 == t2_cnt, &err)) {
+                fprintf(stderr, "prefill multi-turn ref t2 failed: %s\n", err.c_str());
+                return false;
+            }
+        }
+        if (!gpu->copy_logits(l_ref.data(), V)) return false;
+        std::vector<uint32_t> ref_follow(follow_steps);
+        uint32_t t = gpu->sample_next_token(greedy);
+        for (int s = 0; s < follow_steps; ++s) {
+            ref_follow[s] = t;
+            if (s + 1 < follow_steps) {
+                if (!gpu->forward_token(t, (uint32_t)(t1_cnt + t2_cnt + s), true, &err)) return false;
+                t = gpu->sample_next_token(greedy);
+            }
+        }
+
+        // 2) Chunked prefill multi-turn
+        gpu->reset_kv_cache();
+        if (!gpu->prefill(t1.data(), t1_cnt, 0, &err)) {
+            fprintf(stderr, "prefill multi-turn t1 failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!gpu->prefill(t2.data(), t2_cnt, (uint32_t)t1_cnt, &err)) {
+            fprintf(stderr, "prefill multi-turn t2 failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!gpu->copy_logits(l_pre.data(), V)) return false;
+        std::vector<uint32_t> pre_follow(follow_steps);
+        t = gpu->sample_next_token(greedy);
+        for (int s = 0; s < follow_steps; ++s) {
+            pre_follow[s] = t;
+            if (s + 1 < follow_steps) {
+                if (!gpu->forward_token(t, (uint32_t)(t1_cnt + t2_cnt + s), true, &err)) return false;
+                t = gpu->sample_next_token(greedy);
+            }
+        }
+
+        double ma = 0.0, mref = 1.0;
+        for (int k = 0; k < V; ++k) {
+            ma = std::max(ma, (double)std::fabs(l_ref[k] - l_pre[k]));
+            mref = std::max(mref, (double)std::fabs(l_ref[k]));
+        }
+        const double rel = ma / mref;
+        const bool is_i8 = (std::strstr(kv_label, "INT8") != nullptr);
+        const double tol = is_i8 ? 5e-2 : 1e-4;
+        const bool top1_ok = (ref_follow[0] == pre_follow[0]);
+        int follow_match = 0;
+        for (int s = 0; s < follow_steps; ++s) if (ref_follow[s] == pre_follow[s]) ++follow_match;
+        const bool ok = top1_ok && (follow_match == follow_steps) && (rel < tol);
+        all_ok = all_ok && ok;
+        printf("  multi(13+135@13): max_abs=%.4e max_rel=%.3e top1=%s (%u vs %u) greedy_follow=%d/%d [%s]\n",
+               ma, rel, top1_ok ? "MATCH" : "DIFF", ref_follow[0], pre_follow[0],
+               follow_match, follow_steps, ok ? "OK" : "FAIL");
+    }
+    return all_ok;
+}
+
+// Phase 5C: Prefill benchmark (pp128, pp512) using wallclock after sync
+static bool bench_prefill(mxw::InferenceEngine* gpu, const std::vector<uint32_t>& base_prompt) {
+    mxw::SamplingParams greedy;
+    std::string err;
+    const size_t lens[] = {128, 512};
+    printf("\n[prefill bench] chunked prefill (pp128, pp512, INT8 KV):\n");
+    for (size_t n : lens) {
+        std::vector<uint32_t> toks(n);
+        for (size_t i = 0; i < n; ++i) toks[i] = base_prompt[i % base_prompt.size()];
+        // Warmup
+        gpu->reset_kv_cache();
+        if (!gpu->prefill(toks.data(), n, 0, &err)) { fprintf(stderr, "bench_prefill warm: %s\n", err.c_str()); return false; }
+        (void)gpu->sample_next_token(greedy);
+
+        const int RUNS = (n <= 128) ? 5 : 3;
+        double best_sec = 1e30, sum_sec = 0.0;
+        for (int r = 0; r < RUNS; ++r) {
+            gpu->reset_kv_cache();
+            const auto t0 = Clock::now();
+            if (!gpu->prefill(toks.data(), n, 0, &err)) { fprintf(stderr, "bench_prefill run: %s\n", err.c_str()); return false; }
+            (void)gpu->sample_next_token(greedy);  // syncs stream via 4B D2H
+            const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+            best_sec = std::min(best_sec, dt);
+            sum_sec += dt;
+        }
+        const double avg_sec = sum_sec / RUNS;
+        printf("  pp%-3zu: avg=%.3f s (%.2f tok/s), best=%.3f s (%.2f tok/s)\n",
+               n, avg_sec, (double)n / avg_sec, best_sec, (double)n / best_sec);
+    }
+    return true;
+}
+
 // Isolated Split-K GQA 2:1 attention test (verifies num_splits = 1, 3, 6, 12 + combine against CPU ref)
 static bool test_attention_splitk() {
     using namespace mxw_cuda;
@@ -324,6 +499,10 @@ int main(int argc, char** argv) {
                seen.size(), bad, fixed_seen.size(), counter_ok ? "OK" : "FAIL");
     }
 
+    // Phase 5C: prefill equivalence (INT8 KV, incl. --no-cpu / 1.7B) + pp128/pp512 benchmark
+    const bool prefill_i8_ok = test_prefill_equivalence(gpu.get(), "INT8 KV", prompt);
+    const bool prefill_bench_ok = bench_prefill(gpu.get(), prompt);
+
     // decode speed: 128 tokens (short context, pos = 5..132, greedy, 4B D2H/token)
     gpu->reset_kv_cache();
     if (!gpu->prefill(prompt.data(), prompt.size(), 0, &err)) { std::cerr << "speed prefill: " << err << "\n"; return 1; }
@@ -419,10 +598,13 @@ int main(int argc, char** argv) {
             fp32_ok = fp32_ok && (f_top1 == (int)prompt.size()) && (f_mrel < 1e-4);
             printf("[regression FP32 KV] %zu prompt tokens: max_rel=%.3e top1=%d/%zu [%s]\n",
                    prompt.size(), f_mrel, f_top1, prompt.size(), fp32_ok ? "OK" : "FAIL");
+            if (fp32_ok) {
+                fp32_ok = fp32_ok && test_prefill_equivalence(gpu_f.get(), "FP32 KV", prompt);
+            }
         }
     }
 
-    const bool pass = f6_ok && attn_ok && verify_ok && (no_cpu || same >= NG - 2) && bad == 0 && counter_ok && long_ok && fp32_ok;
+    const bool pass = f6_ok && attn_ok && verify_ok && prefill_i8_ok && prefill_bench_ok && (no_cpu || same >= NG - 2) && bad == 0 && counter_ok && long_ok && fp32_ok;
     printf("\nRESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 2;
 }

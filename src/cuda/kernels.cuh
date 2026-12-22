@@ -60,4 +60,39 @@ cudaError_t sample_logits(const float* logits, int V, float temperature, int top
                           uint64_t seed, uint64_t counter, int* out, cudaStream_t st);
 void fused_print_attrs();
 
+// ===================== Phase 5C: Chunked Prefill (Q4_S GEMM + batched helpers) =====================
+// C[N, M] = X[N, K] * W[M, K]^T   (or += resid[N, M] when resid != nullptr; resid may alias C).
+// W is Q4_S (SoA: qs = uint32[M*K/32*4], scales = float[M*K/32]); X, C, resid are FP32 row-major.
+// K must be a multiple of 32 (all Qwen3 matrices are multiples of 128).
+cudaError_t gemm_q4_f32(const uint32_t* qs, const float* scales, const float* x, float* y,
+                        const float* resid, int M, int N, int K, cudaStream_t st = 0);
+void gemm_print_attrs();
+
+// Batched embedding lookup: x[c, 0..H) = dequant_row(embed, tokens[c]) for c in 0..C-1.
+cudaError_t embed_lookup_batched(int dtype, const void* qs, const float* scales,
+                                 const uint32_t* tokens, float* x, int C, int H, cudaStream_t st);
+// Batched RoPE cos/sin table for positions start_pos .. start_pos+C-1 (computed in double).
+// cs layout: [C, D] where [c, 0..D/2) = cos, [c, D/2..D) = sin.
+cudaError_t rope_table_batched(int start_pos, int C, float theta, int D, float* cs, cudaStream_t st);
+// Batched RMSNorm: out[c, :] = rms_norm(x[c, :], norm_w, eps) for c in 0..C-1.
+cudaError_t rmsnorm_batched(const float* x, const float* norm_w, float* out, int C, int H, float eps, cudaStream_t st);
+// Batched per-head QK-RMSNorm + RoPE (in-place on q[C, nH*D]) + KV write at start_pos+c (FP32 or INT8).
+cudaError_t qknorm_rope_kv_batched(float* q, const float* k, const float* v,
+                                   const float* q_norm, const float* k_norm, const float* cs,
+                                   float* kc, float* vc,
+                                   int start_pos, int C, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
+cudaError_t qknorm_rope_kv_batched_i8(float* q, const float* k, const float* v,
+                                      const float* q_norm, const float* k_norm, const float* cs,
+                                      int8_t* kc, float* kc_sc, int8_t* vc, float* vc_sc,
+                                      int start_pos, int C, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
+// Batched Causal GQA-2:1 Attention (Online-Softmax, D == 128):
+// query c attends to KV cache positions 0 .. start_pos + c.
+cudaError_t attention_prefill(const float* q, const float* kc, const float* vc, float* out,
+                              int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st);
+cudaError_t attention_prefill_i8(const float* q, const int8_t* kc, const float* kc_sc,
+                                 const int8_t* vc, const float* vc_sc, float* out,
+                                 int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st);
+// Batched in-place SwiGLU: gate[i] = silu(gate[i]) * up[i] for i in 0..n_elems-1.
+cudaError_t swiglu_batched(float* gate, const float* up, int n_elems, cudaStream_t st);
+
 } // namespace mxw_cuda
