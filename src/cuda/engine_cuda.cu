@@ -420,7 +420,8 @@ public:
         for (size_t i = 0; i < count; ++i) {
             if (tokens[i] >= (uint32_t)V_) { set_err(err, "token out of range"); return false; }
         }
-        if (prefill_chunk_ <= 1 || count == 1) {
+        static constexpr int kPrefillMinChunk = 8;
+        if (prefill_chunk_ < kPrefillMinChunk || count < (size_t)kPrefillMinChunk) {
             for (size_t i = 0; i < count; ++i)
                 if (!forward_token(tokens[i], start_pos + (uint32_t)i, /*compute_logits=*/i + 1 == count, err)) return false;
             return true;
@@ -436,9 +437,12 @@ public:
             const int C = (int)std::min<size_t>(count - off, (size_t)prefill_chunk_);
             const uint32_t chunk_pos = start_pos + (uint32_t)off;
             const bool is_last = (off + (size_t)C == count);
-            if (C == 1) {
-                if (!forward_token(tokens[off], chunk_pos, is_last, err)) return false;
-                off += 1;
+            if (C < kPrefillMinChunk) {
+                for (int i = 0; i < C; ++i) {
+                    const bool compute_logits = is_last && (i + 1 == C);
+                    if (!forward_token(tokens[off + (size_t)i], chunk_pos + (uint32_t)i, compute_logits, err)) return false;
+                }
+                off += (size_t)C;
                 continue;
             }
             if (off > 0) CK(cudaStreamSynchronize(st), "prefill chunk sync");
@@ -488,19 +492,21 @@ public:
     }
 
     uint32_t sample_next_token(const SamplingParams& p) override {
-        if (!loaded_) return 0;
+        if (!loaded_) return kInvalidToken;
         namespace K = mxw_cuda;
         int* src = d_argmax_;
         if (p.temperature > 0.f && p.top_k != 1) {
             if (p.seed != last_seed_) { last_seed_ = p.seed; sample_counter_ = 0; }
             if (K::sample_logits(d_logits_, V_, p.temperature, (int)p.top_k, p.top_p, p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
-                return 0;
+                return kInvalidToken;
             src = d_sample_;
         }
         // the only decode-path transfer: 4 bytes
-        if (cudaMemcpyAsync(h_scalar_, src, sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return 0;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return 0;
-        return (uint32_t)h_scalar_[0];
+        if (cudaMemcpyAsync(h_scalar_, src, sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return kInvalidToken;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return kInvalidToken;
+        const int tok = h_scalar_[0];
+        if (tok < 0 || tok >= V_) return kInvalidToken;
+        return (uint32_t)tok;
     }
 
     bool copy_logits(float* out, size_t n) const override {

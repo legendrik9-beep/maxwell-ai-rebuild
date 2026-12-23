@@ -90,7 +90,7 @@ static bool test_prefill_equivalence(mxw::InferenceEngine* gpu, const char* kv_l
                                      const std::vector<uint32_t>& base_prompt) {
     const int V = (int)gpu->model_config().vocab_size;
     std::vector<float> l_ref(V), l_pre(V);
-    const size_t counts[] = {5, 37, 150};
+    const size_t counts[] = {1, 2, 3, 4, 5, 6, 7, 37, 133, 150};
     const int follow_steps = 16;
     mxw::SamplingParams greedy;
     std::string err;

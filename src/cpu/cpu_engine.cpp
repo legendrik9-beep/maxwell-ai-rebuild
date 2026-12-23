@@ -499,7 +499,7 @@ public:
 
     uint32_t sample_next_token(const SamplingParams& params) override {
         const size_t V = logits_.size();
-        if (V == 0) return 0;
+        if (V == 0) return kInvalidToken;
 
         if (params.temperature <= 0.0f) {
             uint32_t best = 0;

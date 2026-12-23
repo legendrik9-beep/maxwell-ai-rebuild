@@ -9,6 +9,9 @@
 
 namespace mxw {
 
+/* Sentinel token ID returned by sample_next_token() on backend/runtime error. */
+inline constexpr uint32_t kInvalidToken = UINT32_MAX;
+
 /* KV-cache storage precision.
  * On Quadro K620 (2 GiB DDR3), INT8 per-head-per-token symmetric KV with FP32 scale
  * keeps Qwen3-1.7B @ 4k context comfortably below 1.85 GiB VRAM. */

@@ -173,6 +173,116 @@ static GemmResult run_gemm(const GemmShape& s) {
     return {maxabs, maxabs / maxref, gflops};
 }
 
+// Isolated INT8 KV attention equivalence: attention_decode_i8(pos=t) vs attention_prefill_i8(query at pos=t)
+// on the exact same INT8 KV cache content (including Split-K boundary at len=900).
+static int run_attention_i8_equivalence() {
+    printf("\n=== Isolated INT8 Attention: attention_decode_i8 vs attention_prefill_i8 ===\n");
+    const int nH = 16, nKV = 8, D = 128, max_seq = 1024;
+    const size_t kv_slots = (size_t)nKV * max_seq;
+    const size_t kv_elems = kv_slots * D;
+    std::vector<int8_t> hki(kv_elems), hvi(kv_elems);
+    std::vector<float> hks(kv_slots), hvs(kv_slots);
+
+    for (size_t s = 0; s < kv_slots; ++s) {
+        hks[s] = 0.005f + 0.02f * (float)(rnd() & 0xFFFF) / 65536.0f;
+        hvs[s] = 0.005f + 0.02f * (float)(rnd() & 0xFFFF) / 65536.0f;
+        for (int d = 0; d < D; ++d) {
+            int kv = (int)(rnd() % 255) - 127;  // symmetric [-127, 127]
+            int vv = (int)(rnd() % 255) - 127;
+            hki[s * D + d] = (int8_t)kv;
+            hvi[s * D + d] = (int8_t)vv;
+        }
+    }
+
+    struct Case { int len; int C; };
+    const Case cases[] = {
+        {37,  9},
+        {150, 17},
+        {900, 23},
+    };
+    const int maxC = 23;
+    const size_t part_n = (size_t)nH * mxw_cuda::kAttnMaxSplits;
+
+    int8_t *dki = nullptr, *dvi = nullptr;
+    float *dks = nullptr, *dvs = nullptr;
+    float *dq = nullptr, *dout_pre = nullptr, *dout_dec = nullptr;
+    float *dpo = nullptr, *dpm = nullptr, *dpl = nullptr;
+
+    CK(cudaMalloc(&dki, kv_elems));
+    CK(cudaMalloc(&dvi, kv_elems));
+    CK(cudaMalloc(&dks, kv_slots * sizeof(float)));
+    CK(cudaMalloc(&dvs, kv_slots * sizeof(float)));
+    CK(cudaMalloc(&dq, (size_t)maxC * nH * D * sizeof(float)));
+    CK(cudaMalloc(&dout_pre, (size_t)maxC * nH * D * sizeof(float)));
+    CK(cudaMalloc(&dout_dec, (size_t)nH * D * sizeof(float)));
+    CK(cudaMalloc(&dpo, part_n * D * sizeof(float)));
+    CK(cudaMalloc(&dpm, part_n * sizeof(float)));
+    CK(cudaMalloc(&dpl, part_n * sizeof(float)));
+
+    CK(cudaMemcpy(dki, hki.data(), kv_elems, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dvi, hvi.data(), kv_elems, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dks, hks.data(), kv_slots * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dvs, hvs.data(), kv_slots * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::vector<float> hq((size_t)maxC * nH * D);
+    std::vector<float> hpre((size_t)maxC * nH * D);
+    std::vector<float> hdec((size_t)nH * D);
+
+    int local_fails = 0;
+    printf("%-12s %5s %5s %5s | %-10s %-10s | status\n",
+           "case", "len", "C", "pos", "abs_err", "rel_err");
+
+    for (const Case& tc : cases) {
+        const int start_pos = tc.len - tc.C;
+        const size_t q_elems = (size_t)tc.C * nH * D;
+        for (size_t i = 0; i < q_elems; ++i) hq[i] = rndf();
+        CK(cudaMemcpy(dq, hq.data(), q_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(dout_pre, 0xFF, q_elems * sizeof(float)));
+
+        CK(mxw_cuda::attention_prefill_i8(dq, dki, dks, dvi, dvs, dout_pre,
+                                          start_pos, tc.C, max_seq, nH, nKV, 0));
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(hpre.data(), dout_pre, q_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const int check_cs[] = {0, tc.C - 2, tc.C - 1};
+        for (int c : check_cs) {
+            const int pos = start_pos + c;
+            const int dec_len = pos + 1;
+            CK(cudaMemset(dout_dec, 0xFF, (size_t)nH * D * sizeof(float)));
+            CK(mxw_cuda::attention_decode_i8(dq + (size_t)c * nH * D,
+                                             dki, dks, dvi, dvs, dout_dec,
+                                             dpo, dpm, dpl,
+                                             dec_len, max_seq, nH, nKV, 0));
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(hdec.data(), dout_dec, (size_t)nH * D * sizeof(float), cudaMemcpyDeviceToHost));
+
+            double max_abs = 0.0, max_ref = 1.0;
+            bool finite_ok = true;
+            const float* pre_row = hpre.data() + (size_t)c * nH * D;
+            for (int i = 0; i < nH * D; ++i) {
+                if (!std::isfinite(hdec[i]) || !std::isfinite(pre_row[i])) {
+                    finite_ok = false;
+                    max_abs = 1e30;
+                    break;
+                }
+                const double d = std::fabs((double)hdec[i] - (double)pre_row[i]);
+                max_abs = std::max(max_abs, d);
+                max_ref = std::max(max_ref, std::fabs((double)hdec[i]));
+            }
+            const double max_rel = max_abs / max_ref;
+            const bool ok = finite_ok && (max_rel < 1e-4);
+            printf("i8_attn_eq   %5d %5d %5d | %-10.3e %-10.3e | %s\n",
+                   dec_len, tc.C, pos, max_abs, max_rel, ok ? "OK" : "FAIL");
+            if (!ok) ++local_fails;
+        }
+    }
+
+    cudaFree(dki); cudaFree(dvi); cudaFree(dks); cudaFree(dvs);
+    cudaFree(dq); cudaFree(dout_pre); cudaFree(dout_dec);
+    cudaFree(dpo); cudaFree(dpm); cudaFree(dpl);
+    return local_fails;
+}
+
 int main(int argc, char** argv) {
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
     printf("Device: %s sm_%d%d, %d SMM, %.0f MiB\n", p.name, p.major, p.minor, p.multiProcessorCount, p.totalGlobalMem / 1048576.0);
@@ -249,6 +359,8 @@ int main(int argc, char** argv) {
                err_ok ? "OK" : "FAIL");
         if (!err_ok) ++fails;
     }
+
+    fails += run_attention_i8_equivalence();
 
     printf("\nTolerance: max|d| / max(1, max|ref|) < 1e-4 ; gate >= %.1f GB/s (%.0f%% of %.1f)\n", GATE_GBS, 100 * GATE_GBS / BASELINE_GBS, BASELINE_GBS);
     printf("RESULT: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
