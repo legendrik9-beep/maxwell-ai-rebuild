@@ -28,14 +28,25 @@ import numpy as np
 # Constants matching include/mxw_format.h
 MXW_MAGIC = 0x3157584D
 MXW_FORMAT_VERSION = 1
+MXW_FORMAT_VERSION_V2 = 2
 MXW_ALIGNMENT = 256
 MXW_Q4_BLOCK_SIZE = 32
 MXW_Q4_WORDS_PER_BLOCK = 4
 MXW_ARCH_QWEN3 = 1
+MXW_ARCH_LFM3 = 2
+MXW_MAX_LAYERS = 64
 
 MXW_FLAG_TIE_WORD_EMBEDDINGS = 1 << 0
 MXW_FLAG_QK_NORM = 1 << 1
 MXW_FLAG_ATTENTION_BIAS = 1 << 2
+MXW_FLAG_SANDWICH_NORM = 1 << 3
+MXW_FLAG_ATTN_GATE = 1 << 4
+MXW_FLAG_CONV_BIAS = 1 << 5
+MXW_FLAG_ZERO_TAIL_ROPE = 1 << 6
+
+MXW_LAYER_FULL_ATTENTION = 0
+MXW_LAYER_SLIDING_ATTENTION = 1
+MXW_LAYER_CONV = 2
 
 MXW_DTYPE_FP32 = 0
 MXW_DTYPE_Q4_S = 1
@@ -55,10 +66,21 @@ MXW_TENSOR_O_PROJ = 23
 MXW_TENSOR_GATE_PROJ = 24
 MXW_TENSOR_UP_PROJ = 25
 MXW_TENSOR_DOWN_PROJ = 26
+MXW_TENSOR_POST_OPERATOR_NORM = 30
+MXW_TENSOR_POST_FFN_NORM = 31
+MXW_TENSOR_ATTN_GATE_PROJ = 32
+MXW_TENSOR_CONV_IN_PROJ = 33
+MXW_TENSOR_CONV_WEIGHT = 34
+MXW_TENSOR_CONV_OUT_PROJ = 35
+MXW_TENSOR_CONV_BIAS = 36
 
-# MxwHeader layout: 24 x u32/f32 (96B) + 3 x u64 (24B) + 136B reserved = 256B
+# MxwHeader layout: 24 x u32/f32 (96B) + 3 x u64 (24B) + 136B v2/reserved = 256B
 HEADER_STRUCT = struct.Struct("<12I2f10I3Q136s")
 assert HEADER_STRUCT.size == 256
+
+# v2 extension block (136 bytes at offset 120..255)
+V2_EXT_STRUCT = struct.Struct("<2I4fI64s44s")
+assert V2_EXT_STRUCT.size == 136
 
 # MxwTensorDesc layout: 1 x u32 + 1 x i32 + 4 x u32 (24B) + 5 x u64 (40B) = 64B
 DESC_STRUCT = struct.Struct("<Ii4I5Q")
@@ -264,6 +286,9 @@ def export_model(
         embed_dtype_name = "q8_s" if quant_dtype_name == "q4_s" else quant_dtype_name
     embed_dtype = dtype_map[embed_dtype_name]
 
+    model_type = str(cfg.get("model_type", "qwen3")).lower()
+    is_lfm3 = model_type == "lfm3"
+
     vocab_size = int(cfg["vocab_size"])
     hidden_size = int(cfg["hidden_size"])
     intermediate_size = int(cfg["intermediate_size"])
@@ -272,51 +297,164 @@ def export_model(
     num_kv_heads = int(cfg["num_key_value_heads"])
     head_dim = int(cfg.get("head_dim", hidden_size // num_heads))
     max_pos = int(cfg["max_position_embeddings"])
-    rope_theta = float(cfg["rope_theta"])
-    rms_norm_eps = float(cfg["rms_norm_eps"])
     tied = bool(cfg.get("tie_word_embeddings", False))
-    attn_bias = bool(cfg.get("attention_bias", False))
-    has_qk_norm = reader.has_tensor("model.layers.0.self_attn.q_norm.weight")
 
-    flags = 0
-    if tied:
-        flags |= MXW_FLAG_TIE_WORD_EMBEDDINGS
-    if has_qk_norm:
-        flags |= MXW_FLAG_QK_NORM
-    if attn_bias:
-        flags |= MXW_FLAG_ATTENTION_BIAS
-
-    bos_id = int(cfg.get("bos_token_id", 151643))
-    eos_id = int(cfg.get("eos_token_id", 151645))
-    pad_id = 151643
-    im_start_id = 151644
-    im_end_id = 151645
-    think_start_id = 151667
-    think_end_id = 151668
-
-    # Build ordered tensor list: (name, role, layer_idx, dtype)
     tensor_plan: List[Tuple[str, int, int, int]] = [
         ("model.embed_tokens.weight", MXW_TENSOR_EMBED_TOKENS, -1, embed_dtype),
     ]
     if not tied:
         tensor_plan.append(("lm_head.weight", MXW_TENSOR_LM_HEAD, -1, embed_dtype))
 
-    for l in range(num_layers):
-        p = f"model.layers.{l}"
-        tensor_plan.extend([
-            (f"{p}.input_layernorm.weight", MXW_TENSOR_INPUT_NORM, l, MXW_DTYPE_FP32),
-            (f"{p}.post_attention_layernorm.weight", MXW_TENSOR_POST_ATTN_NORM, l, MXW_DTYPE_FP32),
-            (f"{p}.self_attn.q_norm.weight", MXW_TENSOR_Q_NORM, l, MXW_DTYPE_FP32),
-            (f"{p}.self_attn.k_norm.weight", MXW_TENSOR_K_NORM, l, MXW_DTYPE_FP32),
-            (f"{p}.self_attn.q_proj.weight", MXW_TENSOR_Q_PROJ, l, default_quant_dtype),
-            (f"{p}.self_attn.k_proj.weight", MXW_TENSOR_K_PROJ, l, default_quant_dtype),
-            (f"{p}.self_attn.v_proj.weight", MXW_TENSOR_V_PROJ, l, default_quant_dtype),
-            (f"{p}.self_attn.o_proj.weight", MXW_TENSOR_O_PROJ, l, default_quant_dtype),
-            (f"{p}.mlp.gate_proj.weight", MXW_TENSOR_GATE_PROJ, l, default_quant_dtype),
-            (f"{p}.mlp.up_proj.weight", MXW_TENSOR_UP_PROJ, l, default_quant_dtype),
-            (f"{p}.mlp.down_proj.weight", MXW_TENSOR_DOWN_PROJ, l, default_quant_dtype),
-        ])
-    tensor_plan.append(("model.norm.weight", MXW_TENSOR_FINAL_NORM, -1, MXW_DTYPE_FP32))
+    if is_lfm3:
+        assert num_layers <= MXW_MAX_LAYERS, f"num_layers ({num_layers}) > {MXW_MAX_LAYERS}"
+        format_version = MXW_FORMAT_VERSION_V2
+        arch_id = MXW_ARCH_LFM3
+        rms_norm_eps = float(cfg.get("norm_eps", cfg.get("rms_norm_eps", 1e-5)))
+        rope_params = cfg["rope_parameters"]
+        full_rp = rope_params["full_attention"]
+        swa_rp = rope_params["sliding_attention"]
+        rope_theta_global = float(full_rp["rope_theta"])
+        rope_theta_local = float(swa_rp["rope_theta"])
+        rope_theta = rope_theta_global
+        partial_global = float(full_rp.get("partial_rotary_factor", 1.0))
+        partial_local = float(swa_rp.get("partial_rotary_factor", 1.0))
+        sliding_window = int(cfg.get("sliding_window", 256))
+        conv_kernel = int(cfg.get("conv_L_cache", 7))
+        use_sandwich = bool(cfg.get("use_sandwich_norm", True))
+        conv_bias = bool(cfg.get("conv_bias", False))
+        layer_types_str = cfg["layer_types"]
+        assert len(layer_types_str) == num_layers
+
+        lt_map = {
+            "full_attention": MXW_LAYER_FULL_ATTENTION,
+            "sliding_attention": MXW_LAYER_SLIDING_ATTENTION,
+            "conv": MXW_LAYER_CONV,
+        }
+        lt_bytes = bytearray(MXW_MAX_LAYERS)
+        first_attn_idx = None
+        for l, lt_name in enumerate(layer_types_str):
+            lt_code = lt_map[lt_name]
+            lt_bytes[l] = lt_code
+            if first_attn_idx is None and lt_code != MXW_LAYER_CONV:
+                first_attn_idx = l
+
+        has_qk_norm = (
+            first_attn_idx is not None
+            and reader.has_tensor(f"model.layers.{first_attn_idx}.self_attn.q_norm.weight")
+        )
+        has_attn_gate = (
+            first_attn_idx is not None
+            and reader.has_tensor(f"model.layers.{first_attn_idx}.self_attn.gate_proj.weight")
+        )
+
+        flags = MXW_FLAG_ZERO_TAIL_ROPE
+        if tied:
+            flags |= MXW_FLAG_TIE_WORD_EMBEDDINGS
+        if has_qk_norm:
+            flags |= MXW_FLAG_QK_NORM
+        if use_sandwich:
+            flags |= MXW_FLAG_SANDWICH_NORM
+        if has_attn_gate:
+            flags |= MXW_FLAG_ATTN_GATE
+        if conv_bias:
+            flags |= MXW_FLAG_CONV_BIAS
+
+        bos_id = int(cfg.get("bos_token_id", 124894))
+        eos_id = int(cfg.get("eos_token_id", 124900))
+        pad_id = int(cfg.get("pad_token_id", 124893))
+        im_start_id = 124899
+        im_end_id = 124900
+        think_start_id = 124901
+        think_end_id = 124902
+
+        v2_ext_bytes = V2_EXT_STRUCT.pack(
+            sliding_window,
+            conv_kernel,
+            rope_theta_local,
+            rope_theta_global,
+            partial_global,
+            partial_local,
+            0,
+            bytes(lt_bytes),
+            b"\x00" * 44,
+        )
+
+        for l, lt_name in enumerate(layer_types_str):
+            p = f"model.layers.{l}"
+            tensor_plan.append((f"{p}.operator_norm.weight", MXW_TENSOR_INPUT_NORM, l, MXW_DTYPE_FP32))
+            tensor_plan.append((f"{p}.ffn_norm.weight", MXW_TENSOR_POST_ATTN_NORM, l, MXW_DTYPE_FP32))
+            if use_sandwich:
+                tensor_plan.append((f"{p}.post_operator_norm.weight", MXW_TENSOR_POST_OPERATOR_NORM, l, MXW_DTYPE_FP32))
+                tensor_plan.append((f"{p}.post_ffn_norm.weight", MXW_TENSOR_POST_FFN_NORM, l, MXW_DTYPE_FP32))
+            if lt_name == "conv":
+                tensor_plan.extend([
+                    (f"{p}.conv.in_proj.weight", MXW_TENSOR_CONV_IN_PROJ, l, default_quant_dtype),
+                    (f"{p}.conv.conv.weight", MXW_TENSOR_CONV_WEIGHT, l, MXW_DTYPE_FP32),
+                    (f"{p}.conv.out_proj.weight", MXW_TENSOR_CONV_OUT_PROJ, l, default_quant_dtype),
+                ])
+                if conv_bias:
+                    tensor_plan.append((f"{p}.conv.conv.bias", MXW_TENSOR_CONV_BIAS, l, MXW_DTYPE_FP32))
+            else:
+                if has_qk_norm:
+                    tensor_plan.extend([
+                        (f"{p}.self_attn.q_norm.weight", MXW_TENSOR_Q_NORM, l, MXW_DTYPE_FP32),
+                        (f"{p}.self_attn.k_norm.weight", MXW_TENSOR_K_NORM, l, MXW_DTYPE_FP32),
+                    ])
+                tensor_plan.extend([
+                    (f"{p}.self_attn.q_proj.weight", MXW_TENSOR_Q_PROJ, l, default_quant_dtype),
+                    (f"{p}.self_attn.k_proj.weight", MXW_TENSOR_K_PROJ, l, default_quant_dtype),
+                    (f"{p}.self_attn.v_proj.weight", MXW_TENSOR_V_PROJ, l, default_quant_dtype),
+                    (f"{p}.self_attn.o_proj.weight", MXW_TENSOR_O_PROJ, l, default_quant_dtype),
+                ])
+                if has_attn_gate:
+                    tensor_plan.append((f"{p}.self_attn.gate_proj.weight", MXW_TENSOR_ATTN_GATE_PROJ, l, MXW_DTYPE_FP32))
+            tensor_plan.extend([
+                (f"{p}.feed_forward.w1.weight", MXW_TENSOR_GATE_PROJ, l, default_quant_dtype),
+                (f"{p}.feed_forward.w3.weight", MXW_TENSOR_UP_PROJ, l, default_quant_dtype),
+                (f"{p}.feed_forward.w2.weight", MXW_TENSOR_DOWN_PROJ, l, default_quant_dtype),
+            ])
+        tensor_plan.append(("model.embedding_norm.weight", MXW_TENSOR_FINAL_NORM, -1, MXW_DTYPE_FP32))
+    else:
+        format_version = MXW_FORMAT_VERSION
+        arch_id = MXW_ARCH_QWEN3
+        rope_theta = float(cfg["rope_theta"])
+        rms_norm_eps = float(cfg["rms_norm_eps"])
+        attn_bias = bool(cfg.get("attention_bias", False))
+        has_qk_norm = reader.has_tensor("model.layers.0.self_attn.q_norm.weight")
+
+        flags = 0
+        if tied:
+            flags |= MXW_FLAG_TIE_WORD_EMBEDDINGS
+        if has_qk_norm:
+            flags |= MXW_FLAG_QK_NORM
+        if attn_bias:
+            flags |= MXW_FLAG_ATTENTION_BIAS
+
+        bos_id = int(cfg.get("bos_token_id", 151643))
+        eos_id = int(cfg.get("eos_token_id", 151645))
+        pad_id = 151643
+        im_start_id = 151644
+        im_end_id = 151645
+        think_start_id = 151667
+        think_end_id = 151668
+        v2_ext_bytes = b"\x00" * 136
+
+        for l in range(num_layers):
+            p = f"model.layers.{l}"
+            tensor_plan.extend([
+                (f"{p}.input_layernorm.weight", MXW_TENSOR_INPUT_NORM, l, MXW_DTYPE_FP32),
+                (f"{p}.post_attention_layernorm.weight", MXW_TENSOR_POST_ATTN_NORM, l, MXW_DTYPE_FP32),
+                (f"{p}.self_attn.q_norm.weight", MXW_TENSOR_Q_NORM, l, MXW_DTYPE_FP32),
+                (f"{p}.self_attn.k_norm.weight", MXW_TENSOR_K_NORM, l, MXW_DTYPE_FP32),
+                (f"{p}.self_attn.q_proj.weight", MXW_TENSOR_Q_PROJ, l, default_quant_dtype),
+                (f"{p}.self_attn.k_proj.weight", MXW_TENSOR_K_PROJ, l, default_quant_dtype),
+                (f"{p}.self_attn.v_proj.weight", MXW_TENSOR_V_PROJ, l, default_quant_dtype),
+                (f"{p}.self_attn.o_proj.weight", MXW_TENSOR_O_PROJ, l, default_quant_dtype),
+                (f"{p}.mlp.gate_proj.weight", MXW_TENSOR_GATE_PROJ, l, default_quant_dtype),
+                (f"{p}.mlp.up_proj.weight", MXW_TENSOR_UP_PROJ, l, default_quant_dtype),
+                (f"{p}.mlp.down_proj.weight", MXW_TENSOR_DOWN_PROJ, l, default_quant_dtype),
+            ])
+        tensor_plan.append(("model.norm.weight", MXW_TENSOR_FINAL_NORM, -1, MXW_DTYPE_FP32))
 
     num_tensors = len(tensor_plan)
     tensor_table_offset = HEADER_STRUCT.size
@@ -335,6 +473,8 @@ def export_model(
 
         for name, role, layer_idx, dtype in tensor_plan:
             w = reader.load_fp32(name)
+            if role == MXW_TENSOR_CONV_WEIGHT and w.ndim == 3 and w.shape[1] == 1:
+                w = w.reshape(w.shape[0], w.shape[2])
             if w.ndim == 1:
                 ndim = 1
                 rows = 1
@@ -396,8 +536,8 @@ def export_model(
         total_file_size = cur_offset
         header_bytes = HEADER_STRUCT.pack(
             MXW_MAGIC,
-            MXW_FORMAT_VERSION,
-            MXW_ARCH_QWEN3,
+            format_version,
+            arch_id,
             flags,
             vocab_size,
             hidden_size,
@@ -422,7 +562,7 @@ def export_model(
             tensor_table_offset,
             data_start,
             total_file_size,
-            b"\x00" * 136,
+            v2_ext_bytes,
         )
 
         out.seek(0)

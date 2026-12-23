@@ -62,8 +62,14 @@ public:
         }
         const uint64_t file_size = (uint64_t)fsize_off;
 
-        if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.version != MXW_FORMAT_VERSION ||
-            hdr_.arch_id != MXW_ARCH_QWEN3 || hdr_.header_size != sizeof(MxwHeader)) {
+        if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.header_size != sizeof(MxwHeader)) {
+            set_err(err, "bad .mxw header"); return false;
+        }
+        if (hdr_.arch_id == MXW_ARCH_LFM3) {
+            set_err(err, "LFM3 CUDA backend not yet implemented"); return false;
+        }
+        if (hdr_.version != MXW_FORMAT_VERSION ||
+            (hdr_.arch_id != MXW_ARCH_QWEN3 && hdr_.arch_id != 0u)) {
             set_err(err, "bad .mxw header"); return false;
         }
         if (hdr_.total_file_size != file_size) {

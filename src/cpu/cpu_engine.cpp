@@ -13,11 +13,12 @@ namespace mxw {
 namespace {
 
 inline float rms_norm_scale(const float* x, uint32_t n, float eps) {
-    float ss = 0.0f;
+    double ss = 0.0;
     for (uint32_t i = 0; i < n; ++i) {
-        ss += x[i] * x[i];
+        const double v = static_cast<double>(x[i]);
+        ss += v * v;
     }
-    return 1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
+    return static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(n) + static_cast<double>(eps)));
 }
 
 inline void rms_norm(float* out, const float* x, const float* w, uint32_t n, float eps) {
@@ -82,11 +83,11 @@ inline void matvec(float* out,
         const float* wf = static_cast<const float*>(file.tensor_data(w));
         for (uint32_t r = 0; r < rows; ++r) {
             const float* wr = wf + static_cast<size_t>(r) * cols;
-            float sum = 0.0f;
+            double sum = 0.0;
             for (uint32_t c = 0; c < cols; ++c) {
-                sum += wr[c] * x[c];
+                sum += static_cast<double>(wr[c]) * static_cast<double>(x[c]);
             }
-            out[r] = sum;
+            out[r] = static_cast<float>(sum);
         }
     } else if (w.dtype == MXW_DTYPE_Q4_S) {
         const uint32_t* qs = reinterpret_cast<const uint32_t*>(file.tensor_qs(w));
@@ -150,21 +151,165 @@ inline void dequant_row(float* out,
 }
 
 struct LayerPtrs {
+    uint8_t layer_type = MXW_LAYER_FULL_ATTENTION;
+    uint32_t kv_idx = 0;   /* Index into full-attn KV or SWA KV pool */
+    uint32_t conv_idx = 0; /* Index into conv_state_ pool */
+
     const MxwTensorDesc* input_norm = nullptr;
     const MxwTensorDesc* post_attn_norm = nullptr;
+    const MxwTensorDesc* post_operator_norm = nullptr;
+    const MxwTensorDesc* post_ffn_norm = nullptr;
+
+    /* Attention tensors */
     const MxwTensorDesc* q_norm = nullptr;
     const MxwTensorDesc* k_norm = nullptr;
     const MxwTensorDesc* q_proj = nullptr;
     const MxwTensorDesc* k_proj = nullptr;
     const MxwTensorDesc* v_proj = nullptr;
     const MxwTensorDesc* o_proj = nullptr;
+    const MxwTensorDesc* attn_gate_proj = nullptr;
+
+    /* ShortConv tensors */
+    const MxwTensorDesc* conv_in_proj = nullptr;
+    const MxwTensorDesc* conv_weight = nullptr;
+    const MxwTensorDesc* conv_out_proj = nullptr;
+    const MxwTensorDesc* conv_bias = nullptr;
+
+    /* FFN tensors */
     const MxwTensorDesc* gate_proj = nullptr;
     const MxwTensorDesc* up_proj = nullptr;
     const MxwTensorDesc* down_proj = nullptr;
 };
 
+using CpuTapCallback = void (*)(int32_t layer_idx,
+                                uint32_t pos,
+                                const float* hidden,
+                                uint32_t hidden_size,
+                                void* user_data);
+
+struct KvPool {
+    uint32_t num_layers = 0;
+    uint32_t cap = 0; /* max_seq_len for full_attention, min(max_seq_len, sliding_window) for SWA */
+    uint32_t nKV = 0;
+    uint32_t D = 0;
+    uint32_t kv_dim = 0;
+    KvCacheDtype dtype = KvCacheDtype::FP32;
+
+    std::vector<float> k_f32, v_f32;
+    std::vector<int8_t> k_i8, v_i8;
+    std::vector<float> k_sc, v_sc;
+
+    uint64_t allocate(uint32_t layers, uint32_t capacity, uint32_t n_kv, uint32_t head_dim, KvCacheDtype dt) {
+        num_layers = layers;
+        cap = capacity;
+        nKV = n_kv;
+        D = head_dim;
+        kv_dim = n_kv * head_dim;
+        dtype = dt;
+
+        const size_t kv_slots = static_cast<size_t>(num_layers) * cap * kv_dim;
+        const size_t sc_slots = static_cast<size_t>(num_layers) * cap * nKV;
+        if (dtype == KvCacheDtype::FP32) {
+            k_f32.assign(kv_slots, 0.0f);
+            v_f32.assign(kv_slots, 0.0f);
+            k_i8.clear();
+            v_i8.clear();
+            k_sc.clear();
+            v_sc.clear();
+            return 2ull * kv_slots * sizeof(float);
+        } else {
+            k_f32.clear();
+            v_f32.clear();
+            k_i8.assign(kv_slots, 0);
+            v_i8.assign(kv_slots, 0);
+            k_sc.assign(sc_slots, 0.0f);
+            v_sc.assign(sc_slots, 0.0f);
+            return 2ull * (kv_slots * sizeof(int8_t) + sc_slots * sizeof(float));
+        }
+    }
+
+    void reset() {
+        if (dtype == KvCacheDtype::FP32) {
+            std::fill(k_f32.begin(), k_f32.end(), 0.0f);
+            std::fill(v_f32.begin(), v_f32.end(), 0.0f);
+        } else {
+            std::fill(k_i8.begin(), k_i8.end(), static_cast<int8_t>(0));
+            std::fill(v_i8.begin(), v_i8.end(), static_cast<int8_t>(0));
+            std::fill(k_sc.begin(), k_sc.end(), 0.0f);
+            std::fill(v_sc.begin(), v_sc.end(), 0.0f);
+        }
+    }
+
+    void store(uint32_t layer_idx, uint32_t slot, const float* k, const float* v) {
+        const size_t kv_base = (static_cast<size_t>(layer_idx) * cap + slot) * kv_dim;
+        if (dtype == KvCacheDtype::FP32) {
+            std::memcpy(k_f32.data() + kv_base, k, kv_dim * sizeof(float));
+            std::memcpy(v_f32.data() + kv_base, v, kv_dim * sizeof(float));
+        } else {
+            const size_t sc_base = (static_cast<size_t>(layer_idx) * cap + slot) * nKV;
+            for (uint32_t kvd = 0; kvd < nKV; ++kvd) {
+                const float* kh = k + static_cast<size_t>(kvd) * D;
+                const float* vh = v + static_cast<size_t>(kvd) * D;
+                int8_t* kq = k_i8.data() + kv_base + static_cast<size_t>(kvd) * D;
+                int8_t* vq = v_i8.data() + kv_base + static_cast<size_t>(kvd) * D;
+                float kmax = 0.0f, vmax = 0.0f;
+                for (uint32_t d = 0; d < D; ++d) {
+                    kmax = std::max(kmax, std::fabs(kh[d]));
+                    vmax = std::max(vmax, std::fabs(vh[d]));
+                }
+                const float ks = kmax / 127.0f;
+                const float vs = vmax / 127.0f;
+                k_sc[sc_base + kvd] = ks;
+                v_sc[sc_base + kvd] = vs;
+                const float iks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+                const float ivs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
+                for (uint32_t d = 0; d < D; ++d) {
+                    int32_t qk = static_cast<int32_t>(std::rint(kh[d] * iks));
+                    int32_t qv = static_cast<int32_t>(std::rint(vh[d] * ivs));
+                    kq[d] = static_cast<int8_t>(std::clamp(qk, -127, 127));
+                    vq[d] = static_cast<int8_t>(std::clamp(qv, -127, 127));
+                }
+            }
+        }
+    }
+
+    float dot_k(uint32_t layer_idx, uint32_t slot, uint32_t kvd, const float* qh) const {
+        const size_t kv_off = (static_cast<size_t>(layer_idx) * cap + slot) * kv_dim +
+                              static_cast<size_t>(kvd) * D;
+        float dot = 0.0f;
+        if (dtype == KvCacheDtype::FP32) {
+            const float* kh = k_f32.data() + kv_off;
+            for (uint32_t d = 0; d < D; ++d) dot += qh[d] * kh[d];
+        } else {
+            const int8_t* kq = k_i8.data() + kv_off;
+            const float ks = k_sc[(static_cast<size_t>(layer_idx) * cap + slot) * nKV + kvd];
+            for (uint32_t d = 0; d < D; ++d) dot += qh[d] * static_cast<float>(kq[d]);
+            dot *= ks;
+        }
+        return dot;
+    }
+
+    void accum_v(uint32_t layer_idx, uint32_t slot, uint32_t kvd, float p, float* oh) const {
+        const size_t kv_off = (static_cast<size_t>(layer_idx) * cap + slot) * kv_dim +
+                              static_cast<size_t>(kvd) * D;
+        if (dtype == KvCacheDtype::FP32) {
+            const float* vh = v_f32.data() + kv_off;
+            for (uint32_t d = 0; d < D; ++d) oh[d] += p * vh[d];
+        } else {
+            const int8_t* vq = v_i8.data() + kv_off;
+            const float ps = p * v_sc[(static_cast<size_t>(layer_idx) * cap + slot) * nKV + kvd];
+            for (uint32_t d = 0; d < D; ++d) oh[d] += ps * static_cast<float>(vq[d]);
+        }
+    }
+};
+
 class CpuEngine final : public InferenceEngine {
 public:
+    void set_tap_callback(CpuTapCallback cb, void* user_data) {
+        tap_cb_ = cb;
+        tap_user_data_ = user_data;
+    }
+
     bool load(const std::string& mxw_path,
               const EngineConfig& cfg,
               std::string* err = nullptr) override {
@@ -172,8 +317,10 @@ public:
         if (!file_.open(mxw_path, err)) return false;
 
         const MxwHeader& h = file_.header();
-        if (h.arch_id != MXW_ARCH_QWEN3) {
-            if (err) *err = "Unsupported model arch_id (expected MXW_ARCH_QWEN3)";
+        const bool is_qwen3 = (h.arch_id == MXW_ARCH_QWEN3 || h.arch_id == 0u);
+        const bool is_lfm3  = (h.arch_id == MXW_ARCH_LFM3);
+        if (!is_qwen3 && !is_lfm3) {
+            if (err) *err = "Unsupported model arch_id";
             return false;
         }
         if (cfg_.max_seq_len == 0 || cfg_.max_seq_len > h.max_position_embeddings) {
@@ -181,7 +328,15 @@ public:
             return false;
         }
 
-        embed_  = file_.find_tensor(MXW_TENSOR_EMBED_TOKENS, -1);
+        use_sandwich_  = ((h.flags & MXW_FLAG_SANDWICH_NORM) != 0);
+        has_attn_gate_ = ((h.flags & MXW_FLAG_ATTN_GATE) != 0);
+        has_qk_norm_   = ((h.flags & MXW_FLAG_QK_NORM) != 0);
+        has_conv_bias_ = ((h.flags & MXW_FLAG_CONV_BIAS) != 0);
+        conv_k_        = h.conv_kernel;
+        conv_hist_     = (conv_k_ > 0) ? (conv_k_ - 1u) : 0u;
+        swa_window_    = h.sliding_window;
+
+        embed_      = file_.find_tensor(MXW_TENSOR_EMBED_TOKENS, -1);
         final_norm_ = file_.find_tensor(MXW_TENSOR_FINAL_NORM, -1);
         if ((h.flags & MXW_FLAG_TIE_WORD_EMBEDDINGS) != 0) {
             lm_head_ = embed_;
@@ -193,39 +348,100 @@ public:
             return false;
         }
 
-        layers_.resize(h.num_hidden_layers);
+        num_full_attn_ = 0;
+        num_swa_attn_  = 0;
+        num_conv_      = 0;
+        layers_.assign(h.num_hidden_layers, LayerPtrs{});
+
         for (uint32_t l = 0; l < h.num_hidden_layers; ++l) {
             auto& lp = layers_[l];
             const int32_t li = static_cast<int32_t>(l);
+            lp.layer_type = (h.version == MXW_FORMAT_VERSION)
+                                ? static_cast<uint8_t>(MXW_LAYER_FULL_ATTENTION)
+                                : h.layer_types[l];
+
             lp.input_norm     = file_.find_tensor(MXW_TENSOR_INPUT_NORM, li);
             lp.post_attn_norm = file_.find_tensor(MXW_TENSOR_POST_ATTN_NORM, li);
-            lp.q_norm         = file_.find_tensor(MXW_TENSOR_Q_NORM, li);
-            lp.k_norm         = file_.find_tensor(MXW_TENSOR_K_NORM, li);
-            lp.q_proj         = file_.find_tensor(MXW_TENSOR_Q_PROJ, li);
-            lp.k_proj         = file_.find_tensor(MXW_TENSOR_K_PROJ, li);
-            lp.v_proj         = file_.find_tensor(MXW_TENSOR_V_PROJ, li);
-            lp.o_proj         = file_.find_tensor(MXW_TENSOR_O_PROJ, li);
             lp.gate_proj      = file_.find_tensor(MXW_TENSOR_GATE_PROJ, li);
             lp.up_proj        = file_.find_tensor(MXW_TENSOR_UP_PROJ, li);
             lp.down_proj      = file_.find_tensor(MXW_TENSOR_DOWN_PROJ, li);
-            if (!lp.input_norm || !lp.post_attn_norm || !lp.q_norm || !lp.k_norm ||
-                !lp.q_proj || !lp.k_proj || !lp.v_proj || !lp.o_proj ||
+            if (!lp.input_norm || !lp.post_attn_norm ||
                 !lp.gate_proj || !lp.up_proj || !lp.down_proj) {
-                if (err) *err = "Missing tensor(s) in layer " + std::to_string(l);
+                if (err) *err = "Missing common tensor(s) in layer " + std::to_string(l);
                 return false;
+            }
+            if (use_sandwich_) {
+                lp.post_operator_norm = file_.find_tensor(MXW_TENSOR_POST_OPERATOR_NORM, li);
+                lp.post_ffn_norm      = file_.find_tensor(MXW_TENSOR_POST_FFN_NORM, li);
+                if (!lp.post_operator_norm || !lp.post_ffn_norm) {
+                    if (err) *err = "Missing sandwich norm tensor(s) in layer " + std::to_string(l);
+                    return false;
+                }
+            }
+
+            if (lp.layer_type == MXW_LAYER_CONV) {
+                lp.conv_idx      = num_conv_++;
+                lp.conv_in_proj  = file_.find_tensor(MXW_TENSOR_CONV_IN_PROJ, li);
+                lp.conv_weight   = file_.find_tensor(MXW_TENSOR_CONV_WEIGHT, li);
+                lp.conv_out_proj = file_.find_tensor(MXW_TENSOR_CONV_OUT_PROJ, li);
+                if (has_conv_bias_) {
+                    lp.conv_bias = file_.find_tensor(MXW_TENSOR_CONV_BIAS, li);
+                }
+                if (!lp.conv_in_proj || !lp.conv_weight || !lp.conv_out_proj ||
+                    (has_conv_bias_ && !lp.conv_bias)) {
+                    if (err) *err = "Missing conv tensor(s) in layer " + std::to_string(l);
+                    return false;
+                }
+            } else {
+                lp.kv_idx = (lp.layer_type == MXW_LAYER_SLIDING_ATTENTION)
+                                ? num_swa_attn_++
+                                : num_full_attn_++;
+                lp.q_proj = file_.find_tensor(MXW_TENSOR_Q_PROJ, li);
+                lp.k_proj = file_.find_tensor(MXW_TENSOR_K_PROJ, li);
+                lp.v_proj = file_.find_tensor(MXW_TENSOR_V_PROJ, li);
+                lp.o_proj = file_.find_tensor(MXW_TENSOR_O_PROJ, li);
+                if (has_qk_norm_) {
+                    lp.q_norm = file_.find_tensor(MXW_TENSOR_Q_NORM, li);
+                    lp.k_norm = file_.find_tensor(MXW_TENSOR_K_NORM, li);
+                }
+                if (has_attn_gate_) {
+                    lp.attn_gate_proj = file_.find_tensor(MXW_TENSOR_ATTN_GATE_PROJ, li);
+                }
+                if (!lp.q_proj || !lp.k_proj || !lp.v_proj || !lp.o_proj ||
+                    (has_qk_norm_ && (!lp.q_norm || !lp.k_norm)) ||
+                    (has_attn_gate_ && !lp.attn_gate_proj)) {
+                    if (err) *err = "Missing attention tensor(s) in layer " + std::to_string(l);
+                    return false;
+                }
             }
         }
 
-        // Pre-compute RoPE inv_freq in double per SPEC_MXW.md
+        // Pre-compute RoPE inv_freq in double (supports Zero-Tail Partial RoPE)
         const uint32_t D = h.head_dim;
         const uint32_t D2 = D / 2;
-        inv_freq_.resize(D2);
-        const double theta = static_cast<double>(h.rope_theta);
-        for (uint32_t j = 0; j < D2; ++j) {
-            inv_freq_[j] = 1.0 / std::pow(theta, static_cast<double>(2u * j) / static_cast<double>(D));
+        const double theta_global = static_cast<double>(
+            (h.rope_theta_global > 0.0f) ? h.rope_theta_global : h.rope_theta);
+        const double theta_local = static_cast<double>(
+            (h.rope_theta_local > 0.0f) ? h.rope_theta_local : static_cast<float>(theta_global));
+        const float factor_global = (h.partial_rotary_factor_global > 0.0f)
+                                        ? h.partial_rotary_factor_global : 1.0f;
+        const float factor_local  = (h.partial_rotary_factor_local > 0.0f)
+                                        ? h.partial_rotary_factor_local : 1.0f;
+        rope_angles_global_ = static_cast<uint32_t>(static_cast<int>(factor_global * static_cast<float>(D)) / 2);
+        rope_angles_local_  = static_cast<uint32_t>(static_cast<int>(factor_local * static_cast<float>(D)) / 2);
+
+        inv_freq_global_.assign(D2, 0.0);
+        for (uint32_t j = 0; j < rope_angles_global_; ++j) {
+            inv_freq_global_[j] = 1.0 / std::pow(theta_global, static_cast<double>(2u * j) / static_cast<double>(D));
         }
-        cos_buf_.resize(D2);
-        sin_buf_.resize(D2);
+        inv_freq_local_.assign(D2, 0.0);
+        for (uint32_t j = 0; j < rope_angles_local_; ++j) {
+            inv_freq_local_[j] = 1.0 / std::pow(theta_local, static_cast<double>(2u * j) / static_cast<double>(D));
+        }
+        cos_global_.assign(D2, 1.0f);
+        sin_global_.assign(D2, 0.0f);
+        cos_local_.assign(D2, 1.0f);
+        sin_local_.assign(D2, 0.0f);
 
         // Allocate static scratchpad arenas (zero alloc during forward_token)
         const uint32_t H = h.hidden_size;
@@ -243,7 +459,9 @@ public:
         k_.assign(kv_dim, 0.0f);
         v_.assign(kv_dim, 0.0f);
         attn_out_.assign(q_dim, 0.0f);
+        attn_gate_.assign(has_attn_gate_ ? nH : 0u, 0.0f);
         att_scores_.assign(cfg_.max_seq_len, 0.0f);
+        bcx_.assign((num_conv_ > 0) ? (3u * H) : 0u, 0.0f);
         hb_.assign(I, 0.0f);
         hb2_.assign(I, 0.0f);
         logits_.assign(V, 0.0f);
@@ -252,49 +470,36 @@ public:
         history_len_ = 0;
         seen_epoch_ = 0;
 
-        // Allocate KV cache arena
-        const size_t kv_slots = static_cast<size_t>(h.num_hidden_layers) *
-                                static_cast<size_t>(cfg_.max_seq_len) *
-                                static_cast<size_t>(kv_dim);
-        const size_t scale_slots = static_cast<size_t>(h.num_hidden_layers) *
-                                   static_cast<size_t>(cfg_.max_seq_len) *
-                                   static_cast<size_t>(nKV);
-        if (cfg_.kv_dtype == KvCacheDtype::FP32) {
-            k_cache_f32_.assign(kv_slots, 0.0f);
-            v_cache_f32_.assign(kv_slots, 0.0f);
-            k_cache_i8_.clear();
-            v_cache_i8_.clear();
-            k_scales_.clear();
-            v_scales_.clear();
-            mem_.kv_cache_bytes = 2ull * kv_slots * sizeof(float);
+        // Allocate KV cache pools (Full + SWA ring buffer) and Conv rolling state
+        uint64_t kv_bytes = 0;
+        if (num_full_attn_ > 0) {
+            kv_bytes += full_kv_.allocate(num_full_attn_, cfg_.max_seq_len, nKV, D, cfg_.kv_dtype);
         } else {
-            k_cache_f32_.clear();
-            v_cache_f32_.clear();
-            k_cache_i8_.assign(kv_slots, 0);
-            v_cache_i8_.assign(kv_slots, 0);
-            k_scales_.assign(scale_slots, 0.0f);
-            v_scales_.assign(scale_slots, 0.0f);
-            mem_.kv_cache_bytes = 2ull * (kv_slots * sizeof(int8_t) + scale_slots * sizeof(float));
+            full_kv_.allocate(0, 0, nKV, D, cfg_.kv_dtype);
         }
+        if (num_swa_attn_ > 0) {
+            const uint32_t swa_cap = std::min(cfg_.max_seq_len, swa_window_);
+            kv_bytes += swa_kv_.allocate(num_swa_attn_, swa_cap, nKV, D, cfg_.kv_dtype);
+        } else {
+            swa_kv_.allocate(0, 0, nKV, D, cfg_.kv_dtype);
+        }
+        const size_t conv_slots = static_cast<size_t>(num_conv_) * H * conv_hist_;
+        conv_state_.assign(conv_slots, 0.0f);
+        kv_bytes += conv_slots * sizeof(float);
 
         mem_.weights_bytes = file_.file_size() - h.data_offset;
+        mem_.kv_cache_bytes = kv_bytes;
         mem_.activations_bytes = (x_.size() + xb_.size() + xb2_.size() + q_.size() +
                                   k_.size() + v_.size() + attn_out_.size() +
-                                  att_scores_.size() + hb_.size() + hb2_.size() +
-                                  logits_.size()) * sizeof(float);
+                                  attn_gate_.size() + att_scores_.size() + bcx_.size() +
+                                  hb_.size() + hb2_.size() + logits_.size()) * sizeof(float);
         return true;
     }
 
     void reset_kv_cache() override {
-        if (cfg_.kv_dtype == KvCacheDtype::FP32) {
-            std::fill(k_cache_f32_.begin(), k_cache_f32_.end(), 0.0f);
-            std::fill(v_cache_f32_.begin(), v_cache_f32_.end(), 0.0f);
-        } else {
-            std::fill(k_cache_i8_.begin(), k_cache_i8_.end(), static_cast<int8_t>(0));
-            std::fill(v_cache_i8_.begin(), v_cache_i8_.end(), static_cast<int8_t>(0));
-            std::fill(k_scales_.begin(), k_scales_.end(), 0.0f);
-            std::fill(v_scales_.begin(), v_scales_.end(), 0.0f);
-        }
+        full_kv_.reset();
+        swa_kv_.reset();
+        std::fill(conv_state_.begin(), conv_state_.end(), 0.0f);
         std::fill(history_.begin(), history_.end(), kInvalidToken);
         history_len_ = 0;
     }
@@ -323,7 +528,6 @@ public:
         const uint32_t nKV = h.num_key_value_heads;
         const uint32_t D = h.head_dim;
         const uint32_t D2 = D / 2;
-        const uint32_t kv_dim = nKV * D;
         const uint32_t kv_rep = nH / nKV;
         const float eps = h.rms_norm_eps;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
@@ -331,158 +535,169 @@ public:
         // 1. Embedding lookup
         dequant_row(x_.data(), file_, *embed_, token_id);
 
-        // Pre-compute cos/sin for current pos using double inv_freq
+        // Pre-compute cos/sin for current pos (Zero-Tail Partial RoPE leaves tail cos=1, sin=0)
         const double pd = static_cast<double>(pos);
-        for (uint32_t j = 0; j < D2; ++j) {
-            const double ang = pd * inv_freq_[j];
-            cos_buf_[j] = static_cast<float>(std::cos(ang));
-            sin_buf_[j] = static_cast<float>(std::sin(ang));
+        for (uint32_t j = 0; j < rope_angles_global_; ++j) {
+            const double ang = pd * inv_freq_global_[j];
+            cos_global_[j] = static_cast<float>(std::cos(ang));
+            sin_global_[j] = static_cast<float>(std::sin(ang));
+        }
+        if (num_swa_attn_ > 0) {
+            for (uint32_t j = 0; j < rope_angles_local_; ++j) {
+                const double ang = pd * inv_freq_local_[j];
+                cos_local_[j] = static_cast<float>(std::cos(ang));
+                sin_local_[j] = static_cast<float>(std::sin(ang));
+            }
         }
 
-        // 2. Transformer layers
+        // 2. Hybrid / Transformer layers
         for (uint32_t l = 0; l < h.num_hidden_layers; ++l) {
             const auto& lp = layers_[l];
             const float* in_norm_w = static_cast<const float*>(file_.tensor_data(*lp.input_norm));
-            const float* post_norm_w = static_cast<const float*>(file_.tensor_data(*lp.post_attn_norm));
-            const float* q_norm_w = static_cast<const float*>(file_.tensor_data(*lp.q_norm));
-            const float* k_norm_w = static_cast<const float*>(file_.tensor_data(*lp.k_norm));
+            const float* ffn_norm_w = static_cast<const float*>(file_.tensor_data(*lp.post_attn_norm));
 
+            // Pre-operator RMSNorm (operator_norm / input_layernorm)
             rms_norm(xb_.data(), x_.data(), in_norm_w, H, eps);
 
-            matvec(q_.data(), file_, *lp.q_proj, xb_.data());
-            matvec(k_.data(), file_, *lp.k_proj, xb_.data());
-            matvec(v_.data(), file_, *lp.v_proj, xb_.data());
+            if (lp.layer_type == MXW_LAYER_CONV) {
+                // Lfm3ShortConv: in_proj -> split (B, C, x) -> B*x -> causal depthwise conv1d -> C*h -> out_proj
+                matvec(bcx_.data(), file_, *lp.conv_in_proj, xb_.data());
+                const float* B_ptr = bcx_.data();
+                const float* C_ptr = bcx_.data() + H;
+                const float* X_ptr = bcx_.data() + 2u * H;
+                const float* conv_w = static_cast<const float*>(file_.tensor_data(*lp.conv_weight));
+                const float* conv_b = lp.conv_bias
+                                          ? static_cast<const float*>(file_.tensor_data(*lp.conv_bias))
+                                          : nullptr;
+                float* layer_state = conv_state_.data() +
+                                     static_cast<size_t>(lp.conv_idx) * H * conv_hist_;
 
-            // Per-head QK-Norm + HF half-split RoPE
-            for (uint32_t hd = 0; hd < nH; ++hd) {
-                float* qh = q_.data() + static_cast<size_t>(hd) * D;
-                rms_norm(qh, qh, q_norm_w, D, eps);
-                for (uint32_t j = 0; j < D2; ++j) {
-                    const float x0 = qh[j];
-                    const float x1 = qh[j + D2];
-                    const float c = cos_buf_[j];
-                    const float s = sin_buf_[j];
-                    qh[j]      = x0 * c - x1 * s;
-                    qh[j + D2] = x1 * c + x0 * s;
+                for (uint32_t d = 0; d < H; ++d) {
+                    const float u = B_ptr[d] * X_ptr[d];
+                    float* st = layer_state + static_cast<size_t>(d) * conv_hist_;
+                    const float* cw = conv_w + static_cast<size_t>(d) * conv_k_;
+                    float h_val = conv_b ? conv_b[d] : 0.0f;
+                    for (uint32_t k = 0; k < conv_hist_; ++k) {
+                        h_val += cw[k] * st[k];
+                    }
+                    h_val += cw[conv_hist_] * u;
+                    for (uint32_t k = 0; k + 1u < conv_hist_; ++k) {
+                        st[k] = st[k + 1u];
+                    }
+                    if (conv_hist_ > 0) {
+                        st[conv_hist_ - 1u] = u;
+                    }
+                    xb2_[d] = C_ptr[d] * h_val;
                 }
-            }
-            for (uint32_t kvd = 0; kvd < nKV; ++kvd) {
-                float* kh = k_.data() + static_cast<size_t>(kvd) * D;
-                rms_norm(kh, kh, k_norm_w, D, eps);
-                for (uint32_t j = 0; j < D2; ++j) {
-                    const float x0 = kh[j];
-                    const float x1 = kh[j + D2];
-                    const float c = cos_buf_[j];
-                    const float s = sin_buf_[j];
-                    kh[j]      = x0 * c - x1 * s;
-                    kh[j + D2] = x1 * c + x0 * s;
-                }
-            }
-
-            // Store KV at [l, pos]
-            const size_t layer_kv_base = static_cast<size_t>(l) * cfg_.max_seq_len * kv_dim;
-            const size_t layer_sc_base = static_cast<size_t>(l) * cfg_.max_seq_len * nKV;
-            if (cfg_.kv_dtype == KvCacheDtype::FP32) {
-                const size_t dst = layer_kv_base + static_cast<size_t>(pos) * kv_dim;
-                std::memcpy(k_cache_f32_.data() + dst, k_.data(), kv_dim * sizeof(float));
-                std::memcpy(v_cache_f32_.data() + dst, v_.data(), kv_dim * sizeof(float));
+                matvec(xb_.data(), file_, *lp.conv_out_proj, xb2_.data());
             } else {
-                const size_t dst_q = layer_kv_base + static_cast<size_t>(pos) * kv_dim;
-                const size_t dst_s = layer_sc_base + static_cast<size_t>(pos) * nKV;
+                // Full or Sliding-Window Attention
+                const bool is_swa = (lp.layer_type == MXW_LAYER_SLIDING_ATTENTION);
+                const float* cos_p = is_swa ? cos_local_.data() : cos_global_.data();
+                const float* sin_p = is_swa ? sin_local_.data() : sin_global_.data();
+                const uint32_t rope_ang = is_swa ? rope_angles_local_ : rope_angles_global_;
+
+                matvec(q_.data(), file_, *lp.q_proj, xb_.data());
+                matvec(k_.data(), file_, *lp.k_proj, xb_.data());
+                matvec(v_.data(), file_, *lp.v_proj, xb_.data());
+
+                const float* q_norm_w = lp.q_norm ? static_cast<const float*>(file_.tensor_data(*lp.q_norm)) : nullptr;
+                const float* k_norm_w = lp.k_norm ? static_cast<const float*>(file_.tensor_data(*lp.k_norm)) : nullptr;
+
+                // Per-head QK-Norm + HF half-split (Zero-Tail Partial) RoPE
+                for (uint32_t hd = 0; hd < nH; ++hd) {
+                    float* qh = q_.data() + static_cast<size_t>(hd) * D;
+                    if (q_norm_w) rms_norm(qh, qh, q_norm_w, D, eps);
+                    for (uint32_t j = 0; j < rope_ang; ++j) {
+                        const float x0 = qh[j];
+                        const float x1 = qh[j + D2];
+                        const float c = cos_p[j];
+                        const float s = sin_p[j];
+                        qh[j]      = x0 * c - x1 * s;
+                        qh[j + D2] = x1 * c + x0 * s;
+                    }
+                }
                 for (uint32_t kvd = 0; kvd < nKV; ++kvd) {
-                    const float* kh = k_.data() + static_cast<size_t>(kvd) * D;
-                    const float* vh = v_.data() + static_cast<size_t>(kvd) * D;
-                    int8_t* kq = k_cache_i8_.data() + dst_q + static_cast<size_t>(kvd) * D;
-                    int8_t* vq = v_cache_i8_.data() + dst_q + static_cast<size_t>(kvd) * D;
-                    float kmax = 0.0f, vmax = 0.0f;
-                    for (uint32_t d = 0; d < D; ++d) {
-                        kmax = std::max(kmax, std::fabs(kh[d]));
-                        vmax = std::max(vmax, std::fabs(vh[d]));
-                    }
-                    const float ks = kmax / 127.0f;
-                    const float vs = vmax / 127.0f;
-                    k_scales_[dst_s + kvd] = ks;
-                    v_scales_[dst_s + kvd] = vs;
-                    const float iks = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
-                    const float ivs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
-                    for (uint32_t d = 0; d < D; ++d) {
-                        int32_t qk = static_cast<int32_t>(std::rint(kh[d] * iks));
-                        int32_t qv = static_cast<int32_t>(std::rint(vh[d] * ivs));
-                        kq[d] = static_cast<int8_t>(std::clamp(qk, -127, 127));
-                        vq[d] = static_cast<int8_t>(std::clamp(qv, -127, 127));
+                    float* kh = k_.data() + static_cast<size_t>(kvd) * D;
+                    if (k_norm_w) rms_norm(kh, kh, k_norm_w, D, eps);
+                    for (uint32_t j = 0; j < rope_ang; ++j) {
+                        const float x0 = kh[j];
+                        const float x1 = kh[j + D2];
+                        const float c = cos_p[j];
+                        const float s = sin_p[j];
+                        kh[j]      = x0 * c - x1 * s;
+                        kh[j + D2] = x1 * c + x0 * s;
                     }
                 }
+
+                // Store KV into Full or SWA Ring-Buffer pool
+                KvPool& pool = is_swa ? swa_kv_ : full_kv_;
+                const uint32_t write_slot = is_swa ? (pos % pool.cap) : pos;
+                pool.store(lp.kv_idx, write_slot, k_.data(), v_.data());
+
+                const uint32_t t_start = (is_swa && pos >= swa_window_)
+                                             ? (pos - swa_window_ + 1u)
+                                             : 0u;
+                const uint32_t t_len = pos - t_start + 1u;
+
+                // GQA causal (or sliding-window) attention
+                for (uint32_t hd = 0; hd < nH; ++hd) {
+                    const uint32_t kvd = hd / kv_rep;
+                    const float* qh = q_.data() + static_cast<size_t>(hd) * D;
+                    float max_score = -std::numeric_limits<float>::infinity();
+                    for (uint32_t idx = 0; idx < t_len; ++idx) {
+                        const uint32_t t = t_start + idx;
+                        const uint32_t slot = is_swa ? (t % pool.cap) : t;
+                        const float sc = pool.dot_k(lp.kv_idx, slot, kvd, qh) * attn_scale;
+                        att_scores_[idx] = sc;
+                        if (sc > max_score) max_score = sc;
+                    }
+
+                    float sum_exp = 0.0f;
+                    for (uint32_t idx = 0; idx < t_len; ++idx) {
+                        const float e = std::exp(att_scores_[idx] - max_score);
+                        att_scores_[idx] = e;
+                        sum_exp += e;
+                    }
+                    const float inv_sum = 1.0f / sum_exp;
+                    for (uint32_t idx = 0; idx < t_len; ++idx) {
+                        att_scores_[idx] *= inv_sum;
+                    }
+
+                    float* oh = attn_out_.data() + static_cast<size_t>(hd) * D;
+                    std::fill(oh, oh + D, 0.0f);
+                    for (uint32_t idx = 0; idx < t_len; ++idx) {
+                        const uint32_t t = t_start + idx;
+                        const uint32_t slot = is_swa ? (t % pool.cap) : t;
+                        pool.accum_v(lp.kv_idx, slot, kvd, att_scores_[idx], oh);
+                    }
+                }
+
+                // Per-head Sigmoid Attention Output Gate (computed from post-operator_norm xb_)
+                if (lp.attn_gate_proj) {
+                    matvec(attn_gate_.data(), file_, *lp.attn_gate_proj, xb_.data());
+                    for (uint32_t hd = 0; hd < nH; ++hd) {
+                        const float g = 1.0f / (1.0f + std::exp(-attn_gate_[hd]));
+                        float* oh = attn_out_.data() + static_cast<size_t>(hd) * D;
+                        for (uint32_t d = 0; d < D; ++d) oh[d] *= g;
+                    }
+                }
+
+                // O projection -> xb_
+                matvec(xb_.data(), file_, *lp.o_proj, attn_out_.data());
             }
 
-            // GQA causal attention
-            for (uint32_t hd = 0; hd < nH; ++hd) {
-                const uint32_t kvd = hd / kv_rep;
-                const float* qh = q_.data() + static_cast<size_t>(hd) * D;
-                float max_score = -std::numeric_limits<float>::infinity();
-                for (uint32_t t = 0; t <= pos; ++t) {
-                    float dot = 0.0f;
-                    if (cfg_.kv_dtype == KvCacheDtype::FP32) {
-                        const float* kh = k_cache_f32_.data() + layer_kv_base +
-                                          static_cast<size_t>(t) * kv_dim +
-                                          static_cast<size_t>(kvd) * D;
-                        for (uint32_t d = 0; d < D; ++d) {
-                            dot += qh[d] * kh[d];
-                        }
-                    } else {
-                        const int8_t* kq = k_cache_i8_.data() + layer_kv_base +
-                                           static_cast<size_t>(t) * kv_dim +
-                                           static_cast<size_t>(kvd) * D;
-                        const float ks = k_scales_[layer_sc_base + static_cast<size_t>(t) * nKV + kvd];
-                        for (uint32_t d = 0; d < D; ++d) {
-                            dot += qh[d] * static_cast<float>(kq[d]);
-                        }
-                        dot *= ks;
-                    }
-                    const float sc = dot * attn_scale;
-                    att_scores_[t] = sc;
-                    if (sc > max_score) max_score = sc;
-                }
-
-                float sum_exp = 0.0f;
-                for (uint32_t t = 0; t <= pos; ++t) {
-                    const float e = std::exp(att_scores_[t] - max_score);
-                    att_scores_[t] = e;
-                    sum_exp += e;
-                }
-                const float inv_sum = 1.0f / sum_exp;
-                for (uint32_t t = 0; t <= pos; ++t) {
-                    att_scores_[t] *= inv_sum;
-                }
-
-                float* oh = attn_out_.data() + static_cast<size_t>(hd) * D;
-                std::fill(oh, oh + D, 0.0f);
-                for (uint32_t t = 0; t <= pos; ++t) {
-                    const float p = att_scores_[t];
-                    if (cfg_.kv_dtype == KvCacheDtype::FP32) {
-                        const float* vh = v_cache_f32_.data() + layer_kv_base +
-                                          static_cast<size_t>(t) * kv_dim +
-                                          static_cast<size_t>(kvd) * D;
-                        for (uint32_t d = 0; d < D; ++d) {
-                            oh[d] += p * vh[d];
-                        }
-                    } else {
-                        const int8_t* vq = v_cache_i8_.data() + layer_kv_base +
-                                           static_cast<size_t>(t) * kv_dim +
-                                           static_cast<size_t>(kvd) * D;
-                        const float ps = p * v_scales_[layer_sc_base + static_cast<size_t>(t) * nKV + kvd];
-                        for (uint32_t d = 0; d < D; ++d) {
-                            oh[d] += ps * static_cast<float>(vq[d]);
-                        }
-                    }
-                }
+            // Post-operator Sandwich Norm (if enabled) + residual
+            if (lp.post_operator_norm) {
+                const float* post_op_w = static_cast<const float*>(file_.tensor_data(*lp.post_operator_norm));
+                rms_norm(xb2_.data(), xb_.data(), post_op_w, H, eps);
+                for (uint32_t i = 0; i < H; ++i) x_[i] += xb2_[i];
+            } else {
+                for (uint32_t i = 0; i < H; ++i) x_[i] += xb_[i];
             }
 
-            // O projection + residual
-            matvec(xb_.data(), file_, *lp.o_proj, attn_out_.data());
-            for (uint32_t i = 0; i < H; ++i) x_[i] += xb_[i];
-
-            // MLP (SwiGLU) + residual
-            rms_norm(xb_.data(), x_.data(), post_norm_w, H, eps);
+            // MLP (SwiGLU) + Post-FFN Sandwich Norm (if enabled) + residual
+            rms_norm(xb_.data(), x_.data(), ffn_norm_w, H, eps);
             matvec(hb_.data(), file_, *lp.gate_proj, xb_.data());
             matvec(hb2_.data(), file_, *lp.up_proj, xb_.data());
             for (uint32_t i = 0; i < I; ++i) {
@@ -491,13 +706,28 @@ public:
                 hb_[i] = silu * hb2_[i];
             }
             matvec(xb2_.data(), file_, *lp.down_proj, hb_.data());
-            for (uint32_t i = 0; i < H; ++i) x_[i] += xb2_[i];
+            if (lp.post_ffn_norm) {
+                const float* post_ffn_w = static_cast<const float*>(file_.tensor_data(*lp.post_ffn_norm));
+                rms_norm(xb_.data(), xb2_.data(), post_ffn_w, H, eps);
+                for (uint32_t i = 0; i < H; ++i) x_[i] += xb_[i];
+            } else {
+                for (uint32_t i = 0; i < H; ++i) x_[i] += xb2_[i];
+            }
+
+            if (tap_cb_) {
+                tap_cb_(static_cast<int32_t>(l), pos, x_.data(), H, tap_user_data_);
+            }
         }
 
-        if (compute_logits) {
+        if (compute_logits || tap_cb_) {
             const float* fn_w = static_cast<const float*>(file_.tensor_data(*final_norm_));
             rms_norm(xb_.data(), x_.data(), fn_w, H, eps);
-            matvec(logits_.data(), file_, *lm_head_, xb_.data());
+            if (tap_cb_) {
+                tap_cb_(-1, pos, xb_.data(), H, tap_user_data_);
+            }
+            if (compute_logits) {
+                matvec(logits_.data(), file_, *lm_head_, xb_.data());
+            }
         }
 
         if (pos > history_len_) {
@@ -583,30 +813,60 @@ private:
     EngineConfig cfg_;
     EngineMemoryUsage mem_;
 
+    bool use_sandwich_ = false;
+    bool has_attn_gate_ = false;
+    bool has_qk_norm_ = false;
+    bool has_conv_bias_ = false;
+    uint32_t conv_k_ = 0;
+    uint32_t conv_hist_ = 0;
+    uint32_t swa_window_ = 0;
+    uint32_t num_full_attn_ = 0;
+    uint32_t num_swa_attn_ = 0;
+    uint32_t num_conv_ = 0;
+    uint32_t rope_angles_global_ = 0;
+    uint32_t rope_angles_local_ = 0;
+
     const MxwTensorDesc* embed_ = nullptr;
     const MxwTensorDesc* final_norm_ = nullptr;
     const MxwTensorDesc* lm_head_ = nullptr;
     std::vector<LayerPtrs> layers_;
 
-    std::vector<double> inv_freq_;
-    std::vector<float> cos_buf_;
-    std::vector<float> sin_buf_;
+    std::vector<double> inv_freq_global_;
+    std::vector<double> inv_freq_local_;
+    std::vector<float> cos_global_, sin_global_;
+    std::vector<float> cos_local_, sin_local_;
 
-    std::vector<float> x_, xb_, xb2_, q_, k_, v_, attn_out_, att_scores_, hb_, hb2_, logits_;
+    std::vector<float> x_, xb_, xb2_, q_, k_, v_, attn_out_, attn_gate_, att_scores_, bcx_, hb_, hb2_, logits_;
 
-    std::vector<float> k_cache_f32_, v_cache_f32_;
-    std::vector<int8_t> k_cache_i8_, v_cache_i8_;
-    std::vector<float> k_scales_, v_scales_;
+    KvPool full_kv_;
+    KvPool swa_kv_;
+    std::vector<float> conv_state_;
+
     std::vector<uint32_t> history_;
     std::vector<uint32_t> seen_stamp_;
     size_t history_len_ = 0;
     uint32_t seen_epoch_ = 0;
+
+    CpuTapCallback tap_cb_ = nullptr;
+    void* tap_user_data_ = nullptr;
 };
 
 } /* namespace */
 
 std::unique_ptr<InferenceEngine> create_cpu_engine() {
     return std::make_unique<CpuEngine>();
+}
+
+void cpu_engine_set_tap_callback(InferenceEngine* eng,
+                                 void (*cb)(int32_t layer_idx,
+                                            uint32_t pos,
+                                            const float* hidden,
+                                            uint32_t hidden_size,
+                                            void* user_data),
+                                 void* user_data) {
+    if (auto* cpu = dynamic_cast<CpuEngine*>(eng)) {
+        cpu->set_tap_callback(cb, user_data);
+    }
 }
 
 } /* namespace mxw */

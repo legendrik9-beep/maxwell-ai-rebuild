@@ -207,9 +207,9 @@ size_t match_qwen3_contraction(const std::string& s, size_t i) {
     return 0;
 }
 
-// Matches exact Qwen2/Qwen3 pre-tokenizer regex from tokenizer.json:
-// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-size_t next_qwen3_chunk_len(const std::string& s, size_t start) {
+// Matches Qwen2/Qwen3 (\p{N}, max_number_digits=1) and LFM3 (\p{N}{1,3}, max_number_digits=3):
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,k}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+size_t next_chunk_len(const std::string& s, size_t start, uint32_t max_number_digits) {
     const size_t n = s.size();
     if (start >= n) return 0;
 
@@ -243,8 +243,18 @@ size_t next_qwen3_chunk_len(const std::string& s, size_t start) {
         }
     }
 
-    // 3) \p{N} (single digit/number codepoint)
-    if (is_number_cp(cp0)) return len0;
+    // 3) \p{N} (Qwen3: max_number_digits == 1) or \p{N}{1,3} (LFM3: max_number_digits == 3)
+    if (is_number_cp(cp0)) {
+        size_t pos = start + len0;
+        uint32_t count = 1;
+        while (pos < n && count < max_number_digits) {
+            size_t l = 0;
+            if (!is_number_cp(decode_utf8_cp(s, pos, l))) break;
+            pos += l;
+            ++count;
+        }
+        return pos - start;
+    }
 
     // 4)  ?[^\s\p{L}\p{N}]+[\r\n]*
     {
@@ -289,10 +299,281 @@ size_t next_qwen3_chunk_len(const std::string& s, size_t start) {
     return len0;
 }
 
+bool parse_json_uint(const std::string& s, size_t& pos, uint32_t& out) {
+    skip_ws(s, pos);
+    uint32_t val = 0;
+    size_t digits = 0;
+    while (pos < s.size() && is_ascii_digit(static_cast<unsigned char>(s[pos]))) {
+        val = val * 10u + static_cast<uint32_t>(s[pos] - '0');
+        ++pos;
+        ++digits;
+    }
+    if (digits == 0) return false;
+    out = val;
+    return true;
+}
+
+bool skip_json_value(const std::string& s, size_t& pos) {
+    skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const char c = s[pos];
+    if (c == '"') {
+        ++pos;
+        while (pos < s.size()) {
+            char ch = s[pos++];
+            if (ch == '\\') {
+                if (pos >= s.size()) return false;
+                ++pos;
+            } else if (ch == '"') {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (c == '{' || c == '[') {
+        const char open_ch = c;
+        const char close_ch = (c == '{') ? '}' : ']';
+        int depth = 1;
+        ++pos;
+        while (pos < s.size() && depth > 0) {
+            char ch = s[pos++];
+            if (ch == '"') {
+                while (pos < s.size()) {
+                    char sc = s[pos++];
+                    if (sc == '\\') {
+                        if (pos >= s.size()) return false;
+                        ++pos;
+                    } else if (sc == '"') {
+                        break;
+                    }
+                }
+            } else if (ch == open_ch) {
+                ++depth;
+            } else if (ch == close_ch) {
+                --depth;
+            }
+        }
+        return depth == 0;
+    }
+    // Primitive: number, true, false, null
+    while (pos < s.size()) {
+        char ch = s[pos];
+        if (ch == ',' || ch == '}' || ch == ']' ||
+            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            break;
+        }
+        ++pos;
+    }
+    return true;
+}
+
+// Scan a JSON subtree (pre_tokenizer) for any "Regex" string value and detect \p{N}{1,3}.
+bool scan_pretokenizer_for_regex(const std::string& s, size_t& pos, uint32_t& max_digits_out) {
+    skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const size_t val_start = pos;
+    if (!skip_json_value(s, pos)) return false;
+    const size_t val_end = pos;
+
+    // Walk inside [val_start, val_end) looking for key "Regex" followed by ':' and a string.
+    size_t p = val_start;
+    std::string str;
+    while (p < val_end) {
+        if (s[p] == '"') {
+            if (!parse_json_string(s, p, str)) break;
+            if (str == "Regex") {
+                size_t q = p;
+                skip_ws(s, q);
+                if (q < val_end && s[q] == ':') {
+                    ++q;
+                    skip_ws(s, q);
+                    std::string regex_str;
+                    if (q < val_end && s[q] == '"' && parse_json_string(s, q, regex_str)) {
+                        if (regex_str.find("\\p{N}{1,3}") != std::string::npos) {
+                            max_digits_out = 3;
+                        } else if (regex_str.find("\\p{N}") != std::string::npos) {
+                            max_digits_out = 1;
+                        }
+                        p = q;
+                    }
+                }
+            }
+        } else {
+            ++p;
+        }
+    }
+    return true;
+}
+
+// Scan normalizer JSON value: null -> false, {"type": "NFC"} -> true
+bool scan_normalizer(const std::string& s, size_t& pos, bool& use_nfc_out) {
+    skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    if (s.compare(pos, 4, "null") == 0) {
+        pos += 4;
+        use_nfc_out = false;
+        return true;
+    }
+    const size_t val_start = pos;
+    if (!skip_json_value(s, pos)) return false;
+    const size_t val_end = pos;
+    use_nfc_out = (s.substr(val_start, val_end - val_start).find("\"NFC\"") != std::string::npos);
+    return true;
+}
+
+bool parse_added_tokens(const std::string& s, size_t& pos,
+                        std::vector<std::pair<std::string, uint32_t>>& out) {
+    skip_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '[') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+            return true;
+        }
+        if (pos >= s.size() || s[pos] != '{') return false;
+        ++pos;
+        bool has_id = false, has_content = false;
+        uint32_t id = 0;
+        std::string content;
+        while (pos < s.size()) {
+            skip_ws(s, pos);
+            if (pos < s.size() && s[pos] == '}') {
+                ++pos;
+                break;
+            }
+            std::string key;
+            if (!parse_json_string(s, pos, key)) return false;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos] != ':') return false;
+            ++pos;
+            skip_ws(s, pos);
+            if (key == "id") {
+                if (!parse_json_uint(s, pos, id)) return false;
+                has_id = true;
+            } else if (key == "content") {
+                if (!parse_json_string(s, pos, content)) return false;
+                has_content = true;
+            } else {
+                if (!skip_json_value(s, pos)) return false;
+            }
+            skip_ws(s, pos);
+            if (pos < s.size() && s[pos] == ',') ++pos;
+        }
+        if (has_id && has_content && !content.empty()) {
+            out.emplace_back(std::move(content), id);
+        }
+        skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ',') ++pos;
+    }
+    return false;
+}
+
+bool parse_vocab_object(const std::string& s, size_t& pos,
+                        std::unordered_map<std::string, uint32_t>& token_to_id,
+                        size_t& max_id) {
+    skip_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '{') return false;
+    ++pos;
+    std::string key;
+    while (pos < s.size()) {
+        skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == '}') {
+            ++pos;
+            return true;
+        }
+        if (!parse_json_string(s, pos, key)) return false;
+        skip_ws(s, pos);
+        if (pos >= s.size() || s[pos] != ':') return false;
+        ++pos;
+        uint32_t id = 0;
+        if (!parse_json_uint(s, pos, id)) return false;
+        token_to_id[key] = id;
+        if (id > max_id) max_id = id;
+        skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ',') ++pos;
+    }
+    return false;
+}
+
+bool parse_merges_array(const std::string& s, size_t& pos,
+                        std::unordered_map<std::string, int32_t>& merge_ranks) {
+    skip_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '[') return false;
+    ++pos;
+    merge_ranks.clear();
+    int32_t rank = 0;
+    std::string a, b, mkey;
+    while (pos < s.size()) {
+        skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+            return true;
+        }
+        if (pos >= s.size()) return false;
+        if (s[pos] == '[') {
+            // ["a", "b"] format
+            ++pos;
+            skip_ws(s, pos);
+            if (!parse_json_string(s, pos, a)) return false;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos] != ',') return false;
+            ++pos;
+            skip_ws(s, pos);
+            if (!parse_json_string(s, pos, b)) return false;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos] != ']') return false;
+            ++pos;
+        } else if (s[pos] == '"') {
+            // "a b" format
+            std::string pair_str;
+            if (!parse_json_string(s, pos, pair_str)) return false;
+            size_t sp = pair_str.find(' ');
+            if (sp == std::string::npos) {
+                skip_ws(s, pos);
+                if (pos < s.size() && s[pos] == ',') ++pos;
+                continue;
+            }
+            a = pair_str.substr(0, sp);
+            b = pair_str.substr(sp + 1);
+        } else {
+            return false;
+        }
+        mkey.clear();
+        mkey.reserve(a.size() + 1 + b.size());
+        mkey.append(a);
+        mkey.push_back('\0');
+        mkey.append(b);
+        merge_ranks[mkey] = rank++;
+
+        skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ',') ++pos;
+    }
+    return false;
+}
+
 } /* namespace */
 
+void Tokenizer::rebuild_special_index() {
+    // Longest-match first (matches HF tokenizers / llama.cpp)
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
+                  return a.second < b.second;
+              });
+    for (auto& bucket : special_by_first_) bucket.clear();
+    for (size_t idx = 0; idx < special_tokens_.size(); ++idx) {
+        if (!special_tokens_[idx].first.empty()) {
+            const unsigned char fb = static_cast<unsigned char>(special_tokens_[idx].first[0]);
+            special_by_first_[fb].push_back(idx);
+        }
+    }
+}
+
 bool Tokenizer::load(const std::string& model_dir, std::string* err) {
-    // 1. Build GPT-2 / Qwen2 bytes_to_unicode mapping
+    // 1. Build GPT-2 / Qwen2 / LFM3 bytes_to_unicode mapping
     bool in_bs[256] = {};
     auto mark = [&](int a, int b) {
         for (int i = a; i <= b; ++i) in_bs[i] = true;
@@ -310,58 +591,153 @@ bool Tokenizer::load(const std::string& model_dir, std::string* err) {
         utf8_to_byte_[byte_to_utf8_[b]] = static_cast<uint8_t>(b);
     }
 
-    // 2. Parse vocab.json (flat object: {"piece": id, ...})
+    token_to_id_.clear();
+    id_to_token_.clear();
+    merge_ranks_.clear();
+    special_tokens_.clear();
+    max_number_digits_ = 1;
+    use_nfc_ = true;
+
+    // 2. Prefer tokenizer.json (supports both Qwen3 and LFM3 with auto-detection)
+    std::ifstream tjf(model_dir + "/tokenizer.json");
+    if (tjf) {
+        std::stringstream tjss;
+        tjss << tjf.rdbuf();
+        const std::string content = tjss.str();
+
+        size_t pos = 0;
+        skip_ws(content, pos);
+        if (pos >= content.size() || content[pos] != '{') {
+            if (err) *err = "Invalid tokenizer.json format";
+            return false;
+        }
+        ++pos;
+
+        size_t max_id = 0;
+        bool got_vocab = false;
+        bool got_merges = false;
+
+        while (pos < content.size()) {
+            skip_ws(content, pos);
+            if (pos < content.size() && content[pos] == '}') break;
+            std::string key;
+            if (!parse_json_string(content, pos, key)) {
+                if (err) *err = "Failed to parse top-level key in tokenizer.json";
+                return false;
+            }
+            skip_ws(content, pos);
+            if (pos >= content.size() || content[pos] != ':') {
+                if (err) *err = "Expected ':' in tokenizer.json";
+                return false;
+            }
+            ++pos;
+            skip_ws(content, pos);
+
+            if (key == "normalizer") {
+                if (!scan_normalizer(content, pos, use_nfc_)) {
+                    if (err) *err = "Failed to parse normalizer in tokenizer.json";
+                    return false;
+                }
+            } else if (key == "pre_tokenizer") {
+                if (!scan_pretokenizer_for_regex(content, pos, max_number_digits_)) {
+                    if (err) *err = "Failed to parse pre_tokenizer in tokenizer.json";
+                    return false;
+                }
+            } else if (key == "added_tokens") {
+                if (!parse_added_tokens(content, pos, special_tokens_)) {
+                    if (err) *err = "Failed to parse added_tokens in tokenizer.json";
+                    return false;
+                }
+            } else if (key == "model") {
+                if (pos >= content.size() || content[pos] != '{') {
+                    if (err) *err = "Expected object for 'model' in tokenizer.json";
+                    return false;
+                }
+                ++pos;
+                while (pos < content.size()) {
+                    skip_ws(content, pos);
+                    if (pos < content.size() && content[pos] == '}') {
+                        ++pos;
+                        break;
+                    }
+                    std::string mkey;
+                    if (!parse_json_string(content, pos, mkey)) {
+                        if (err) *err = "Failed to parse key in tokenizer.json model";
+                        return false;
+                    }
+                    skip_ws(content, pos);
+                    if (pos >= content.size() || content[pos] != ':') {
+                        if (err) *err = "Expected ':' in tokenizer.json model";
+                        return false;
+                    }
+                    ++pos;
+                    skip_ws(content, pos);
+                    if (mkey == "vocab") {
+                        if (!parse_vocab_object(content, pos, token_to_id_, max_id)) {
+                            if (err) *err = "Failed to parse model.vocab in tokenizer.json";
+                            return false;
+                        }
+                        got_vocab = true;
+                    } else if (mkey == "merges") {
+                        if (!parse_merges_array(content, pos, merge_ranks_)) {
+                            if (err) *err = "Failed to parse model.merges in tokenizer.json";
+                            return false;
+                        }
+                        got_merges = true;
+                    } else {
+                        if (!skip_json_value(content, pos)) {
+                            if (err) *err = "Failed to skip model field in tokenizer.json";
+                            return false;
+                        }
+                    }
+                    skip_ws(content, pos);
+                    if (pos < content.size() && content[pos] == ',') ++pos;
+                }
+            } else {
+                if (!skip_json_value(content, pos)) {
+                    if (err) *err = "Failed to skip field in tokenizer.json";
+                    return false;
+                }
+            }
+
+            skip_ws(content, pos);
+            if (pos < content.size() && content[pos] == ',') ++pos;
+        }
+
+        if (!got_vocab || !got_merges) {
+            if (err) *err = "tokenizer.json missing model.vocab or model.merges";
+            return false;
+        }
+
+        for (const auto& sp : special_tokens_) {
+            token_to_id_[sp.first] = sp.second;
+            if (sp.second > max_id) max_id = sp.second;
+        }
+        id_to_token_.assign(max_id + 1, "");
+        for (const auto& kv : token_to_id_) {
+            id_to_token_[kv.second] = kv.first;
+        }
+        rebuild_special_index();
+        return true;
+    }
+
+    // 3. Legacy fallback: vocab.json + merges.txt (Qwen3)
     std::ifstream vf(model_dir + "/vocab.json");
     if (!vf) {
-        if (err) *err = "Failed to open " + model_dir + "/vocab.json";
+        if (err) *err = "Failed to open " + model_dir + "/tokenizer.json or vocab.json";
         return false;
     }
     std::stringstream vss;
     vss << vf.rdbuf();
     const std::string vcontent = vss.str();
 
-    token_to_id_.clear();
     size_t max_id = 0;
     size_t pos = 0;
-    skip_ws(vcontent, pos);
-    if (pos >= vcontent.size() || vcontent[pos] != '{') {
+    if (!parse_vocab_object(vcontent, pos, token_to_id_, max_id)) {
         if (err) *err = "Invalid vocab.json format";
         return false;
     }
-    ++pos;
-    std::string key;
-    while (pos < vcontent.size()) {
-        skip_ws(vcontent, pos);
-        if (pos < vcontent.size() && vcontent[pos] == '}') break;
-        if (!parse_json_string(vcontent, pos, key)) {
-            if (err) *err = "Failed to parse key in vocab.json";
-            return false;
-        }
-        skip_ws(vcontent, pos);
-        if (pos >= vcontent.size() || vcontent[pos] != ':') {
-            if (err) *err = "Expected ':' in vocab.json";
-            return false;
-        }
-        ++pos;
-        skip_ws(vcontent, pos);
-        uint32_t id = 0;
-        size_t digits = 0;
-        while (pos < vcontent.size() && is_ascii_digit(static_cast<unsigned char>(vcontent[pos]))) {
-            id = id * 10u + static_cast<uint32_t>(vcontent[pos] - '0');
-            ++pos;
-            ++digits;
-        }
-        if (digits == 0) {
-            if (err) *err = "Expected integer token ID in vocab.json";
-            return false;
-        }
-        token_to_id_[key] = id;
-        if (id > max_id) max_id = id;
-        skip_ws(vcontent, pos);
-        if (pos < vcontent.size() && vcontent[pos] == ',') ++pos;
-    }
 
-    // 3. Built-in Qwen3 special tokens (from tokenizer_config.json)
     special_tokens_ = {
         {"<|endoftext|>", 151643},
         {"<|im_start|>",  151644},
@@ -378,14 +754,13 @@ bool Tokenizer::load(const std::string& model_dir, std::string* err) {
     for (const auto& kv : token_to_id_) {
         id_to_token_[kv.second] = kv.first;
     }
+    rebuild_special_index();
 
-    // 4. Parse merges.txt
     std::ifstream mf(model_dir + "/merges.txt");
     if (!mf) {
         if (err) *err = "Failed to open " + model_dir + "/merges.txt";
         return false;
     }
-    merge_ranks_.clear();
     std::string line;
     int32_t rank = 0;
     while (std::getline(mf, line)) {
@@ -455,31 +830,46 @@ void Tokenizer::encode_bpe_chunk(const std::string& chunk, std::vector<uint32_t>
     }
 }
 
+void Tokenizer::encode_plain_segment(const std::string& seg, std::vector<uint32_t>& out) const {
+    size_t i = 0;
+    const size_t n = seg.size();
+    while (i < n) {
+        const size_t clen = next_chunk_len(seg, i, max_number_digits_);
+        encode_bpe_chunk(seg.substr(i, clen), out);
+        i += clen;
+    }
+}
+
 std::vector<uint32_t> Tokenizer::encode(const std::string& text) const {
     std::vector<uint32_t> out;
-    size_t i = 0;
     const size_t n = text.size();
+    size_t pos = 0;
+    size_t seg_start = 0;
 
-    while (i < n) {
-        // Match special tokens first
-        bool matched_special = false;
-        for (const auto& sp : special_tokens_) {
+    // Split on added/special tokens first (longest match), then pre-tokenize plain segments.
+    while (pos < n) {
+        const auto& bucket = special_by_first_[static_cast<unsigned char>(text[pos])];
+        bool matched = false;
+        for (size_t sidx : bucket) {
+            const auto& sp = special_tokens_[sidx];
             const size_t slen = sp.first.size();
-            if (i + slen <= n && text.compare(i, slen, sp.first) == 0) {
+            if (pos + slen <= n && text.compare(pos, slen, sp.first) == 0) {
+                if (pos > seg_start) {
+                    encode_plain_segment(text.substr(seg_start, pos - seg_start), out);
+                }
                 out.push_back(sp.second);
-                i += slen;
-                matched_special = true;
+                pos += slen;
+                seg_start = pos;
+                matched = true;
                 break;
             }
         }
-        if (matched_special) continue;
-
-        // Exact Qwen2/Qwen3 pre-tokenizer matching from tokenizer.json
-        const size_t clen = next_qwen3_chunk_len(text, i);
-        const size_t start = i;
-        i += clen;
-
-        encode_bpe_chunk(text.substr(start, clen), out);
+        if (!matched) {
+            ++pos;
+        }
+    }
+    if (seg_start < n) {
+        encode_plain_segment(text.substr(seg_start, n - seg_start), out);
     }
 
     return out;
