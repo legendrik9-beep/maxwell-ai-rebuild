@@ -32,6 +32,7 @@ struct Args {
 #else
         "cpu";
 #endif
+    std::string dump_nll_path;
     uint32_t ctx = 512;
     uint32_t stride = 512;
     uint32_t max_tokens = 0;
@@ -53,6 +54,7 @@ void print_usage(const char* prog) {
         "  --prefill-chunk <N>     Prefill chunk size (default: 128)\n"
         "  --second-half           Score only [ctx/2 .. ctx-1] per chunk (matches llama-perplexity)\n"
         "  --dump-tokens <N>       Print total token count and first N token IDs\n"
+        "  --dump-nll <file>       Write per-token NLL values (one float64 per line)\n"
         "  --quiet                 Suppress per-chunk progress lines\n",
         prog);
 }
@@ -92,6 +94,8 @@ bool parse_args(int argc, char** argv, Args& a) {
             const char* v = next(); if (!v || !parse_u32(v, a.prefill_chunk)) return false;
         } else if (arg == "--dump-tokens") {
             const char* v = next(); if (!v || !parse_u32(v, a.dump_tokens)) return false;
+        } else if (arg == "--dump-nll") {
+            const char* v = next(); if (!v) return false; a.dump_nll_path = v;
         } else if (arg == "--second-half") {
             a.second_half = true;
         } else if (arg == "--quiet") {
@@ -224,6 +228,14 @@ int main(int argc, char** argv) {
     double total_nll_sq = 0.0;
     size_t scored_tokens = 0;
     size_t window_idx = 0;
+    std::ofstream nll_ofs;
+    if (!args.dump_nll_path.empty()) {
+        nll_ofs.open(args.dump_nll_path);
+        if (!nll_ofs) {
+            std::fprintf(stderr, "Failed to open --dump-nll output: %s\n", args.dump_nll_path.c_str());
+            return 1;
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
 
     for (size_t win_start = 0; win_start + 1 < tokens.size(); win_start += args.stride) {
@@ -278,6 +290,7 @@ int main(int argc, char** argv) {
             win_nll += nll;
             total_nll += nll;
             total_nll_sq += nll * nll;
+            if (nll_ofs) nll_ofs << nll << '\n';
             win_scored++;
             scored_tokens++;
             pos = target_idx;
