@@ -92,16 +92,201 @@ void skip_ws(const std::string& s, size_t& pos) {
     }
 }
 
-bool is_ascii_alpha(unsigned char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
 bool is_ascii_digit(unsigned char c) {
     return (c >= '0' && c <= '9');
 }
 
-bool is_ascii_space(unsigned char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+uint32_t decode_utf8_cp(const std::string& s, size_t pos, size_t& out_len) {
+    const size_t n = s.size();
+    const unsigned char b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80u) {
+        out_len = 1;
+        return b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < n) {
+        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+        if ((b1 & 0xC0u) == 0x80u) {
+            out_len = 2;
+            return ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
+                    static_cast<uint32_t>(b1 & 0x3Fu));
+        }
+    }
+    if ((b0 & 0xF0u) == 0xE0u && pos + 2 < n) {
+        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            out_len = 3;
+            return ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                    static_cast<uint32_t>(b2 & 0x3Fu));
+        }
+    }
+    if ((b0 & 0xF8u) == 0xF0u && pos + 3 < n) {
+        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+        const unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            out_len = 4;
+            return ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                    (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                    (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                    static_cast<uint32_t>(b3 & 0x3Fu));
+        }
+    }
+    out_len = 1;
+    return b0;
+}
+
+bool is_nl_cp(uint32_t cp) {
+    return cp == '\r' || cp == '\n';
+}
+
+bool is_space_cp(uint32_t cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n' || cp == '\v' || cp == '\f') return true;
+    return cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u ||
+           (cp >= 0x2000u && cp <= 0x200Au) ||
+           cp == 0x2028u || cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+bool is_letter_cp(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp < 0xC0u) return false;
+    return (cp >= 0x00C0u && cp <= 0x00D6u) ||
+           (cp >= 0x00D8u && cp <= 0x00F6u) ||
+           (cp >= 0x00F8u && cp <= 0x02AFu) ||
+           (cp >= 0x0370u && cp <= 0x0373u) ||
+           (cp >= 0x0376u && cp <= 0x0377u) ||
+           (cp >= 0x037Bu && cp <= 0x037Du) ||
+           cp == 0x037Fu || cp == 0x0386u ||
+           (cp >= 0x0388u && cp <= 0x038Au) || cp == 0x038Cu ||
+           (cp >= 0x038Eu && cp <= 0x03A1u) ||
+           (cp >= 0x03A3u && cp <= 0x052Fu) ||
+           (cp >= 0x0531u && cp <= 0x0556u) ||
+           (cp >= 0x0560u && cp <= 0x0588u) ||
+           (cp >= 0x05D0u && cp <= 0x05EAu) ||
+           (cp >= 0x0620u && cp <= 0x064Au) ||
+           (cp >= 0x066Eu && cp <= 0x066Fu) ||
+           (cp >= 0x0671u && cp <= 0x06D3u) ||
+           (cp >= 0x0904u && cp <= 0x0939u) ||
+           (cp >= 0x1E00u && cp <= 0x1FFFu) ||
+           (cp >= 0x3041u && cp <= 0x3096u) ||
+           (cp >= 0x30A1u && cp <= 0x30FAu) ||
+           (cp >= 0x3400u && cp <= 0x4DBFu) ||
+           (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+           (cp >= 0xAC00u && cp <= 0xD7AFu) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu) ||
+           (cp >= 0x20000u && cp <= 0x2FFFFu);
+}
+
+bool is_number_cp(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    return cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u ||
+           (cp >= 0x00BCu && cp <= 0x00BEu) ||
+           (cp >= 0x0660u && cp <= 0x0669u) ||
+           (cp >= 0x06F0u && cp <= 0x06F9u) ||
+           (cp >= 0x0966u && cp <= 0x096Fu) ||
+           cp == 0x2070u || (cp >= 0x2074u && cp <= 0x2079u) ||
+           (cp >= 0x2080u && cp <= 0x2089u) ||
+           (cp >= 0xFF10u && cp <= 0xFF19u);
+}
+
+unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+size_t match_qwen3_contraction(const std::string& s, size_t i) {
+    if (i + 1 >= s.size() || s[i] != '\'') return 0;
+    const unsigned char c1 = ascii_lower(static_cast<unsigned char>(s[i + 1]));
+    if (i + 2 < s.size()) {
+        const unsigned char c2 = ascii_lower(static_cast<unsigned char>(s[i + 2]));
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+            return 3;
+        }
+    }
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    return 0;
+}
+
+// Matches exact Qwen2/Qwen3 pre-tokenizer regex from tokenizer.json:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+size_t next_qwen3_chunk_len(const std::string& s, size_t start) {
+    const size_t n = s.size();
+    if (start >= n) return 0;
+
+    // 1) (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (const size_t clen = match_qwen3_contraction(s, start)) return clen;
+
+    size_t len0 = 0;
+    const uint32_t cp0 = decode_utf8_cp(s, start, len0);
+
+    // 2) [^\r\n\p{L}\p{N}]?\p{L}+
+    if (is_letter_cp(cp0)) {
+        size_t pos = start + len0;
+        while (pos < n) {
+            size_t l = 0;
+            if (!is_letter_cp(decode_utf8_cp(s, pos, l))) break;
+            pos += l;
+        }
+        return pos - start;
+    }
+    if (!is_nl_cp(cp0) && !is_number_cp(cp0) && start + len0 < n) {
+        size_t len1 = 0;
+        const uint32_t cp1 = decode_utf8_cp(s, start + len0, len1);
+        if (is_letter_cp(cp1)) {
+            size_t pos = start + len0 + len1;
+            while (pos < n) {
+                size_t l = 0;
+                if (!is_letter_cp(decode_utf8_cp(s, pos, l))) break;
+                pos += l;
+            }
+            return pos - start;
+        }
+    }
+
+    // 3) \p{N} (single digit/number codepoint)
+    if (is_number_cp(cp0)) return len0;
+
+    // 4)  ?[^\s\p{L}\p{N}]+[\r\n]*
+    {
+        size_t pos = start;
+        if (cp0 == ' ') pos += len0;
+        if (pos < n) {
+            size_t l = 0;
+            const uint32_t c = decode_utf8_cp(s, pos, l);
+            if (!is_space_cp(c) && !is_letter_cp(c) && !is_number_cp(c)) {
+                pos += l;
+                while (pos < n) {
+                    size_t lk = 0;
+                    const uint32_t ck = decode_utf8_cp(s, pos, lk);
+                    if (is_space_cp(ck) || is_letter_cp(ck) || is_number_cp(ck)) break;
+                    pos += lk;
+                }
+                while (pos < n && (s[pos] == '\r' || s[pos] == '\n')) ++pos;
+                return pos - start;
+            }
+        }
+    }
+
+    // 5) \s*[\r\n]+  |  6) \s+(?!\S)  |  7) \s+
+    if (is_space_cp(cp0)) {
+        size_t pos = start;
+        size_t last_nl_end = 0;
+        size_t last_ws_start = start;
+        while (pos < n) {
+            size_t l = 0;
+            const uint32_t c = decode_utf8_cp(s, pos, l);
+            if (!is_space_cp(c)) break;
+            last_ws_start = pos;
+            pos += l;
+            if (is_nl_cp(c)) last_nl_end = pos;
+        }
+        if (last_nl_end > 0) return last_nl_end - start;          // \s*[\r\n]+
+        if (pos == n) return pos - start;                         // \s+(?!\S) at EOF
+        if (last_ws_start > start) return last_ws_start - start;  // \s+(?!\S) before \S
+        return pos - start;                                       // \s+
+    }
+
+    return len0;
 }
 
 } /* namespace */
@@ -289,45 +474,12 @@ std::vector<uint32_t> Tokenizer::encode(const std::string& text) const {
         }
         if (matched_special) continue;
 
-        // Pre-tokenizer matching: " ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+"
-        size_t start = i;
-        unsigned char c = static_cast<unsigned char>(text[i]);
-        if (c == ' ' && i + 1 < n) {
-            unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
-            if (is_ascii_alpha(c1)) {
-                i += 2;
-                while (i < n && is_ascii_alpha(static_cast<unsigned char>(text[i]))) ++i;
-            } else if (is_ascii_digit(c1)) {
-                i += 2;
-                while (i < n && is_ascii_digit(static_cast<unsigned char>(text[i]))) ++i;
-            } else if (!is_ascii_space(c1)) {
-                i += 2;
-                while (i < n) {
-                    unsigned char ck = static_cast<unsigned char>(text[i]);
-                    if (is_ascii_space(ck) || is_ascii_alpha(ck) || is_ascii_digit(ck)) break;
-                    ++i;
-                }
-            } else {
-                while (i < n && is_ascii_space(static_cast<unsigned char>(text[i]))) ++i;
-            }
-        } else if (is_ascii_alpha(c)) {
-            ++i;
-            while (i < n && is_ascii_alpha(static_cast<unsigned char>(text[i]))) ++i;
-        } else if (is_ascii_digit(c)) {
-            ++i;
-            while (i < n && is_ascii_digit(static_cast<unsigned char>(text[i]))) ++i;
-        } else if (is_ascii_space(c)) {
-            while (i < n && is_ascii_space(static_cast<unsigned char>(text[i]))) ++i;
-        } else {
-            ++i;
-            while (i < n) {
-                unsigned char ck = static_cast<unsigned char>(text[i]);
-                if (is_ascii_space(ck) || is_ascii_alpha(ck) || is_ascii_digit(ck)) break;
-                ++i;
-            }
-        }
+        // Exact Qwen2/Qwen3 pre-tokenizer matching from tokenizer.json
+        const size_t clen = next_qwen3_chunk_len(text, i);
+        const size_t start = i;
+        i += clen;
 
-        encode_bpe_chunk(text.substr(start, i - start), out);
+        encode_bpe_chunk(text.substr(start, clen), out);
     }
 
     return out;

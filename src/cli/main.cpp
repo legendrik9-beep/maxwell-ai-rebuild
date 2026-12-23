@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,8 @@ struct CliOptions {
     float temperature = 0.6f;
     uint32_t top_k = 20;
     float top_p = 0.95f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
     uint64_t seed = 42;
     bool show_stats = false;
 };
@@ -43,6 +46,56 @@ struct TurnStats {
     size_t decode_steps = 0;
     double decode_ms = 0.0;
 };
+
+struct ReplState {
+    uint32_t current_pos = 0;
+    bool has_assistant_turn = false;
+    bool has_pending_think_strip = false;
+    uint32_t pending_strip_pos = 0;
+    std::vector<uint32_t> pending_visible_tokens;
+};
+
+uint32_t resolve_endoftext_token_id(const mxw::Tokenizer& tok, const MxwHeader& hdr) {
+    const std::vector<uint32_t> ids = tok.encode("<|endoftext|>");
+    if (ids.size() == 1 && ids[0] < hdr.vocab_size) {
+        return ids[0];
+    }
+    if (hdr.vocab_size > 151643u) {
+        return 151643u;
+    }
+    return hdr.eos_token_id;
+}
+
+std::vector<uint32_t> extract_visible_after_think(const std::vector<uint32_t>& generated_ids,
+                                                  size_t think_end_idx,
+                                                  const mxw::Tokenizer& tok) {
+    size_t start = think_end_idx + 1;
+    std::vector<uint32_t> out;
+    while (start < generated_ids.size()) {
+        const std::string piece = tok.decode_token(generated_ids[start]);
+        size_t first_non_nl = 0;
+        while (first_non_nl < piece.size() &&
+               (piece[first_non_nl] == '\n' || piece[first_non_nl] == '\r')) {
+            ++first_non_nl;
+        }
+        if (first_non_nl == piece.size()) {
+            ++start;
+            continue;
+        }
+        if (first_non_nl > 0) {
+            const std::vector<uint32_t> trimmed = tok.encode(piece.substr(first_non_nl));
+            out.insert(out.end(), trimmed.begin(), trimmed.end());
+            ++start;
+        }
+        break;
+    }
+    if (start < generated_ids.size()) {
+        out.insert(out.end(),
+                   generated_ids.begin() + static_cast<std::ptrdiff_t>(start),
+                   generated_ids.end());
+    }
+    return out;
+}
 
 // Buffers decoded token bytes so multi-byte UTF-8 sequences split across BPE tokens
 // (e.g. German umlauts, emojis) are emitted only once complete.
@@ -143,6 +196,8 @@ void print_usage(const char* prog) {
                  "  --temp <f>             Sampling temperature, 0 = greedy (default: 0.6)\n"
                  "  --top-k <N>            Top-k sampling, 0 = disabled (default: 20)\n"
                  "  --top-p <f>            Top-p nucleus sampling (default: 0.95)\n"
+                 "  --presence-penalty <f> Presence penalty for seen tokens (default: 0.0; Qwen3 --no-think: 1.5)\n"
+                 "  --rep-penalty <f>      Repetition penalty, > 0 (default: 1.0 = disabled)\n"
                  "  --seed <u64>           RNG seed (default: 42)\n"
                  "  --stats                Print timing, context, and memory stats after each reply\n"
                  "  -h, --help             Show this help message\n"
@@ -255,6 +310,19 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
                 std::fprintf(stderr, "Error: invalid --top-p value (must be in (0, 1])\n");
                 return false;
             }
+        } else if (arg == "--presence-penalty") {
+            const char* v = need_val("--presence-penalty");
+            if (!v || !parse_f32(v, opts.presence_penalty) || !std::isfinite(opts.presence_penalty)) {
+                std::fprintf(stderr, "Error: invalid --presence-penalty value\n");
+                return false;
+            }
+        } else if (arg == "--rep-penalty") {
+            const char* v = need_val("--rep-penalty");
+            if (!v || !parse_f32(v, opts.repetition_penalty) || !std::isfinite(opts.repetition_penalty) ||
+                opts.repetition_penalty <= 0.0f) {
+                std::fprintf(stderr, "Error: invalid --rep-penalty value (must be > 0)\n");
+                return false;
+            }
         } else if (arg == "--seed") {
             const char* v = need_val("--seed");
             if (!v || !parse_u64(v, opts.seed)) {
@@ -356,37 +424,59 @@ void print_stats(const mxw::InferenceEngine& engine,
 bool run_turn(mxw::InferenceEngine& engine,
               const mxw::Tokenizer& tok,
               const CliOptions& opts,
+              uint32_t endoftext_token_id,
               const std::string& user_msg,
-              uint32_t& current_pos,
-              bool& has_assistant_turn,
+              ReplState& state,
               TurnStats& out_stats) {
     const MxwHeader& hdr = engine.model_config();
 
-    const std::vector<uint32_t> delta =
-        build_turn_delta_tokens(hdr, tok, opts, user_msg, current_pos, has_assistant_turn);
+    uint32_t prefill_start = state.current_pos;
+    std::vector<uint32_t> delta;
+    const bool applying_think_strip = state.has_pending_think_strip;
+    const uint32_t prev_pos_before_strip = state.current_pos;
+    const size_t stripped_visible_count = state.pending_visible_tokens.size();
+
+    if (applying_think_strip) {
+        prefill_start = state.pending_strip_pos;
+        delta = state.pending_visible_tokens;
+        const std::vector<uint32_t> turn_delta =
+            build_turn_delta_tokens(hdr, tok, opts, user_msg, prefill_start, /*close_prev_assistant_turn=*/true);
+        delta.insert(delta.end(), turn_delta.begin(), turn_delta.end());
+    } else {
+        delta = build_turn_delta_tokens(hdr, tok, opts, user_msg, prefill_start, state.has_assistant_turn);
+    }
 
     if (delta.empty()) {
         std::fprintf(stderr, "Error: empty prompt token sequence\n");
         return false;
     }
 
-    if (current_pos + delta.size() >= opts.max_seq) {
+    if (prefill_start + delta.size() >= opts.max_seq) {
         std::printf("[Kontext-Limit erreicht: pos=%u, benötigt=%zu, max_seq=%u. Bitte /reset ausführen.]\n",
-                    current_pos, delta.size(), opts.max_seq);
+                    prefill_start, delta.size(), opts.max_seq);
         std::fflush(stdout);
         return true;
     }
 
     std::string err;
     const auto t_prefill_start = Clock::now();
-    if (!engine.prefill(delta.data(), delta.size(), current_pos, &err)) {
+    if (!engine.prefill(delta.data(), delta.size(), prefill_start, &err)) {
         std::fprintf(stderr, "Error during prefill: %s\n", err.c_str());
         return false;
     }
     const auto t_prefill_end = Clock::now();
 
-    current_pos += static_cast<uint32_t>(delta.size());
-    has_assistant_turn = true;
+    if (applying_think_strip) {
+        state.has_pending_think_strip = false;
+        state.pending_visible_tokens.clear();
+        std::fprintf(stderr,
+                     "[mxw_chat] stripped <think> from previous turn: rewound pos %u -> %u (+%zu visible tok)\n",
+                     prev_pos_before_strip, prefill_start, stripped_visible_count);
+    }
+
+    state.current_pos = prefill_start + static_cast<uint32_t>(delta.size());
+    const uint32_t assistant_content_start = state.current_pos;
+    state.has_assistant_turn = true;
 
     TurnStats st;
     st.valid = true;
@@ -397,6 +487,8 @@ bool run_turn(mxw::InferenceEngine& engine,
     sampling.temperature = opts.temperature;
     sampling.top_k = opts.top_k;
     sampling.top_p = opts.top_p;
+    sampling.presence_penalty = opts.presence_penalty;
+    sampling.repetition_penalty = opts.repetition_penalty;
     sampling.seed = opts.seed;
 
     Utf8StreamPrinter printer;
@@ -404,33 +496,56 @@ bool run_turn(mxw::InferenceEngine& engine,
     bool hit_eos = false;
     uint32_t pending_tok = 0;
     bool has_pending = false;
+    std::vector<uint32_t> generated_ids;
+    if (!opts.no_think) {
+        generated_ids.reserve(opts.max_tokens);
+    }
+
+    auto validate_sampled = [&](uint32_t tok_id) -> bool {
+        if (tok_id == mxw::kInvalidToken || tok_id >= hdr.vocab_size) {
+            printer.flush_all();
+            std::fprintf(stderr,
+                         "\nError during sampling at pos %u: invalid token id %u (vocab_size=%u)\n",
+                         state.current_pos, tok_id, hdr.vocab_size);
+            return false;
+        }
+        return true;
+    };
 
     for (uint32_t step = 0; step < opts.max_tokens; ++step) {
-        uint32_t next_tok = 0;
+        uint32_t next_tok = mxw::kInvalidToken;
         if (!has_pending) {
             // First token is sampled directly from the prefill logits.
             next_tok = engine.sample_next_token(sampling);
+            if (!validate_sampled(next_tok)) return false;
         } else {
-            if (current_pos >= opts.max_seq - 1) {
+            if (state.current_pos >= opts.max_seq - 1) {
                 hit_ctx_limit = true;
                 break;
             }
             const auto t0 = Clock::now();
-            if (!engine.forward_token(pending_tok, current_pos, true, &err)) {
+            if (!engine.forward_token(pending_tok, state.current_pos, true, &err)) {
                 printer.flush_all();
-                std::fprintf(stderr, "\nError during decode at pos %u: %s\n", current_pos, err.c_str());
+                std::fprintf(stderr, "\nError during decode at pos %u: %s\n", state.current_pos, err.c_str());
                 return false;
             }
-            ++current_pos;
+            ++state.current_pos;
             next_tok = engine.sample_next_token(sampling);
             const auto t1 = Clock::now();
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++st.decode_steps;
+            if (!validate_sampled(next_tok)) return false;
         }
 
-        if (next_tok == hdr.im_end_token_id || next_tok == hdr.eos_token_id) {
+        if (next_tok == hdr.im_end_token_id ||
+            next_tok == hdr.eos_token_id ||
+            next_tok == endoftext_token_id) {
             hit_eos = true;
             break;
+        }
+
+        if (!opts.no_think) {
+            generated_ids.push_back(next_tok);
         }
 
         printer.push(tok.decode_token(next_tok));
@@ -439,7 +554,7 @@ bool run_turn(mxw::InferenceEngine& engine,
         pending_tok = next_tok;
         has_pending = true;
 
-        if (current_pos >= opts.max_seq - 1) {
+        if (state.current_pos >= opts.max_seq - 1) {
             hit_ctx_limit = true;
             break;
         }
@@ -447,15 +562,15 @@ bool run_turn(mxw::InferenceEngine& engine,
 
     // In REPL mode, if generation ended on max_tokens (not EOS and not context limit),
     // keep the KV cache aligned with the last emitted token.
-    if (!opts.has_prompt && !hit_eos && !hit_ctx_limit && has_pending && current_pos < opts.max_seq - 1) {
+    if (!opts.has_prompt && !hit_eos && !hit_ctx_limit && has_pending && state.current_pos < opts.max_seq - 1) {
         const auto t0 = Clock::now();
-        if (!engine.forward_token(pending_tok, current_pos, false, &err)) {
+        if (!engine.forward_token(pending_tok, state.current_pos, false, &err)) {
             printer.flush_all();
             std::fprintf(stderr, "\nError flushing last token to KV cache: %s\n", err.c_str());
             return false;
         }
         const auto t1 = Clock::now();
-        ++current_pos;
+        ++state.current_pos;
         st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         ++st.decode_steps;
     }
@@ -464,9 +579,33 @@ bool run_turn(mxw::InferenceEngine& engine,
     std::putchar('\n');
     if (hit_ctx_limit) {
         std::printf("[Kontext-Limit erreicht: pos=%u/%u. Bitte /reset ausführen.]\n",
-                    current_pos, opts.max_seq);
+                    state.current_pos, opts.max_seq);
     }
     std::fflush(stdout);
+
+    // Multi-turn <think>...</think> stripping (thinking mode only).
+    if (!opts.no_think) {
+        size_t think_end_idx = generated_ids.size();
+        bool saw_think_start = false;
+        for (size_t i = 0; i < generated_ids.size(); ++i) {
+            if (generated_ids[i] == hdr.think_start_token_id) saw_think_start = true;
+            if (generated_ids[i] == hdr.think_end_token_id) think_end_idx = i;
+        }
+        const bool saw_think_end = (think_end_idx < generated_ids.size());
+
+        if (hit_eos && saw_think_end) {
+            state.has_pending_think_strip = true;
+            state.pending_strip_pos = assistant_content_start;
+            state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
+        } else if (!hit_eos && !hit_ctx_limit && saw_think_start && !saw_think_end) {
+            state.has_pending_think_strip = false;
+            state.pending_visible_tokens.clear();
+            std::fprintf(stderr, "[mxw_chat] max-tokens reached inside <think>; keeping raw turn in KV\n");
+        } else {
+            state.has_pending_think_strip = false;
+            state.pending_visible_tokens.clear();
+        }
+    }
 
     out_stats = st;
     return true;
@@ -517,13 +656,14 @@ int main(int argc, char** argv) {
     }
 
     const MxwHeader& hdr = engine->model_config();
+    const uint32_t endoftext_token_id = resolve_endoftext_token_id(tok, hdr);
     const mxw::EngineMemoryUsage mem = engine->memory_usage();
     const char* backend_name = (engine->backend_kind() == mxw::BackendKind::CUDA) ? "CUDA" : "CPU";
     const char* kv_name = (opts.kv_dtype == mxw::KvCacheDtype::INT8) ? "int8" : "fp32";
 
     std::fprintf(stderr,
                  "[mxw_chat] backend=%s kv=%s max_seq=%u mode=%s arena=%.2f MiB "
-                 "(w=%.2f, kv=%.2f, act=%.2f) | special=[im_start=%u, im_end=%u, eos=%u, think=%u/%u]\n",
+                 "(w=%.2f, kv=%.2f, act=%.2f) | special=[im_start=%u, im_end=%u, eos=%u, eot=%u, think=%u/%u]\n",
                  backend_name, kv_name, opts.max_seq,
                  opts.no_think ? "no-think" : "think",
                  bytes_to_mib(mem.total_bytes()),
@@ -531,18 +671,18 @@ int main(int argc, char** argv) {
                  bytes_to_mib(mem.kv_cache_bytes),
                  bytes_to_mib(mem.activations_bytes),
                  hdr.im_start_token_id, hdr.im_end_token_id, hdr.eos_token_id,
+                 endoftext_token_id,
                  hdr.think_start_token_id, hdr.think_end_token_id);
 
-    uint32_t current_pos = 0;
-    bool has_assistant_turn = false;
+    ReplState state;
     TurnStats last_stats;
 
     if (opts.has_prompt) {
-        if (!run_turn(*engine, tok, opts, opts.prompt, current_pos, has_assistant_turn, last_stats)) {
+        if (!run_turn(*engine, tok, opts, endoftext_token_id, opts.prompt, state, last_stats)) {
             return 1;
         }
         if (opts.show_stats) {
-            print_stats(*engine, current_pos, opts.max_seq, last_stats);
+            print_stats(*engine, state.current_pos, opts.max_seq, last_stats);
         }
         return 0;
     }
@@ -569,23 +709,22 @@ int main(int argc, char** argv) {
         }
         if (line == "/reset") {
             engine->reset_kv_cache();
-            current_pos = 0;
-            has_assistant_turn = false;
+            state = ReplState{};
             last_stats = TurnStats{};
             std::printf("[KV-Cache zurückgesetzt: pos=0/%u]\n", opts.max_seq);
             std::fflush(stdout);
             continue;
         }
         if (line == "/stats") {
-            print_stats(*engine, current_pos, opts.max_seq, last_stats);
+            print_stats(*engine, state.current_pos, opts.max_seq, last_stats);
             continue;
         }
 
-        if (!run_turn(*engine, tok, opts, line, current_pos, has_assistant_turn, last_stats)) {
+        if (!run_turn(*engine, tok, opts, endoftext_token_id, line, state, last_stats)) {
             return 1;
         }
         if (opts.show_stats) {
-            print_stats(*engine, current_pos, opts.max_seq, last_stats);
+            print_stats(*engine, state.current_pos, opts.max_seq, last_stats);
         }
     }
 

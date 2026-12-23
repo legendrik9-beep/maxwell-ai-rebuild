@@ -9,6 +9,9 @@
 
 namespace mxw {
 
+/* Sentinel token ID returned by sample_next_token() on backend/runtime error. */
+inline constexpr uint32_t kInvalidToken = UINT32_MAX;
+
 /* KV-cache storage precision.
  * On Quadro K620 (2 GiB DDR3), INT8 per-head-per-token symmetric KV with FP32 scale
  * keeps Qwen3-1.7B @ 4k context comfortably below 1.85 GiB VRAM. */
@@ -31,10 +34,12 @@ struct EngineConfig {
 };
 
 struct SamplingParams {
-    float    temperature = 0.0f;    /* 0.0 = greedy argmax */
-    float    top_p       = 1.0f;    /* (0, 1]; 1.0 disables nucleus filtering */
-    uint32_t top_k       = 0;       /* 0 disables top-k filtering */
-    uint64_t seed        = 42;
+    float    temperature        = 0.0f;    /* 0.0 = greedy argmax */
+    float    top_p              = 1.0f;    /* (0, 1]; 1.0 disables nucleus filtering */
+    uint32_t top_k              = 0;       /* 0 disables top-k filtering */
+    uint64_t seed               = 42;
+    float    presence_penalty   = 0.0f;    /* 0.0 = disabled; subtracts penalty from logits of seen tokens */
+    float    repetition_penalty = 1.0f;    /* 1.0 = disabled; >0, divides positive / multiplies negative logits */
 };
 
 struct EngineMemoryUsage {

@@ -90,7 +90,7 @@ static bool test_prefill_equivalence(mxw::InferenceEngine* gpu, const char* kv_l
                                      const std::vector<uint32_t>& base_prompt) {
     const int V = (int)gpu->model_config().vocab_size;
     std::vector<float> l_ref(V), l_pre(V);
-    const size_t counts[] = {5, 37, 150};
+    const size_t counts[] = {1, 2, 3, 4, 5, 6, 7, 37, 133, 150};
     const int follow_steps = 16;
     mxw::SamplingParams greedy;
     std::string err;
@@ -600,6 +600,52 @@ int main(int argc, char** argv) {
                    prompt.size(), f_mrel, f_top1, prompt.size(), fp32_ok ? "OK" : "FAIL");
             if (fp32_ok) {
                 fp32_ok = fp32_ok && test_prefill_equivalence(gpu_f.get(), "FP32 KV", prompt);
+            }
+            // Block 3: Rewind-penalty check (CPU vs CUDA) — discarded suffix token must NOT be penalized
+            if (fp32_ok) {
+                cpu_f->reset_kv_cache();
+                gpu_f->reset_kv_cache();
+                bool rw_ok = cpu_f->prefill(prompt.data(), prompt.size(), 0, &err) &&
+                             gpu_f->prefill(prompt.data(), prompt.size(), 0, &err);
+                std::vector<float> raw_lg(V);
+                rw_ok = rw_ok && gpu_f->copy_logits(raw_lg.data(), V);
+                const uint32_t tok_x = gpu_f->sample_next_token(greedy);
+                const uint32_t tok_x_cpu = cpu_f->sample_next_token(greedy);
+                rw_ok = rw_ok && (tok_x == tok_x_cpu) && (tok_x < (uint32_t)V);
+
+                // Push tok_x into history at pos = prompt.size(), trigger GPU penalty sync with tok_x active
+                mxw::SamplingParams pen;
+                pen.temperature = 0.0f;
+                pen.presence_penalty = 20.0f;
+                const uint32_t extra_pos = (uint32_t)prompt.size();
+                rw_ok = rw_ok && cpu_f->forward_token(tok_x, extra_pos, true, &err) &&
+                                 gpu_f->forward_token(tok_x, extra_pos, true, &err);
+                if (rw_ok) {
+                    (void)cpu_f->sample_next_token(pen);
+                    (void)gpu_f->sample_next_token(pen);
+                }
+
+                // Rewind back to pos = prompt.size() - 1 (truncates tok_x at extra_pos, like <think> strip)
+                const uint32_t rw_pos = (uint32_t)(prompt.size() - 1);
+                const uint32_t last_prompt_tok = prompt[rw_pos];
+                rw_ok = rw_ok && cpu_f->prefill(&last_prompt_tok, 1, rw_pos, &err) &&
+                                 gpu_f->prefill(&last_prompt_tok, 1, rw_pos, &err);
+                const uint32_t after_cpu = rw_ok ? cpu_f->sample_next_token(pen) : mxw::kInvalidToken;
+                const uint32_t after_gpu = rw_ok ? gpu_f->sample_next_token(pen) : mxw::kInvalidToken;
+                rw_ok = rw_ok && cpu_f->copy_logits(lc.data(), V) && gpu_f->copy_logits(lg.data(), V);
+
+                const uint32_t kept_tok = prompt[0];
+                const float err_unpen_gpu = rw_ok ? std::fabs(lg[tok_x] - raw_lg[tok_x]) : 1e30f;
+                const float err_unpen_cpu = rw_ok ? std::fabs(lc[tok_x] - lg[tok_x]) : 1e30f;
+                const float err_pen_gpu   = rw_ok ? std::fabs((raw_lg[kept_tok] - 20.0f) - lg[kept_tok]) : 1e30f;
+                const float err_pen_cpu   = rw_ok ? std::fabs(lc[kept_tok] - lg[kept_tok]) : 1e30f;
+                rw_ok = rw_ok && (after_cpu == tok_x) && (after_gpu == tok_x) &&
+                        (err_unpen_gpu < 1e-3f) && (err_unpen_cpu < 1e-3f) &&
+                        (err_pen_gpu < 1e-3f) && (err_pen_cpu < 1e-3f);
+                printf("[rewind penalty] tok_x=%u after=(cpu:%u,gpu:%u) unpen_err=(%.2e,%.2e) pen_err=(%.2e,%.2e) [%s]\n",
+                       tok_x, after_cpu, after_gpu, err_unpen_gpu, err_unpen_cpu, err_pen_gpu, err_pen_cpu,
+                       rw_ok ? "OK" : "FAIL");
+                fp32_ok = fp32_ok && rw_ok;
             }
         }
     }

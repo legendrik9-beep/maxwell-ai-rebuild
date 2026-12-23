@@ -75,7 +75,8 @@ Offset data_offset        : Tensor-Payload-Arena (jeder Tensor-Start & -Größe 
 - **Blockgröße:** 32 Gewichte pro Block (`cols` ist bei allen Qwen3-Matrizen Vielfaches von 128).
 - **Wertebereich:** unsigned Nibble $q \in [0..15]$ mit festem Zero-Point `8`:
   $$\hat{w}_i = (q_i - 8) \cdot s_b$$
-  mit **FP32-Scale** $s_b = \frac{\max_{i \in [0..31]} |w_i|}{7.0}$ (bzw. `0.0f` bei Null-Block; bei Quantisierung: $q_i = \text{clamp}(\text{round}(w_i / s_b) + 8, 0, 15)$).
+  mit **vorzeichenbehaftetem FP32-Scale** $s_b \in \mathbb{R}$ (v1.1: analog `ggml Q4_0` Extremwert-Skalierung $s_b = \text{ext}_b / -8.0$, wobei $\text{ext}_b = w_{\arg\max_i |w_i|}$, optional verfeinert per 1D-MSE-Skalensuche; `0.0f` bei Null-Block; Quantisierung: $q_i = \text{clamp}(\text{round}(w_i / s_b), -8, 7) + 8 \in [0, 15]$). Negative Block-Scales sind ausdrücklich gültig und müssen in allen Loadern/Kerneln unverändert (ohne `scale > 0`-Filter oder `fabsf`) verarbeitet werden.
+  *(Historisch v1.0: $s_b = \max_i |w_i| / 7.0 \ge 0$.)*
 - **Technische Begründung:**
   1. **Speichereffizienz auf 2 GiB DDR3:** Asymmetrisches Q4 benötigt pro Block einen zweiten Parameter (`min` oder `zero_point`). Als FP32 wären das +4 B pro 16 B Gewichten (+20 % Bandbreite = +215 MB bei 1.7B!). Als INT8 müsste `zero_point` extra geladen, ausgepackt und konvertiert werden. Bei symmetrischem Q4 mit festem Offset `8` entfällt dieser Traffic komplett (4,0 bpw Gewichte + 1,0 bpw FP32-Scale = **5,0 bpw** effektiv).
   2. **GM107-ALU & Instruction-Count:** Auf `sm_50` existiert kein `dp4a` und kein schnelles FP16. Die Dequantisierung pro Block lautet schlicht `fmaf(q - 8.0f, scale, 0.0f)` bzw. noch günstiger im Skalarprodukt: `acc += scale * dot(q, x) - 8.0f * scale * sum(x)` (ein einzelner `scale`-Load pro 32 Gewichte, keine pro-Element-Add-Correction für variablen Zero-Point).

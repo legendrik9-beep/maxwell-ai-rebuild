@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -43,7 +44,7 @@ public:
     bool load(const std::string& path, const EngineConfig& cfg, std::string* err) override {
         loaded_ = false;
         if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
-        if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; h_tokens_ = nullptr; }
+        if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; h_tokens_ = nullptr; h_pen_tokens_ = nullptr; }
         if (cfg.kv_dtype != KvCacheDtype::FP32 && cfg.kv_dtype != KvCacheDtype::INT8) {
             set_err(err, "unsupported kv_dtype");
             return false;
@@ -54,9 +55,33 @@ public:
         if (!f) { set_err(err, "cannot open " + path); return false; }
         struct Closer { FILE* f; ~Closer() { if (f) std::fclose(f); } } closer{f};
 
+        if (fseeko(f, 0, SEEK_END) != 0) { set_err(err, "cannot seek .mxw file"); return false; }
+        const off_t fsize_off = ftello(f);
+        if (fsize_off < (off_t)sizeof(MxwHeader) || fseeko(f, 0, SEEK_SET) != 0) {
+            set_err(err, "invalid .mxw file size"); return false;
+        }
+        const uint64_t file_size = (uint64_t)fsize_off;
+
         if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.version != MXW_FORMAT_VERSION ||
-            hdr_.arch_id != MXW_ARCH_QWEN3) {
+            hdr_.arch_id != MXW_ARCH_QWEN3 || hdr_.header_size != sizeof(MxwHeader)) {
             set_err(err, "bad .mxw header"); return false;
+        }
+        if (hdr_.total_file_size != file_size) {
+            set_err(err, "file size mismatch against header.total_file_size"); return false;
+        }
+        if ((hdr_.data_offset % MXW_ALIGNMENT) != 0 ||
+            hdr_.data_offset < sizeof(MxwHeader) ||
+            hdr_.data_offset > file_size) {
+            set_err(err, "header.data_offset invalid or not 256-byte aligned"); return false;
+        }
+        if (hdr_.tensor_table_offset < sizeof(MxwHeader) ||
+            hdr_.tensor_table_offset > hdr_.data_offset) {
+            set_err(err, "header.tensor_table_offset out of bounds"); return false;
+        }
+        const uint64_t avail_table = hdr_.data_offset - hdr_.tensor_table_offset;
+        if (hdr_.num_tensors == 0 ||
+            (uint64_t)hdr_.num_tensors > avail_table / sizeof(MxwTensorDesc)) {
+            set_err(err, "corrupted num_tensors or tensor table size"); return false;
         }
         std::vector<MxwTensorDesc> td(hdr_.num_tensors);
         if (fseeko(f, (off_t)hdr_.tensor_table_offset, SEEK_SET) != 0 ||
@@ -74,18 +99,76 @@ public:
             set_err(err, "unsupported model shape / max_seq_len for CUDA engine"); return false;
         }
 
+        // ---- validate every tensor descriptor before mapping or GPU allocation ----
+        auto validate_desc = [&](const MxwTensorDesc& d) -> bool {
+            if ((d.data_offset % MXW_ALIGNMENT) != 0 || (d.data_bytes % MXW_ALIGNMENT) != 0) {
+                set_err(err, "tensor descriptor not 256-byte aligned"); return false;
+            }
+            if (d.data_offset < hdr_.data_offset || d.data_offset > file_size ||
+                d.data_bytes > file_size - d.data_offset) {
+                set_err(err, "tensor payload exceeds file bounds"); return false;
+            }
+            if ((d.scales_offset % MXW_ALIGNMENT) != 0 || d.scales_offset > d.data_bytes) {
+                set_err(err, "tensor scales_offset invalid or misaligned"); return false;
+            }
+            if (d.rows == 0 || d.cols == 0) {
+                set_err(err, "tensor has zero dimension"); return false;
+            }
+            const uint64_t elems = (uint64_t)d.rows * (uint64_t)d.cols;
+            if (d.dtype == MXW_DTYPE_FP32) {
+                if (d.scales_offset != 0 || d.num_blocks != 0 || d.data_bytes < mxw_fp32_total_bytes(elems)) {
+                    set_err(err, "invalid FP32 tensor metadata"); return false;
+                }
+            } else if (d.dtype == MXW_DTYPE_Q4_S) {
+                if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
+                    set_err(err, "Q4_S tensor cols not divisible by 32"); return false;
+                }
+                const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
+                const uint64_t qs_b = mxw_q4s_qs_bytes(nb);
+                const uint64_t sc_b = mxw_q4s_scales_bytes(nb);
+                if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
+                    set_err(err, "invalid Q4_S tensor metadata"); return false;
+                }
+            } else if (d.dtype == MXW_DTYPE_Q8_S) {
+                if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
+                    set_err(err, "Q8_S tensor cols not divisible by 32"); return false;
+                }
+                const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
+                const uint64_t qs_b = mxw_q8s_qs_bytes(nb);
+                const uint64_t sc_b = mxw_q8s_scales_bytes(nb);
+                if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
+                    set_err(err, "invalid Q8_S tensor metadata"); return false;
+                }
+            } else {
+                set_err(err, "unsupported tensor dtype in .mxw file"); return false;
+            }
+            return true;
+        };
+        for (const auto& d : td) {
+            if (!validate_desc(d)) return false;
+        }
+
         // ---- map tensors ----
         std::vector<LayerW> lw(L_);
         const MxwTensorDesc *embed = nullptr, *lm_head = nullptr, *fnorm = nullptr;
         std::vector<std::vector<const MxwTensorDesc*>> lt(L_, std::vector<const MxwTensorDesc*>(11, nullptr));
         for (const auto& d : td) {
-            if (d.layer_idx < 0) {
-                if (d.role == MXW_TENSOR_EMBED_TOKENS) embed = &d;
-                else if (d.role == MXW_TENSOR_LM_HEAD) lm_head = &d;
-                else if (d.role == MXW_TENSOR_FINAL_NORM) fnorm = &d;
+            if (d.layer_idx == -1) {
+                if (d.role == MXW_TENSOR_EMBED_TOKENS) {
+                    if (embed) { set_err(err, "duplicate embed_tokens tensor"); return false; }
+                    embed = &d;
+                } else if (d.role == MXW_TENSOR_LM_HEAD) {
+                    if (lm_head) { set_err(err, "duplicate lm_head tensor"); return false; }
+                    lm_head = &d;
+                } else if (d.role == MXW_TENSOR_FINAL_NORM) {
+                    if (fnorm) { set_err(err, "duplicate final_norm tensor"); return false; }
+                    fnorm = &d;
+                } else {
+                    set_err(err, "unknown global tensor role"); return false;
+                }
                 continue;
             }
-            if (d.layer_idx >= L_) { set_err(err, "layer index out of range"); return false; }
+            if (d.layer_idx < 0 || d.layer_idx >= L_) { set_err(err, "layer index out of range"); return false; }
             int s = -1;
             switch (d.role) {
                 case MXW_TENSOR_Q_PROJ: s = 0; break;  case MXW_TENSOR_K_PROJ: s = 1; break;
@@ -94,16 +177,45 @@ public:
                 case MXW_TENSOR_DOWN_PROJ: s = 6; break;
                 case MXW_TENSOR_INPUT_NORM: s = 7; break; case MXW_TENSOR_POST_ATTN_NORM: s = 8; break;
                 case MXW_TENSOR_Q_NORM: s = 9; break;   case MXW_TENSOR_K_NORM: s = 10; break;
-                default: break;
+                default: set_err(err, "unknown layer tensor role"); return false;
             }
-            if (s >= 0) lt[d.layer_idx][s] = &d;
+            if (lt[d.layer_idx][s]) { set_err(err, "duplicate layer tensor"); return false; }
+            lt[d.layer_idx][s] = &d;
         }
         if (!lm_head) lm_head = embed;   // tied
         if (!embed || !fnorm || !lm_head) { set_err(err, "missing global tensors"); return false; }
+
+        auto check_shape = [&](const MxwTensorDesc* d, uint32_t exp_r, uint32_t exp_c, const char* name) -> bool {
+            if (d->rows != exp_r || d->cols != exp_c) {
+                set_err(err, std::string("shape mismatch for tensor: ") + name); return false;
+            }
+            return true;
+        };
+        if (!check_shape(embed, (uint32_t)V_, (uint32_t)H_, "embed_tokens") ||
+            !check_shape(lm_head, (uint32_t)V_, (uint32_t)H_, "lm_head") ||
+            !check_shape(fnorm, 1u, (uint32_t)H_, "final_norm")) {
+            return false;
+        }
+
+        const uint32_t exp_r[11] = {
+            (uint32_t)(nH_ * D_), (uint32_t)(nKV_ * D_), (uint32_t)(nKV_ * D_), (uint32_t)H_,
+            (uint32_t)I_, (uint32_t)I_, (uint32_t)H_,
+            1u, 1u, 1u, 1u
+        };
+        const uint32_t exp_c[11] = {
+            (uint32_t)H_, (uint32_t)H_, (uint32_t)H_, (uint32_t)(nH_ * D_),
+            (uint32_t)H_, (uint32_t)H_, (uint32_t)I_,
+            (uint32_t)H_, (uint32_t)H_, (uint32_t)D_, (uint32_t)D_
+        };
+        const char* slot_names[11] = {
+            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+            "input_norm", "post_attn_norm", "q_norm", "k_norm"
+        };
         for (int l = 0; l < L_; ++l)
             for (int s = 0; s < 11; ++s) {
                 const MxwTensorDesc* d = lt[l][s];
                 if (!d) { set_err(err, "missing layer tensor"); return false; }
+                if (!check_shape(d, exp_r[s], exp_c[s], slot_names[s])) return false;
                 if (s < 7 && d->dtype != MXW_DTYPE_Q4_S) { set_err(err, "CUDA engine: layer linears must be Q4_S"); return false; }
                 if (s >= 7 && d->dtype != MXW_DTYPE_FP32) { set_err(err, "CUDA engine: norms must be FP32"); return false; }
             }
@@ -139,7 +251,8 @@ public:
         }
         const size_t act = A(H_ * 4) + A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) + A((size_t)I_ * 4) + A(D_ * 4) +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
-                           A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) + prefill_act;
+                           A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) +
+                           A((size_t)max_seq_ * sizeof(uint32_t)) + prefill_act;
         const size_t total = A(payload) + kv_arena + act + 4096;
         CK(arena_.init(total), "cudaMalloc(arena)");   // <-- the single cudaMalloc
 
@@ -171,6 +284,7 @@ public:
         d_bidx_ = arena_.alloc_n<int>(nblk);
         d_argmax_ = arena_.alloc_n<int>(4);
         d_sample_ = arena_.alloc_n<int>(4);
+        d_pen_tokens_ = arena_.alloc_n<uint32_t>(max_seq_);
         d_px_ = d_pxn_ = d_pq_ = d_pk_ = d_pv_ = d_pattn_ = d_pgate_ = d_pup_ = d_pcs_ = nullptr;
         d_ptok_ = nullptr;
         bool prefill_ok = true;
@@ -195,17 +309,27 @@ public:
         const bool kv_ok = is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_);
         if (!wbase || !kv_ok || !prefill_ok || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
             !d_part_o_ || !d_part_m_ || !d_part_l_ || !d_logits_ || !d_bval_ ||
-            !d_bidx_ || !d_argmax_ || !d_sample_) { set_err(err, "arena overflow"); return false; }
+            !d_bidx_ || !d_argmax_ || !d_sample_ || !d_pen_tokens_) { set_err(err, "arena overflow"); return false; }
         mem_.weights_bytes = payload;
         mem_.kv_cache_bytes = 2 * (kv_q_per + kv_s_per);
         mem_.activations_bytes = arena_.used() - before_act;
 
         CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
-        const size_t h_pin_bytes = 256 + (prefill_chunk_ > 0 ? A((size_t)prefill_chunk_ * sizeof(uint32_t)) : 0);
-        CK(cudaMallocHost(reinterpret_cast<void**>(&h_scalar_), h_pin_bytes), "cudaMallocHost(scalar+tokens)");
+        const size_t h_prefill_bytes = (prefill_chunk_ > 0) ? A((size_t)prefill_chunk_ * sizeof(uint32_t)) : 0;
+        const size_t h_pen_bytes = A((size_t)max_seq_ * sizeof(uint32_t));
+        const size_t h_pin_bytes = 256 + h_prefill_bytes + h_pen_bytes;
+        CK(cudaMallocHost(reinterpret_cast<void**>(&h_scalar_), h_pin_bytes), "cudaMallocHost(scalar+tokens+penalty)");
         h_tokens_ = (prefill_chunk_ > 0)
                         ? reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(h_scalar_) + 256)
                         : nullptr;
+        h_pen_tokens_ = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(h_scalar_) + 256 + h_prefill_bytes);
+        h_history_.assign((size_t)max_seq_, kInvalidToken);
+        seen_stamp_.assign((size_t)V_, 0u);
+        seen_epoch_ = 0;
+        history_len_ = 0;
+        pen_unique_count_ = 0;
+        pen_synced_count_ = 0;
+        pen_dirty_ = true;
 
         // ---- weight upload: file payload -> arena through 2 x 8 MiB pinned staging halves ----
         {
@@ -252,7 +376,13 @@ public:
         return true;
     }
 
-    void reset_kv_cache() override { sample_counter_ = 0; }   // KV is position-indexed; nothing to clear
+    void reset_kv_cache() override {
+        sample_counter_ = 0;
+        history_len_ = 0;
+        pen_unique_count_ = 0;
+        pen_synced_count_ = 0;
+        pen_dirty_ = true;
+    }   // KV is position-indexed; nothing to clear
 
     const MxwHeader& model_config() const override { return hdr_; }
     EngineMemoryUsage memory_usage() const override { return mem_; }
@@ -297,6 +427,7 @@ public:
             CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st), "lm_head(F6)");
             CK(K::argmax_final(d_bval_, d_bidx_, K::lmhead_num_blocks(V_), d_argmax_, st), "argmax");
         }
+        record_token(token, pos);
         return true;
     }
 
@@ -309,7 +440,8 @@ public:
         for (size_t i = 0; i < count; ++i) {
             if (tokens[i] >= (uint32_t)V_) { set_err(err, "token out of range"); return false; }
         }
-        if (prefill_chunk_ <= 1 || count == 1) {
+        static constexpr int kPrefillMinChunk = 8;
+        if (prefill_chunk_ < kPrefillMinChunk || count < (size_t)kPrefillMinChunk) {
             for (size_t i = 0; i < count; ++i)
                 if (!forward_token(tokens[i], start_pos + (uint32_t)i, /*compute_logits=*/i + 1 == count, err)) return false;
             return true;
@@ -325,9 +457,12 @@ public:
             const int C = (int)std::min<size_t>(count - off, (size_t)prefill_chunk_);
             const uint32_t chunk_pos = start_pos + (uint32_t)off;
             const bool is_last = (off + (size_t)C == count);
-            if (C == 1) {
-                if (!forward_token(tokens[off], chunk_pos, is_last, err)) return false;
-                off += 1;
+            if (C < kPrefillMinChunk) {
+                for (int i = 0; i < C; ++i) {
+                    const bool compute_logits = is_last && (i + 1 == C);
+                    if (!forward_token(tokens[off + (size_t)i], chunk_pos + (uint32_t)i, compute_logits, err)) return false;
+                }
+                off += (size_t)C;
                 continue;
             }
             if (off > 0) CK(cudaStreamSynchronize(st), "prefill chunk sync");
@@ -373,23 +508,72 @@ public:
             off += (size_t)C;
         }
         CK(cudaStreamSynchronize(st), "prefill sync");
+        if (start_pos > (uint32_t)history_len_) {
+            std::fill(h_history_.begin() + history_len_, h_history_.begin() + start_pos, kInvalidToken);
+        }
+        std::memcpy(h_history_.data() + start_pos, tokens, count * sizeof(uint32_t));
+        history_len_ = (int)(start_pos + count);
+        pen_dirty_ = true;
         return true;
     }
 
     uint32_t sample_next_token(const SamplingParams& p) override {
-        if (!loaded_) return 0;
+        if (!loaded_) return kInvalidToken;
+        if (!(p.repetition_penalty > 0.0f) || !std::isfinite(p.repetition_penalty) || !std::isfinite(p.presence_penalty))
+            return kInvalidToken;
         namespace K = mxw_cuda;
+        const bool penalties_active = (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f);
+        bool penalties_applied = false;
+        if (penalties_active && history_len_ > 0) {
+            if (pen_dirty_) {
+                if (++seen_epoch_ == 0) {
+                    std::fill(seen_stamp_.begin(), seen_stamp_.end(), 0u);
+                    seen_epoch_ = 1;
+                }
+                pen_unique_count_ = 0;
+                for (int i = 0; i < history_len_; ++i) {
+                    const uint32_t t = h_history_[i];
+                    if (t < (uint32_t)V_ && seen_stamp_[t] != seen_epoch_) {
+                        seen_stamp_[t] = seen_epoch_;
+                        h_pen_tokens_[pen_unique_count_++] = t;
+                    }
+                }
+                pen_synced_count_ = 0;
+                pen_dirty_ = false;
+            }
+            if (pen_synced_count_ < pen_unique_count_) {
+                const size_t diff = (size_t)(pen_unique_count_ - pen_synced_count_);
+                if (cudaMemcpyAsync(d_pen_tokens_ + pen_synced_count_,
+                                    h_pen_tokens_ + pen_synced_count_,
+                                    diff * sizeof(uint32_t),
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                    return kInvalidToken;
+                pen_synced_count_ = pen_unique_count_;
+            }
+            if (pen_unique_count_ > 0) {
+                if (K::apply_penalties(d_logits_, V_, d_pen_tokens_, pen_unique_count_,
+                                       p.presence_penalty, p.repetition_penalty, stream_) != cudaSuccess)
+                    return kInvalidToken;
+                penalties_applied = true;
+            }
+        }
         int* src = d_argmax_;
         if (p.temperature > 0.f && p.top_k != 1) {
             if (p.seed != last_seed_) { last_seed_ = p.seed; sample_counter_ = 0; }
             if (K::sample_logits(d_logits_, V_, p.temperature, (int)p.top_k, p.top_p, p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
-                return 0;
+                return kInvalidToken;
+            src = d_sample_;
+        } else if (penalties_applied) {
+            if (K::argmax_logits(d_logits_, V_, d_sample_, stream_) != cudaSuccess)
+                return kInvalidToken;
             src = d_sample_;
         }
-        // the only decode-path transfer: 4 bytes
-        if (cudaMemcpyAsync(h_scalar_, src, sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return 0;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return 0;
-        return (uint32_t)h_scalar_[0];
+        // the only decode-path D2H transfer: 4 bytes
+        if (cudaMemcpyAsync(h_scalar_, src, sizeof(int), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return kInvalidToken;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return kInvalidToken;
+        const int tok = h_scalar_[0];
+        if (tok < 0 || tok >= V_) return kInvalidToken;
+        return (uint32_t)tok;
     }
 
     bool copy_logits(float* out, size_t n) const override {
@@ -399,12 +583,31 @@ public:
     }
 
 private:
+    void record_token(uint32_t token, uint32_t pos) {
+        if (pos == (uint32_t)history_len_) {
+            h_history_[pos] = token;
+            history_len_ = (int)pos + 1;
+            if (!pen_dirty_ && seen_stamp_[token] != seen_epoch_) {
+                seen_stamp_[token] = seen_epoch_;
+                h_pen_tokens_[pen_unique_count_++] = token;
+            }
+        } else {
+            if (pos > (uint32_t)history_len_) {
+                std::fill(h_history_.begin() + history_len_, h_history_.begin() + pos, kInvalidToken);
+            }
+            h_history_[pos] = token;
+            history_len_ = (int)pos + 1;
+            pen_dirty_ = true;
+        }
+    }
+
     MxwHeader hdr_{};
     EngineMemoryUsage mem_{};
     mxw_cuda::DeviceArena arena_;
     cudaStream_t stream_ = nullptr;
     int* h_scalar_ = nullptr;
     uint32_t* h_tokens_ = nullptr;
+    uint32_t* h_pen_tokens_ = nullptr;
     bool loaded_ = false;
     KvCacheDtype kv_dtype_ = KvCacheDtype::INT8;
     int L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, max_seq_ = 0, pos_valid_ = 0;
@@ -412,6 +615,13 @@ private:
     int embed_dt_ = 0, head_dt_ = 0;
     float eps_ = 1e-6f, theta_ = 1e6f;
     std::vector<LayerW> layers_;
+    std::vector<uint32_t> h_history_;
+    std::vector<uint32_t> seen_stamp_;
+    uint32_t seen_epoch_ = 0;
+    int history_len_ = 0;
+    int pen_unique_count_ = 0;
+    int pen_synced_count_ = 0;
+    bool pen_dirty_ = true;
     const void *embed_qs_ = nullptr, *head_qs_ = nullptr;
     const float *embed_sc_ = nullptr, *head_sc_ = nullptr, *final_norm_ = nullptr;
     float *kc_f32_ = nullptr, *vc_f32_ = nullptr, *kc_sc_ = nullptr, *vc_sc_ = nullptr;
@@ -421,7 +631,7 @@ private:
           *d_logits_ = nullptr, *d_bval_ = nullptr;
     float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr, *d_pv_ = nullptr,
           *d_pattn_ = nullptr, *d_pgate_ = nullptr, *d_pup_ = nullptr, *d_pcs_ = nullptr;
-    uint32_t* d_ptok_ = nullptr;
+    uint32_t *d_ptok_ = nullptr, *d_pen_tokens_ = nullptr;
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
 };

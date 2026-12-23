@@ -247,6 +247,10 @@ public:
         hb_.assign(I, 0.0f);
         hb2_.assign(I, 0.0f);
         logits_.assign(V, 0.0f);
+        history_.assign(cfg_.max_seq_len, kInvalidToken);
+        seen_stamp_.assign(V, 0u);
+        history_len_ = 0;
+        seen_epoch_ = 0;
 
         // Allocate KV cache arena
         const size_t kv_slots = static_cast<size_t>(h.num_hidden_layers) *
@@ -291,6 +295,8 @@ public:
             std::fill(k_scales_.begin(), k_scales_.end(), 0.0f);
             std::fill(v_scales_.begin(), v_scales_.end(), 0.0f);
         }
+        std::fill(history_.begin(), history_.end(), kInvalidToken);
+        history_len_ = 0;
     }
 
     const MxwHeader& model_config() const override { return file_.header(); }
@@ -494,14 +500,46 @@ public:
             matvec(logits_.data(), file_, *lm_head_, xb_.data());
         }
 
+        if (pos > history_len_) {
+            std::fill(history_.begin() + history_len_, history_.begin() + pos, kInvalidToken);
+        }
+        history_[pos] = token_id;
+        history_len_ = pos + 1;
+
         return true;
     }
 
     uint32_t sample_next_token(const SamplingParams& params) override {
         const size_t V = logits_.size();
-        if (V == 0) return 0;
+        if (V == 0) return kInvalidToken;
+        if (!(params.repetition_penalty > 0.0f) ||
+            !std::isfinite(params.repetition_penalty) ||
+            !std::isfinite(params.presence_penalty)) {
+            return kInvalidToken;
+        }
 
-        if (params.temperature <= 0.0f) {
+        if ((params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f) && history_len_ > 0) {
+            if (++seen_epoch_ == 0) {
+                std::fill(seen_stamp_.begin(), seen_stamp_.end(), 0u);
+                seen_epoch_ = 1;
+            }
+            for (size_t i = 0; i < history_len_; ++i) {
+                const uint32_t tok = history_[i];
+                if (tok < V && seen_stamp_[tok] != seen_epoch_) {
+                    seen_stamp_[tok] = seen_epoch_;
+                    float l = logits_[tok];
+                    if (params.repetition_penalty != 1.0f) {
+                        l = (l > 0.0f) ? (l / params.repetition_penalty) : (l * params.repetition_penalty);
+                    }
+                    if (params.presence_penalty != 0.0f) {
+                        l -= params.presence_penalty;
+                    }
+                    logits_[tok] = l;
+                }
+            }
+        }
+
+        if (params.temperature <= 0.0f || params.top_k == 1) {
             uint32_t best = 0;
             float best_val = logits_[0];
             for (size_t i = 1; i < V; ++i) {
@@ -559,6 +597,10 @@ private:
     std::vector<float> k_cache_f32_, v_cache_f32_;
     std::vector<int8_t> k_cache_i8_, v_cache_i8_;
     std::vector<float> k_scales_, v_scales_;
+    std::vector<uint32_t> history_;
+    std::vector<uint32_t> seen_stamp_;
+    size_t history_len_ = 0;
+    uint32_t seen_epoch_ = 0;
 };
 
 } /* namespace */

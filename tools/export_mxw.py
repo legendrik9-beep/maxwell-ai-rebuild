@@ -6,7 +6,8 @@ Matches include/mxw_format.h byte-for-byte:
 - 64-byte MxwTensorDesc table, padded to 256-byte boundary
 - Every tensor payload and Q4_S sub-stream (qs, scales) padded to 256 bytes
 - Q4_S: block size 32, symmetric unsigned nibble q in [0..15], zero_point = 8,
-  FP32 scale = max(|w|) / 7.0, packed little-endian into uint32_t[4] per block.
+  signed FP32 scale = ext / -8.0 (analog ggml Q4_0; optional 1D MSE scale search),
+  packed little-endian into uint32_t[4] per block.
 
 Uses only stdlib + numpy (and optionally safetensors); reads BF16/FP16/FP32 directly
 from safetensors files without requiring PyTorch or AVX2.
@@ -135,8 +136,16 @@ class SafeTensorsReader:
         return arr.reshape(shape)
 
 
-def quantize_q4_s(w: np.ndarray) -> Tuple[bytes, bytes, int]:
+def quantize_q4_s(w: np.ndarray, scale_search: bool = False) -> Tuple[bytes, bytes, int]:
     """Quantize 2D float32 array [rows, cols] into Q4_S split-stream bytes.
+
+    Uses signed extreme-value scaling (analog ggml Q4_0):
+      ext = max-magnitude element per 32-weight block
+      scale = ext / -8.0  (may be negative, zero iff block is all zero)
+      q = clip(rint(w / scale), -8, 7) + 8  in [0, 15]
+
+    When scale_search is True, performs a fast vectorized 1D MSE search over
+    scale multipliers in [0.85, 1.05] (17 steps) per block.
 
     Returns (qs_bytes_padded, scales_bytes_padded, num_blocks).
     """
@@ -148,14 +157,52 @@ def quantize_q4_s(w: np.ndarray) -> Tuple[bytes, bytes, int]:
     num_blocks = rows * (cols // MXW_Q4_BLOCK_SIZE)
     blocks = np.ascontiguousarray(w, dtype=np.float32).reshape(num_blocks, MXW_Q4_BLOCK_SIZE)
 
-    amax = np.max(np.abs(blocks), axis=1)
-    scales = (amax / 7.0).astype(np.float32)
-    inv_scales = np.zeros_like(scales)
-    nz = scales > 0.0
-    inv_scales[nz] = 1.0 / scales[nz]
+    # Signed extreme-value scaling (analog ggml Q4_0)
+    idx = np.argmax(np.abs(blocks), axis=1)
+    ext = blocks[np.arange(num_blocks), idx]
+    base_scales = (ext / np.float32(-8.0)).astype(np.float32)
 
-    scaled = blocks * inv_scales[:, None]
-    q = np.clip(np.rint(scaled) + 8.0, 0.0, 15.0).astype(np.uint32)
+    nz = base_scales != 0.0
+    inv_scales = np.zeros_like(base_scales)
+    inv_scales[nz] = np.float32(1.0) / base_scales[nz]
+
+    best_scales = base_scales.copy()
+    best_q_signed = np.clip(np.rint(blocks * inv_scales[:, None]), -8.0, 7.0).astype(np.float32)
+
+    if scale_search and num_blocks > 0:
+        multipliers = np.linspace(0.85, 1.05, 17, dtype=np.float32)
+        chunk_blocks = 65536
+        for start in range(0, num_blocks, chunk_blocks):
+            end = min(start + chunk_blocks, num_blocks)
+            blk = blocks[start:end]
+            bs = base_scales[start:end]
+            nz_c = nz[start:end]
+            if not np.any(nz_c):
+                continue
+
+            diff0 = blk - best_q_signed[start:end] * bs[:, None]
+            best_err = np.sum(diff0 * diff0, axis=1)
+            cur_s = best_scales[start:end]
+            cur_q = best_q_signed[start:end]
+
+            for m in multipliers:
+                if abs(float(m) - 1.0) < 1e-6:
+                    continue
+                cand_s = (bs * m).astype(np.float32)
+                cand_inv = np.zeros_like(cand_s)
+                cand_nz = cand_s != 0.0
+                cand_inv[cand_nz] = np.float32(1.0) / cand_s[cand_nz]
+                cand_q = np.clip(np.rint(blk * cand_inv[:, None]), -8.0, 7.0).astype(np.float32)
+                diff = blk - cand_q * cand_s[:, None]
+                err = np.sum(diff * diff, axis=1)
+                better = nz_c & (err < best_err)
+                if np.any(better):
+                    best_err[better] = err[better]
+                    cur_s[better] = cand_s[better]
+                    cur_q[better] = cand_q[better]
+
+    scales = best_scales
+    q = (best_q_signed + np.float32(8.0)).astype(np.uint32)
 
     # Pack 32 nibbles per block into 4 little-endian uint32 words
     qs = np.zeros((num_blocks, MXW_Q4_WORDS_PER_BLOCK), dtype="<u4")
@@ -197,7 +244,13 @@ def quantize_q8_s(w: np.ndarray) -> Tuple[bytes, bytes, int]:
     return qs_raw + (b"\x00" * qs_pad), sc_raw + (b"\x00" * sc_pad), num_blocks
 
 
-def export_model(model_dir: Path, output_path: Path, quant_dtype_name: str, embed_dtype_name: str | None = None) -> None:
+def export_model(
+    model_dir: Path,
+    output_path: Path,
+    quant_dtype_name: str,
+    embed_dtype_name: str | None = None,
+    scale_search: bool = False,
+) -> None:
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     reader = SafeTensorsReader(model_dir)
 
@@ -307,7 +360,7 @@ def export_model(model_dir: Path, output_path: Path, quant_dtype_name: str, embe
                 num_blocks = 0
             elif dtype == MXW_DTYPE_Q4_S:
                 assert cols % MXW_Q4_BLOCK_SIZE == 0, f"{name}: cols={cols} not divisible by 32"
-                qs_buf, sc_buf, num_blocks = quantize_q4_s(w)
+                qs_buf, sc_buf, num_blocks = quantize_q4_s(w, scale_search=scale_search)
                 out.write(qs_buf)
                 out.write(sc_buf)
                 scales_offset = len(qs_buf)
@@ -381,6 +434,7 @@ def export_model(model_dir: Path, output_path: Path, quant_dtype_name: str, embe
     print(
         f"Exported {model_dir} -> {output_path} | dtype={quant_dtype_name} | "
         f"embed_dtype={embed_dtype_name or quant_dtype_name} | "
+        f"scale_search={scale_search} | "
         f"tensors={num_tensors} | size={total_file_size:,} B ({total_file_size / (1024*1024):.2f} MiB)"
     )
 
@@ -391,9 +445,10 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True, help="Output .mxw file path")
     parser.add_argument("--dtype", choices=["q4_s", "fp32", "q8_s"], default="q4_s", help="Quantization dtype for linears/embeddings")
     parser.add_argument("--embed-dtype", choices=["q4_s", "fp32", "q8_s"], default=None, help="Override dtype for embed_tokens / lm_head (default: q8_s for q4_s exports, else matches --dtype)")
+    parser.add_argument("--scale-search", action="store_true", help="Enable opt-in 1D MSE scale search for Q4_S (default: off, use raw signed ext/-8.0)")
     args = parser.parse_args()
 
-    export_model(args.model_dir, args.output, args.dtype, args.embed_dtype)
+    export_model(args.model_dir, args.output, args.dtype, args.embed_dtype, scale_search=args.scale_search)
     return 0
 
 
