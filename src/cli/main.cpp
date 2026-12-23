@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifndef _WIN32
+#include <signal.h>
+#endif
 
 namespace {
 
@@ -744,6 +749,28 @@ bool run_turn(mxw::InferenceEngine& engine,
 // Stateful NDJSON worker mode (--stdio-json): 0 external dependencies
 // ---------------------------------------------------------------------------
 
+volatile std::sig_atomic_t g_stdio_abort = 0;
+
+void stdio_sigusr1_handler(int) {
+    g_stdio_abort = 1;
+}
+
+void install_stdio_abort_handler() {
+#ifndef _WIN32
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = stdio_sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, nullptr);
+#endif
+}
+
+struct HistoryMessage {
+    std::string role;
+    std::string content;
+};
+
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 16);
@@ -870,11 +897,12 @@ private:
 };
 
 struct JsonVal {
-    enum class Kind { Null, Bool, Number, String, Other };
+    enum class Kind { Null, Bool, Number, String, HistoryArray, Other };
     Kind kind = Kind::Null;
     bool b = false;
     double num = 0.0;
     std::string str;
+    std::vector<HistoryMessage> history;
 };
 
 void json_append_utf8(uint32_t cp, std::string& out) {
@@ -960,6 +988,59 @@ bool json_parse_string(const std::string& s, size_t& pos, std::string& out) {
 }
 
 bool json_skip_value(const std::string& s, size_t& pos);
+bool parse_json_object(const std::string& line, std::unordered_map<std::string, JsonVal>& out, std::string& err);
+
+bool json_parse_history_array(const std::string& s, size_t& pos, std::vector<HistoryMessage>& out, std::string& err) {
+    out.clear();
+    json_skip_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '[') {
+        err = "Expected '[' for history array";
+        return false;
+    }
+    ++pos;
+    json_skip_ws(s, pos);
+    if (pos < s.size() && s[pos] == ']') {
+        ++pos;
+        return true;
+    }
+    while (pos < s.size()) {
+        json_skip_ws(s, pos);
+        if (pos >= s.size() || s[pos] != '{') {
+            err = "Expected object in history array";
+            return false;
+        }
+        const size_t obj_start = pos;
+        if (!json_skip_value(s, pos)) {
+            err = "Unterminated object in history array";
+            return false;
+        }
+        std::unordered_map<std::string, JsonVal> item_obj;
+        if (!parse_json_object(s.substr(obj_start, pos - obj_start), item_obj, err)) {
+            return false;
+        }
+        auto role_it = item_obj.find("role");
+        auto content_it = item_obj.find("content");
+        if (role_it == item_obj.end() || role_it->second.kind != JsonVal::Kind::String ||
+            content_it == item_obj.end() || content_it->second.kind != JsonVal::Kind::String) {
+            err = "Each history item must have string 'role' and 'content'";
+            return false;
+        }
+        out.push_back(HistoryMessage{role_it->second.str, content_it->second.str});
+        json_skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+            return true;
+        }
+        err = "Expected ',' or ']' in history array";
+        return false;
+    }
+    err = "Unterminated history array";
+    return false;
+}
 
 bool json_parse_value(const std::string& s, size_t& pos, JsonVal& out) {
     json_skip_ws(s, pos);
@@ -1060,7 +1141,18 @@ bool parse_json_object(const std::string& line, std::unordered_map<std::string, 
         }
         ++pos;
         JsonVal val;
-        if (!json_parse_value(line, pos, val)) {
+        if (key == "history") {
+            json_skip_ws(line, pos);
+            if (pos < line.size() && line[pos] == '[') {
+                val.kind = JsonVal::Kind::HistoryArray;
+                if (!json_parse_history_array(line, pos, val.history, err)) {
+                    return false;
+                }
+            } else if (!json_parse_value(line, pos, val)) {
+                err = "Invalid value for key 'history'";
+                return false;
+            }
+        } else if (!json_parse_value(line, pos, val)) {
             err = "Invalid value for key '" + key + "'";
             return false;
         }
@@ -1084,6 +1176,66 @@ bool parse_json_object(const std::string& line, std::unordered_map<std::string, 
     }
     err = "Unterminated JSON object";
     return false;
+}
+
+std::string trim_whitespace_str(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool build_history_replay_tokens(const SpecialIds& ids,
+                                 const mxw::Tokenizer& tok,
+                                 const std::string& system_prompt,
+                                 const std::vector<HistoryMessage>& history,
+                                 bool is_lfm3,
+                                 std::vector<uint32_t>& out,
+                                 std::string& err) {
+    out.clear();
+    if (is_lfm3) {
+        out.push_back(ids.bos);
+    }
+    if (!system_prompt.empty()) {
+        out.push_back(ids.im_start);
+        append_encoded(tok, "system\n" + system_prompt, out);
+        out.push_back(ids.im_end);
+        append_encoded(tok, "\n", out);
+    }
+    for (const auto& msg : history) {
+        if (msg.role == "user") {
+            out.push_back(ids.im_start);
+            append_encoded(tok, "user\n" + msg.content, out);
+            out.push_back(ids.im_end);
+            append_encoded(tok, "\n", out);
+        } else if (msg.role == "assistant") {
+            out.push_back(ids.im_start);
+            append_encoded(tok, "assistant\n", out);
+            std::string visible = msg.content;
+            const size_t think_end = visible.rfind("</think>");
+            if (think_end != std::string::npos) {
+                visible = visible.substr(think_end + 8);
+            }
+            if (is_lfm3) {
+                out.push_back(ids.think_start);
+                out.push_back(ids.think_end);
+                append_encoded(tok, trim_whitespace_str(visible), out);
+            } else {
+                append_encoded(tok, trim_whitespace_str(visible), out);
+            }
+            out.push_back(ids.im_end);
+            append_encoded(tok, "\n", out);
+        } else {
+            err = "Unsupported role in history: '" + msg.role + "' (expected 'user' or 'assistant')";
+            return false;
+        }
+    }
+    return true;
 }
 
 std::vector<uint32_t> build_tool_response_delta(const SpecialIds& ids,
@@ -1155,6 +1307,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     const MxwHeader& hdr = engine.model_config();
     const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
     const uint32_t endoftext_token_id = sid.eot;
+    g_stdio_abort = 0;
 
     CliOptions turn_opts = base_opts;
     turn_opts.system_prompt = active_system_prompt;
@@ -1261,6 +1414,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 
     bool hit_ctx_limit = false;
     bool hit_eos = false;
+    bool aborted = false;
     uint32_t pending_tok = 0;
     bool has_pending = false;
     std::vector<uint32_t> generated_ids;
@@ -1269,6 +1423,10 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     }
 
     for (uint32_t step = 0; step < max_tokens; ++step) {
+        if (g_stdio_abort != 0) {
+            aborted = true;
+            break;
+        }
         uint32_t next_tok = mxw::kInvalidToken;
         if (!has_pending) {
             next_tok = engine.sample_next_token(sampling);
@@ -1288,6 +1446,11 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             const auto t1 = Clock::now();
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++st.decode_steps;
+        }
+
+        if (g_stdio_abort != 0) {
+            aborted = true;
+            break;
         }
 
         if (next_tok == mxw::kInvalidToken || next_tok >= hdr.vocab_size) {
@@ -1346,50 +1509,72 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
         }
     }
 
-    // Keep KV cache aligned with the last emitted token if generation ended on max_tokens.
-    if (!hit_eos && !hit_ctx_limit && has_pending && state.current_pos < base_opts.max_seq - 1) {
-        const auto t0 = Clock::now();
-        if (!engine.forward_token(pending_tok, state.current_pos, false, &err)) {
-            emitter.flush_all();
-            emit_json_error("flush last token failed: " + err);
-            return;
-        }
-        const auto t1 = Clock::now();
-        ++state.current_pos;
-        st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        ++st.decode_steps;
-    }
-
     emitter.flush_all();
 
-    // Update pending <think> strip state for the next `user` turn (skipped if next cmd is `tool_response`).
-    if (think_enabled && !completed_tool_call) {
-        size_t think_end_idx = generated_ids.size();
-        bool saw_think_start = is_lfm3;
-        for (size_t i = 0; i < generated_ids.size(); ++i) {
-            if (generated_ids[i] == sid.think_start) saw_think_start = true;
-            if (generated_ids[i] == sid.think_end) think_end_idx = i;
+    const bool aborted_in_think = (aborted && in_think && !completed_tool_call && !in_tool_call);
+
+    if (aborted_in_think) {
+        // Aborted before any visible content/tool call: rewind state to assistant_content_start
+        // so the next `user` turn closes a clean empty assistant turn (<think></think>).
+        if (is_lfm3 && think_enabled) {
+            if (!engine.restore_state_snapshot()) {
+                emit_json_error("restore_state_snapshot() failed on abort");
+                return;
+            }
         }
-        const bool saw_think_end = (think_end_idx < generated_ids.size());
-        if (hit_eos && saw_think_end) {
-            state.has_pending_think_strip = true;
-            state.pending_strip_pos = assistant_content_start;
-            state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
-            if (is_lfm3) trim_trailing_whitespace(state.pending_visible_tokens, tok);
+        state.current_pos = assistant_content_start;
+        state.has_pending_think_strip = true;
+        state.pending_strip_pos = assistant_content_start;
+        state.pending_visible_tokens = tok.encode("[Aborted]");
+        std::fprintf(stderr, "[mxw_chat] aborted inside <think>; rewound pos to %u (next turn closes with [Aborted])\n",
+                     state.current_pos);
+    } else {
+        // Keep KV cache aligned with the last emitted token if generation ended on max_tokens or abort after </think>.
+        if (!hit_eos && !hit_ctx_limit && has_pending && state.current_pos < base_opts.max_seq - 1) {
+            const auto t0 = Clock::now();
+            if (!engine.forward_token(pending_tok, state.current_pos, false, &err)) {
+                emit_json_error("flush last token failed: " + err);
+                return;
+            }
+            const auto t1 = Clock::now();
+            ++state.current_pos;
+            st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ++st.decode_steps;
+        }
+
+        // Update pending <think> strip state for the next `user` turn (skipped if next cmd is `tool_response`).
+        if (think_enabled && !completed_tool_call) {
+            size_t think_end_idx = generated_ids.size();
+            bool saw_think_start = is_lfm3;
+            for (size_t i = 0; i < generated_ids.size(); ++i) {
+                if (generated_ids[i] == sid.think_start) saw_think_start = true;
+                if (generated_ids[i] == sid.think_end) think_end_idx = i;
+            }
+            const bool saw_think_end = (think_end_idx < generated_ids.size());
+            if ((hit_eos || aborted) && saw_think_end) {
+                state.has_pending_think_strip = true;
+                state.pending_strip_pos = assistant_content_start;
+                state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
+                if (is_lfm3) trim_trailing_whitespace(state.pending_visible_tokens, tok);
+            } else {
+                state.has_pending_think_strip = false;
+                state.pending_visible_tokens.clear();
+                if (!hit_eos && !hit_ctx_limit && !aborted && saw_think_start && !saw_think_end) {
+                    std::fprintf(stderr, "[mxw_chat] max-tokens reached inside <think>; keeping raw turn in KV\n");
+                }
+            }
         } else {
             state.has_pending_think_strip = false;
             state.pending_visible_tokens.clear();
-            if (!hit_eos && !hit_ctx_limit && saw_think_start && !saw_think_end) {
-                std::fprintf(stderr, "[mxw_chat] max-tokens reached inside <think>; keeping raw turn in KV\n");
-            }
         }
-    } else {
-        state.has_pending_think_strip = false;
-        state.pending_visible_tokens.clear();
     }
 
+    g_stdio_abort = 0;
+
     const char* finish_reason = "length";
-    if (hit_eos) {
+    if (aborted) {
+        finish_reason = "aborted";
+    } else if (hit_eos) {
         finish_reason = completed_tool_call ? "tool_call" : "stop";
     }
     const double prefill_tps = (st.prefill_ms > 0.0)
@@ -1421,6 +1606,7 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
                          const mxw::Tokenizer& tok,
                          const CliOptions& opts,
                          const SpecialIds& sid) {
+    install_stdio_abort_handler();
     const MxwHeader& hdr = engine.model_config();
     const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
     const mxw::EngineMemoryUsage mem = engine.memory_usage();
@@ -1479,6 +1665,52 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
                     active_system_prompt.clear();
                 } else {
                     emit_json_error("'system' must be a string or null");
+                    continue;
+                }
+            }
+            auto hist_it = obj.find("history");
+            if (hist_it != obj.end() && hist_it->second.kind != JsonVal::Kind::Null) {
+                if (hist_it->second.kind != JsonVal::Kind::HistoryArray) {
+                    emit_json_error("'history' must be an array of {role, content} objects");
+                    continue;
+                }
+                if (!hist_it->second.history.empty()) {
+                    std::vector<uint32_t> replay_tokens;
+                    std::string hist_err;
+                    if (!build_history_replay_tokens(sid, tok, active_system_prompt,
+                                                     hist_it->second.history, is_lfm3,
+                                                     replay_tokens, hist_err)) {
+                        emit_json_error(hist_err);
+                        continue;
+                    }
+                    if (replay_tokens.size() >= opts.max_seq - 1) {
+                        char buf[160];
+                        std::snprintf(buf, sizeof(buf),
+                                      "history exceeds max_seq: need=%zu, max_seq=%u",
+                                      replay_tokens.size(), opts.max_seq);
+                        emit_json_error(buf);
+                        continue;
+                    }
+                    std::string prefill_err;
+                    const auto t0 = Clock::now();
+                    if (!engine.prefill(replay_tokens.data(), replay_tokens.size(), 0, &prefill_err)) {
+                        emit_json_error("history prefill failed: " + prefill_err);
+                        continue;
+                    }
+                    const auto t1 = Clock::now();
+                    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    const double prefill_tps = (prefill_ms > 0.0)
+                                                   ? (static_cast<double>(replay_tokens.size()) * 1000.0 / prefill_ms)
+                                                   : 0.0;
+                    state.current_pos = static_cast<uint32_t>(replay_tokens.size());
+                    state.bos_sent = is_lfm3;
+                    state.has_assistant_turn = false;
+                    char ok_buf[192];
+                    std::snprintf(ok_buf, sizeof(ok_buf),
+                                  "{\"type\":\"reset_ok\",\"ctx\":%u,\"prefill_tok\":%zu,\"prefill_tps\":%.2f}",
+                                  state.current_pos, replay_tokens.size(),
+                                  std::isfinite(prefill_tps) ? prefill_tps : 0.0);
+                    emit_json_line(ok_buf);
                     continue;
                 }
             }
