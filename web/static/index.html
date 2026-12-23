@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>maxwell-llm Web Backend (v2.1)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 680px; margin: 3rem auto; padding: 0 1rem; color: #1f2937; }
+    code { background: #f3f4f6; padding: 0.15rem 0.35rem; border-radius: 4px; }
+    pre { background: #111827; color: #e5e7eb; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <h1>maxwell-llm Web Backend (v2.1 – Step 2)</h1>
+  <p>Placeholder page. The interactive chat UI will be added in Step 3.</p>
+  <p>API endpoints: <code>GET /api/status</code>, <code>GET/POST /api/chats</code>, <code>POST /api/chats/{id}/messages</code>, <code>POST /api/abort</code>.</p>
+  <pre id="status">Loading /api/status...</pre>
+  <script>
+    fetch("/api/status").then(r => r.json()).then(d => {
+      document.getElementById("status").textContent = JSON.stringify(d, null, 2);
+    }).catch(err => {
+      document.getElementById("status").textContent = "Error: " + err;
+    });
+  </script>
+</body>
+</html>

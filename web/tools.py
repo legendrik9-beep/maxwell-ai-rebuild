@@ -1,0 +1,128 @@
+"""LFM3 XML tool-calling protocol helpers matching artifacts/lfm3-1.7b/chat_template.jinja."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date
+from typing import Any
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "web_search",
+        "description": "Search the web for current information, facts, dates, or technical details.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Concise search query.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Number of results to return (1-5, default 3).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "fetch_page",
+        "description": "Fetch and extract readable text from a public HTTP/HTTPS web page URL.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Public http:// or https:// URL to fetch.",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+]
+
+
+def render_tools_block(schemas: list[dict[str, Any]] | None = None) -> str:
+    """Render single-line JSON tool definitions inside <tools>...</tools> per chat_template.jinja."""
+    items = TOOL_SCHEMAS if schemas is None else schemas
+    lines = [json.dumps(fn, ensure_ascii=False) for fn in items]
+    return "<tools>\n" + "\n".join(lines) + "\n</tools>"
+
+
+def build_system_prompt(web_search: bool = False, today: date | None = None) -> str:
+    """Build the system prompt with current date and optional LFM3 <tools> block."""
+    current_date = (today or date.today()).isoformat()
+    base = (
+        f"You are a helpful, accurate, and concise assistant.\n"
+        f"Current date: {current_date}."
+    )
+    if not web_search:
+        return base
+
+    guidance = (
+        "\nYou have access to web search tools. Use `web_search` when asked about current events, "
+        "specific facts, release dates, or information that benefits from web verification, and "
+        "use `fetch_page` only if you need more detail from a specific URL. "
+        "Cite key facts concisely based on the tool results."
+    )
+    return f"{base}{guidance}\n\n{render_tools_block()}"
+
+
+_TOOL_CALL_BLOCK_RE = re.compile(
+    r"<tool_call>\s*(.*?)\s*</tool_call>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_FUNCTION_RE = re.compile(
+    r"<function\s*=\s*([^\s>]+)\s*>(.*?)(?:</function>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_PARAM_RE = re.compile(
+    r"<parameter\s*=\s*([^\s>]+)\s*>(.*?)</parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_single_boundary_newlines(value: str) -> str:
+    if value.startswith("\r\n"):
+        value = value[2:]
+    elif value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\r\n"):
+        value = value[:-2]
+    elif value.endswith("\n"):
+        value = value[:-1]
+    return value
+
+
+def parse_tool_calls(raw: str) -> list[dict[str, Any]]:
+    """Parse one or more LFM3 <tool_call><function=...><parameter=...> blocks.
+
+    Returns a list of dicts: {"name": str, "arguments": dict[str, str], "raw": str}.
+    """
+    if not raw:
+        return []
+
+    calls: list[dict[str, Any]] = []
+    for block_match in _TOOL_CALL_BLOCK_RE.finditer(raw):
+        block_inner = block_match.group(1)
+        func_match = _FUNCTION_RE.search(block_inner)
+        if not func_match:
+            continue
+        func_name = func_match.group(1).strip()
+        func_body = func_match.group(2)
+        args: dict[str, Any] = {}
+        for param_match in _PARAM_RE.finditer(func_body):
+            key = param_match.group(1).strip()
+            val = _strip_single_boundary_newlines(param_match.group(2))
+            args[key] = val
+        calls.append(
+            {
+                "name": func_name,
+                "arguments": args,
+                "raw": block_match.group(0),
+            }
+        )
+    return calls
