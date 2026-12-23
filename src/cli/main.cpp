@@ -5,14 +5,22 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#ifndef _WIN32
+#include <signal.h>
+#endif
 
 namespace {
 
@@ -24,6 +32,8 @@ struct CliOptions {
     std::string prompt;
     bool has_prompt = false;
     std::string system_prompt;
+    std::string system_file;
+    bool stdio_json = false;
     bool no_think = false;
     uint32_t max_seq = 4096;
     mxw::KvCacheDtype kv_dtype = mxw::KvCacheDtype::INT8;
@@ -64,6 +74,8 @@ struct SpecialIds {
     uint32_t eot = 0;
     uint32_t think_start = 0;
     uint32_t think_end = 0;
+    uint32_t tool_call_start = mxw::kInvalidToken;
+    uint32_t tool_call_end = mxw::kInvalidToken;
 };
 
 uint32_t resolve_special_token(const mxw::Tokenizer& tok, const char* text, uint32_t fallback, uint32_t vocab_size) {
@@ -224,6 +236,8 @@ void print_usage(const char* prog) {
                  "Options:\n"
                  "  --prompt \"...\"         Single-shot prompt mode (omit for interactive REPL)\n"
                  "  --system \"...\"         Optional system prompt\n"
+                 "  --system-file <path>   Load optional system prompt from UTF-8 file\n"
+                 "  --stdio-json           Stateful NDJSON worker mode on stdin/stdout\n"
                  "  --no-think             Empty think block: Qwen3 <think>\\n\\n</think>\\n\\n, LFM3 <think></think>\n"
                  "  --max-seq <N>          Max KV cache sequence length (default: 4096; LFM3 e.g. 8192/16384/32768)\n"
                  "  --kv <int8|fp32>       KV cache precision (default: int8)\n"
@@ -300,6 +314,12 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             const char* v = need_val("--system");
             if (!v) return false;
             opts.system_prompt = v;
+        } else if (arg == "--system-file") {
+            const char* v = need_val("--system-file");
+            if (!v) return false;
+            opts.system_file = v;
+        } else if (arg == "--stdio-json") {
+            opts.stdio_json = true;
         } else if (arg == "--no-think") {
             opts.no_think = true;
         } else if (arg == "--max-seq") {
@@ -725,6 +745,1041 @@ bool run_turn(mxw::InferenceEngine& engine,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Stateful NDJSON worker mode (--stdio-json): 0 external dependencies
+// ---------------------------------------------------------------------------
+
+volatile std::sig_atomic_t g_stdio_abort = 0;
+
+void stdio_sigusr1_handler(int) {
+    g_stdio_abort = 1;
+}
+
+void install_stdio_abort_handler() {
+#ifndef _WIN32
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = stdio_sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, nullptr);
+#endif
+}
+
+struct HistoryMessage {
+    std::string role;
+    std::string content;
+};
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void emit_json_line(const std::string& line) {
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+
+void emit_json_error(const std::string& msg) {
+    emit_json_line(std::string("{\"type\":\"error\",\"message\":\"") + json_escape(msg) + "\"}");
+}
+
+class Utf8JsonEmitter {
+public:
+    void set_channel(const char* ch) {
+        if (channel_ != ch) {
+            flush_all();
+            channel_ = ch;
+        }
+    }
+
+    void push(const std::string& bytes) {
+        buf_.append(bytes);
+        flush_complete();
+    }
+
+    void flush_all() {
+        if (!buf_.empty()) {
+            emit_chunk(buf_);
+            buf_.clear();
+        }
+    }
+
+private:
+    static size_t utf8_expected_len(unsigned char lead) {
+        if ((lead & 0x80u) == 0x00u) return 1;
+        if ((lead & 0xE0u) == 0xC0u) return 2;
+        if ((lead & 0xF0u) == 0xE0u) return 3;
+        if ((lead & 0xF8u) == 0xF0u) return 4;
+        return 0;
+    }
+
+    static bool is_continuation(unsigned char b) {
+        return (b & 0xC0u) == 0x80u;
+    }
+
+    void emit_chunk(const std::string& chunk) {
+        if (chunk.empty()) return;
+        std::string line;
+        line.reserve(chunk.size() + 48);
+        line += "{\"type\":\"token\",\"channel\":\"";
+        line += channel_;
+        line += "\",\"text\":\"";
+        line += json_escape(chunk);
+        line += "\"}";
+        emit_json_line(line);
+    }
+
+    void flush_complete() {
+        size_t i = 0;
+        const size_t n = buf_.size();
+        while (i < n) {
+            const unsigned char c = static_cast<unsigned char>(buf_[i]);
+            const size_t expected = utf8_expected_len(c);
+            if (expected <= 1) {
+                ++i;
+                continue;
+            }
+            if (i + expected > n) {
+                bool valid_prefix = true;
+                for (size_t j = i + 1; j < n; ++j) {
+                    if (!is_continuation(static_cast<unsigned char>(buf_[j]))) {
+                        valid_prefix = false;
+                        break;
+                    }
+                }
+                if (valid_prefix) {
+                    break;
+                }
+                ++i;
+                continue;
+            }
+            bool valid = true;
+            for (size_t j = 1; j < expected; ++j) {
+                if (!is_continuation(static_cast<unsigned char>(buf_[i + j]))) {
+                    valid = false;
+                    break;
+                }
+            }
+            i += valid ? expected : 1;
+        }
+        if (i > 0) {
+            emit_chunk(buf_.substr(0, i));
+            buf_.erase(0, i);
+        }
+    }
+
+    const char* channel_ = "content";
+    std::string buf_;
+};
+
+struct JsonVal {
+    enum class Kind { Null, Bool, Number, String, HistoryArray, Other };
+    Kind kind = Kind::Null;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<HistoryMessage> history;
+};
+
+void json_append_utf8(uint32_t cp, std::string& out) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+bool json_parse_hex4(const std::string& s, size_t pos, uint32_t& val) {
+    if (pos + 4 > s.size()) return false;
+    val = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const char c = s[pos + i];
+        val <<= 4;
+        if (c >= '0' && c <= '9') val |= static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') val |= static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') val |= static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+    }
+    return true;
+}
+
+void json_skip_ws(const std::string& s, size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+bool json_parse_string(const std::string& s, size_t& pos, std::string& out) {
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        const char c = s[pos++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (pos >= s.size()) return false;
+            const char esc = s[pos++];
+            switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!json_parse_hex4(s, pos, cp)) return false;
+                    pos += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && pos + 6 <= s.size() &&
+                        s[pos] == '\\' && s[pos + 1] == 'u') {
+                        uint32_t low = 0;
+                        if (!json_parse_hex4(s, pos + 2, low)) return false;
+                        if (low >= 0xDC00u && low <= 0xDFFFu) {
+                            pos += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                        }
+                    }
+                    json_append_utf8(cp, out);
+                    break;
+                }
+                default: return false;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool json_skip_value(const std::string& s, size_t& pos);
+bool parse_json_object(const std::string& line, std::unordered_map<std::string, JsonVal>& out, std::string& err);
+
+bool json_parse_history_array(const std::string& s, size_t& pos, std::vector<HistoryMessage>& out, std::string& err) {
+    out.clear();
+    json_skip_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '[') {
+        err = "Expected '[' for history array";
+        return false;
+    }
+    ++pos;
+    json_skip_ws(s, pos);
+    if (pos < s.size() && s[pos] == ']') {
+        ++pos;
+        return true;
+    }
+    while (pos < s.size()) {
+        json_skip_ws(s, pos);
+        if (pos >= s.size() || s[pos] != '{') {
+            err = "Expected object in history array";
+            return false;
+        }
+        const size_t obj_start = pos;
+        if (!json_skip_value(s, pos)) {
+            err = "Unterminated object in history array";
+            return false;
+        }
+        std::unordered_map<std::string, JsonVal> item_obj;
+        if (!parse_json_object(s.substr(obj_start, pos - obj_start), item_obj, err)) {
+            return false;
+        }
+        auto role_it = item_obj.find("role");
+        auto content_it = item_obj.find("content");
+        if (role_it == item_obj.end() || role_it->second.kind != JsonVal::Kind::String ||
+            content_it == item_obj.end() || content_it->second.kind != JsonVal::Kind::String) {
+            err = "Each history item must have string 'role' and 'content'";
+            return false;
+        }
+        out.push_back(HistoryMessage{role_it->second.str, content_it->second.str});
+        json_skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+            return true;
+        }
+        err = "Expected ',' or ']' in history array";
+        return false;
+    }
+    err = "Unterminated history array";
+    return false;
+}
+
+bool json_parse_value(const std::string& s, size_t& pos, JsonVal& out) {
+    json_skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const char c = s[pos];
+    if (c == '"') {
+        out.kind = JsonVal::Kind::String;
+        return json_parse_string(s, pos, out.str);
+    }
+    if (c == 't' && s.compare(pos, 4, "true") == 0) {
+        out.kind = JsonVal::Kind::Bool;
+        out.b = true;
+        pos += 4;
+        return true;
+    }
+    if (c == 'f' && s.compare(pos, 5, "false") == 0) {
+        out.kind = JsonVal::Kind::Bool;
+        out.b = false;
+        pos += 5;
+        return true;
+    }
+    if (c == 'n' && s.compare(pos, 4, "null") == 0) {
+        out.kind = JsonVal::Kind::Null;
+        pos += 4;
+        return true;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        char* end = nullptr;
+        const double val = std::strtod(s.c_str() + pos, &end);
+        if (!end || end == s.c_str() + pos) return false;
+        out.kind = JsonVal::Kind::Number;
+        out.num = val;
+        pos = static_cast<size_t>(end - s.c_str());
+        return true;
+    }
+    if (c == '{' || c == '[') {
+        out.kind = JsonVal::Kind::Other;
+        return json_skip_value(s, pos);
+    }
+    return false;
+}
+
+bool json_skip_value(const std::string& s, size_t& pos) {
+    json_skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const char open = s[pos];
+    if (open != '{' && open != '[') {
+        JsonVal dummy;
+        return json_parse_value(s, pos, dummy);
+    }
+    const char close = (open == '{') ? '}' : ']';
+    ++pos;
+    int depth = 1;
+    while (pos < s.size() && depth > 0) {
+        const char c = s[pos];
+        if (c == '"') {
+            std::string tmp;
+            if (!json_parse_string(s, pos, tmp)) return false;
+            continue;
+        }
+        if (c == open) ++depth;
+        else if (c == close) --depth;
+        ++pos;
+    }
+    return depth == 0;
+}
+
+bool parse_json_object(const std::string& line, std::unordered_map<std::string, JsonVal>& out, std::string& err) {
+    out.clear();
+    size_t pos = 0;
+    json_skip_ws(line, pos);
+    if (pos >= line.size() || line[pos] != '{') {
+        err = "Expected JSON object";
+        return false;
+    }
+    ++pos;
+    json_skip_ws(line, pos);
+    if (pos < line.size() && line[pos] == '}') {
+        ++pos;
+        json_skip_ws(line, pos);
+        if (pos != line.size()) {
+            err = "Trailing characters after JSON object";
+            return false;
+        }
+        return true;
+    }
+    while (pos < line.size()) {
+        json_skip_ws(line, pos);
+        std::string key;
+        if (!json_parse_string(line, pos, key)) {
+            err = "Expected string key in JSON object";
+            return false;
+        }
+        json_skip_ws(line, pos);
+        if (pos >= line.size() || line[pos] != ':') {
+            err = "Expected ':' after key '" + key + "'";
+            return false;
+        }
+        ++pos;
+        JsonVal val;
+        if (key == "history") {
+            json_skip_ws(line, pos);
+            if (pos < line.size() && line[pos] == '[') {
+                val.kind = JsonVal::Kind::HistoryArray;
+                if (!json_parse_history_array(line, pos, val.history, err)) {
+                    return false;
+                }
+            } else if (!json_parse_value(line, pos, val)) {
+                err = "Invalid value for key 'history'";
+                return false;
+            }
+        } else if (!json_parse_value(line, pos, val)) {
+            err = "Invalid value for key '" + key + "'";
+            return false;
+        }
+        out[key] = std::move(val);
+        json_skip_ws(line, pos);
+        if (pos < line.size() && line[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < line.size() && line[pos] == '}') {
+            ++pos;
+            json_skip_ws(line, pos);
+            if (pos != line.size()) {
+                err = "Trailing characters after JSON object";
+                return false;
+            }
+            return true;
+        }
+        err = "Expected ',' or '}' in JSON object";
+        return false;
+    }
+    err = "Unterminated JSON object";
+    return false;
+}
+
+std::string trim_whitespace_str(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool build_history_replay_tokens(const SpecialIds& ids,
+                                 const mxw::Tokenizer& tok,
+                                 const std::string& system_prompt,
+                                 const std::vector<HistoryMessage>& history,
+                                 bool is_lfm3,
+                                 std::vector<uint32_t>& out,
+                                 std::string& err) {
+    out.clear();
+    if (is_lfm3) {
+        out.push_back(ids.bos);
+    }
+    if (!system_prompt.empty()) {
+        out.push_back(ids.im_start);
+        append_encoded(tok, "system\n" + system_prompt, out);
+        out.push_back(ids.im_end);
+        append_encoded(tok, "\n", out);
+    }
+    for (const auto& msg : history) {
+        if (msg.role == "user") {
+            out.push_back(ids.im_start);
+            append_encoded(tok, "user\n" + msg.content, out);
+            out.push_back(ids.im_end);
+            append_encoded(tok, "\n", out);
+        } else if (msg.role == "assistant") {
+            out.push_back(ids.im_start);
+            append_encoded(tok, "assistant\n", out);
+            std::string visible = msg.content;
+            const size_t think_end = visible.rfind("</think>");
+            if (think_end != std::string::npos) {
+                visible = visible.substr(think_end + 8);
+            }
+            if (is_lfm3) {
+                out.push_back(ids.think_start);
+                out.push_back(ids.think_end);
+                append_encoded(tok, trim_whitespace_str(visible), out);
+            } else {
+                append_encoded(tok, trim_whitespace_str(visible), out);
+            }
+            out.push_back(ids.im_end);
+            append_encoded(tok, "\n", out);
+        } else {
+            err = "Unsupported role in history: '" + msg.role + "' (expected 'user' or 'assistant')";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<uint32_t> build_tool_response_delta(const SpecialIds& ids,
+                                                const mxw::Tokenizer& tok,
+                                                const std::string& system_prompt,
+                                                const std::string& tool_content,
+                                                const ReplState& state,
+                                                bool is_lfm3,
+                                                bool think_enabled) {
+    std::vector<uint32_t> tokens;
+    if (state.has_assistant_turn) {
+        tokens.push_back(ids.im_end);
+        append_encoded(tok, "\n", tokens);
+    }
+    if (is_lfm3 && !state.bos_sent) {
+        tokens.push_back(ids.bos);
+        if (!system_prompt.empty()) {
+            tokens.push_back(ids.im_start);
+            append_encoded(tok, "system\n" + system_prompt, tokens);
+            tokens.push_back(ids.im_end);
+            append_encoded(tok, "\n", tokens);
+        }
+    } else if (!is_lfm3 && state.current_pos == 0 && !system_prompt.empty()) {
+        tokens.push_back(ids.im_start);
+        append_encoded(tok, "system\n" + system_prompt, tokens);
+        tokens.push_back(ids.im_end);
+        append_encoded(tok, "\n", tokens);
+    }
+
+    // Matches artifacts/lfm3-1.7b/chat_template.jinja:
+    // <|im_start|>tool\n<tool_response>\nCONTENT\n</tool_response><|im_end|>\n<|im_start|>assistant\n
+    tokens.push_back(ids.im_start);
+    append_encoded(tok, "tool\n", tokens);
+    if (tool_content.find("<tool_response>") != std::string::npos) {
+        append_encoded(tok, tool_content, tokens);
+    } else {
+        append_encoded(tok, "<tool_response>\n" + tool_content + "\n</tool_response>", tokens);
+    }
+    tokens.push_back(ids.im_end);
+    append_encoded(tok, "\n", tokens);
+    tokens.push_back(ids.im_start);
+    append_encoded(tok, "assistant\n", tokens);
+
+    if (!think_enabled) {
+        if (is_lfm3) {
+            tokens.push_back(ids.think_start);
+            tokens.push_back(ids.think_end);
+        } else {
+            tokens.push_back(ids.think_start);
+            append_encoded(tok, "\n\n", tokens);
+            tokens.push_back(ids.think_end);
+            append_encoded(tok, "\n\n", tokens);
+        }
+    }
+    return tokens;
+}
+
+void run_stdio_json_turn(mxw::InferenceEngine& engine,
+                         const mxw::Tokenizer& tok,
+                         const CliOptions& base_opts,
+                         const SpecialIds& sid,
+                         const std::string& active_system_prompt,
+                         bool is_tool_response,
+                         const std::string& content,
+                         bool think_enabled,
+                         uint32_t max_tokens,
+                         const mxw::SamplingParams& sampling,
+                         ReplState& state) {
+    const MxwHeader& hdr = engine.model_config();
+    const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
+    const uint32_t endoftext_token_id = sid.eot;
+    g_stdio_abort = 0;
+
+    CliOptions turn_opts = base_opts;
+    turn_opts.system_prompt = active_system_prompt;
+    turn_opts.no_think = !think_enabled;
+    turn_opts.max_tokens = max_tokens;
+
+    uint32_t prefill_start = state.current_pos;
+    std::vector<uint32_t> delta;
+    // Never rewind/strip <think> during a tool_response; keep multi-step thinking intact in KV/Conv/SWA.
+    const bool applying_think_strip = (!is_tool_response && state.has_pending_think_strip);
+    const uint32_t prev_pos_before_strip = state.current_pos;
+    const size_t stripped_visible_count = state.pending_visible_tokens.size();
+
+    if (is_tool_response) {
+        state.has_pending_think_strip = false;
+        state.pending_visible_tokens.clear();
+        delta = build_tool_response_delta(sid, tok, active_system_prompt, content, state, is_lfm3, think_enabled);
+    } else if (is_lfm3) {
+        std::vector<uint32_t> rewind_prefix;
+        if (applying_think_strip) {
+            if (!engine.restore_state_snapshot()) {
+                emit_json_error("restore_state_snapshot() failed");
+                return;
+            }
+            prefill_start = state.pending_strip_pos;
+            rewind_prefix.push_back(sid.think_start);
+            rewind_prefix.push_back(sid.think_end);
+            rewind_prefix.insert(rewind_prefix.end(), state.pending_visible_tokens.begin(),
+                                 state.pending_visible_tokens.end());
+        }
+        delta = build_lfm3_turn_delta(sid, tok, turn_opts, content, state,
+                                      applying_think_strip || state.has_assistant_turn, rewind_prefix);
+    } else if (applying_think_strip) {
+        prefill_start = state.pending_strip_pos;
+        delta = state.pending_visible_tokens;
+        const std::vector<uint32_t> turn_delta =
+            build_turn_delta_tokens(hdr, tok, turn_opts, content, prefill_start, /*close_prev_assistant_turn=*/true);
+        delta.insert(delta.end(), turn_delta.begin(), turn_delta.end());
+    } else {
+        delta = build_turn_delta_tokens(hdr, tok, turn_opts, content, prefill_start, state.has_assistant_turn);
+    }
+
+    if (delta.empty()) {
+        emit_json_error("empty prompt token sequence");
+        return;
+    }
+
+    const uint32_t extra_think_tok = (is_lfm3 && think_enabled) ? 1u : 0u;
+    if (prefill_start + delta.size() + extra_think_tok >= base_opts.max_seq) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "context limit reached: pos=%u, need=%zu, max_seq=%u",
+                      prefill_start, delta.size() + extra_think_tok, base_opts.max_seq);
+        emit_json_error(buf);
+        return;
+    }
+
+    std::string err;
+    const auto t_prefill_start = Clock::now();
+    if (!engine.prefill(delta.data(), delta.size(), prefill_start, &err)) {
+        emit_json_error("prefill failed: " + err);
+        return;
+    }
+
+    uint32_t extra_prefill = 0;
+    if (is_lfm3 && think_enabled) {
+        if (!engine.save_state_snapshot()) {
+            emit_json_error("save_state_snapshot() failed");
+            return;
+        }
+        if (!engine.forward_token(sid.think_start, prefill_start + static_cast<uint32_t>(delta.size()),
+                                  true, &err)) {
+            emit_json_error("<think> prefill failed: " + err);
+            return;
+        }
+        extra_prefill = 1;
+    }
+    const auto t_prefill_end = Clock::now();
+
+    if (applying_think_strip) {
+        state.has_pending_think_strip = false;
+        state.pending_visible_tokens.clear();
+        std::fprintf(stderr,
+                     "[mxw_chat] stripped <think> from previous turn: rewound pos %u -> %u (+%zu visible tok)\n",
+                     prev_pos_before_strip, prefill_start, stripped_visible_count);
+    }
+
+    const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
+    state.current_pos = assistant_content_start + extra_prefill;
+    state.has_assistant_turn = true;
+    if (is_lfm3) state.bos_sent = true;
+
+    TurnStats st;
+    st.valid = true;
+    st.prefill_tokens = delta.size() + extra_prefill;
+    st.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+
+    Utf8JsonEmitter emitter;
+    bool in_think = (is_lfm3 && think_enabled);
+    bool in_tool_call = false;
+    bool completed_tool_call = false;
+    std::string tool_call_raw;
+    emitter.set_channel(in_think ? "think" : "content");
+
+    bool hit_ctx_limit = false;
+    bool hit_eos = false;
+    bool aborted = false;
+    uint32_t pending_tok = 0;
+    bool has_pending = false;
+    std::vector<uint32_t> generated_ids;
+    if (think_enabled) {
+        generated_ids.reserve(max_tokens);
+    }
+
+    for (uint32_t step = 0; step < max_tokens; ++step) {
+        if (g_stdio_abort != 0) {
+            aborted = true;
+            break;
+        }
+        uint32_t next_tok = mxw::kInvalidToken;
+        if (!has_pending) {
+            next_tok = engine.sample_next_token(sampling);
+        } else {
+            if (state.current_pos >= base_opts.max_seq - 1) {
+                hit_ctx_limit = true;
+                break;
+            }
+            const auto t0 = Clock::now();
+            if (!engine.forward_token(pending_tok, state.current_pos, true, &err)) {
+                emitter.flush_all();
+                emit_json_error("decode failed: " + err);
+                return;
+            }
+            ++state.current_pos;
+            next_tok = engine.sample_next_token(sampling);
+            const auto t1 = Clock::now();
+            st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ++st.decode_steps;
+        }
+
+        if (g_stdio_abort != 0) {
+            aborted = true;
+            break;
+        }
+
+        if (next_tok == mxw::kInvalidToken || next_tok >= hdr.vocab_size) {
+            emitter.flush_all();
+            emit_json_error("invalid sampled token id");
+            return;
+        }
+
+        if (next_tok == sid.im_end ||
+            (!is_lfm3 && next_tok == hdr.eos_token_id) ||
+            next_tok == endoftext_token_id) {
+            hit_eos = true;
+            break;
+        }
+
+        if (think_enabled) {
+            generated_ids.push_back(next_tok);
+        }
+
+        if (!in_tool_call && think_enabled && !is_lfm3 && next_tok == sid.think_start) {
+            in_think = true;
+            emitter.set_channel("think");
+        } else if (in_think && next_tok == sid.think_end) {
+            emitter.flush_all();
+            in_think = false;
+            emitter.set_channel("content");
+        } else if (!in_think && sid.tool_call_start != mxw::kInvalidToken && next_tok == sid.tool_call_start) {
+            emitter.set_channel("tool");
+            in_tool_call = true;
+            const std::string piece = tok.decode_token(next_tok);
+            if (!tool_call_raw.empty()) tool_call_raw += "\n\n";
+            tool_call_raw += piece;
+            emitter.push(piece);
+        } else if (in_tool_call) {
+            const std::string piece = tok.decode_token(next_tok);
+            tool_call_raw += piece;
+            emitter.push(piece);
+            if (sid.tool_call_end != mxw::kInvalidToken && next_tok == sid.tool_call_end) {
+                emitter.flush_all();
+                in_tool_call = false;
+                completed_tool_call = true;
+                emitter.set_channel("content");
+            }
+        } else {
+            emitter.set_channel(in_think ? "think" : "content");
+            emitter.push(tok.decode_token(next_tok));
+        }
+
+        ++st.generated_tokens;
+        pending_tok = next_tok;
+        has_pending = true;
+
+        if (state.current_pos >= base_opts.max_seq - 1) {
+            hit_ctx_limit = true;
+            break;
+        }
+    }
+
+    emitter.flush_all();
+
+    const bool aborted_in_think = (aborted && in_think && !completed_tool_call && !in_tool_call);
+
+    if (aborted_in_think) {
+        // Aborted before any visible content/tool call: rewind state to assistant_content_start
+        // so the next `user` turn closes a clean empty assistant turn (<think></think>).
+        if (is_lfm3 && think_enabled) {
+            if (!engine.restore_state_snapshot()) {
+                emit_json_error("restore_state_snapshot() failed on abort");
+                return;
+            }
+        }
+        state.current_pos = assistant_content_start;
+        state.has_pending_think_strip = true;
+        state.pending_strip_pos = assistant_content_start;
+        state.pending_visible_tokens = tok.encode("[Aborted]");
+        std::fprintf(stderr, "[mxw_chat] aborted inside <think>; rewound pos to %u (next turn closes with [Aborted])\n",
+                     state.current_pos);
+    } else {
+        // Keep KV cache aligned with the last emitted token if generation ended on max_tokens or abort after </think>.
+        if (!hit_eos && !hit_ctx_limit && has_pending && state.current_pos < base_opts.max_seq - 1) {
+            const auto t0 = Clock::now();
+            if (!engine.forward_token(pending_tok, state.current_pos, false, &err)) {
+                emit_json_error("flush last token failed: " + err);
+                return;
+            }
+            const auto t1 = Clock::now();
+            ++state.current_pos;
+            st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ++st.decode_steps;
+        }
+
+        // Update pending <think> strip state for the next `user` turn (skipped if next cmd is `tool_response`).
+        if (think_enabled && !completed_tool_call) {
+            size_t think_end_idx = generated_ids.size();
+            bool saw_think_start = is_lfm3;
+            for (size_t i = 0; i < generated_ids.size(); ++i) {
+                if (generated_ids[i] == sid.think_start) saw_think_start = true;
+                if (generated_ids[i] == sid.think_end) think_end_idx = i;
+            }
+            const bool saw_think_end = (think_end_idx < generated_ids.size());
+            if ((hit_eos || aborted) && saw_think_end) {
+                state.has_pending_think_strip = true;
+                state.pending_strip_pos = assistant_content_start;
+                state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
+                if (is_lfm3) trim_trailing_whitespace(state.pending_visible_tokens, tok);
+            } else {
+                state.has_pending_think_strip = false;
+                state.pending_visible_tokens.clear();
+                if (!hit_eos && !hit_ctx_limit && !aborted && saw_think_start && !saw_think_end) {
+                    std::fprintf(stderr, "[mxw_chat] max-tokens reached inside <think>; keeping raw turn in KV\n");
+                }
+            }
+        } else {
+            state.has_pending_think_strip = false;
+            state.pending_visible_tokens.clear();
+        }
+    }
+
+    g_stdio_abort = 0;
+
+    const char* finish_reason = "length";
+    if (aborted) {
+        finish_reason = "aborted";
+    } else if (hit_eos) {
+        finish_reason = completed_tool_call ? "tool_call" : "stop";
+    }
+    const double prefill_tps = (st.prefill_ms > 0.0)
+                                   ? (static_cast<double>(st.prefill_tokens) * 1000.0 / st.prefill_ms)
+                                   : 0.0;
+    const double decode_tps = (st.decode_steps > 0 && st.decode_ms > 0.0)
+                                  ? (static_cast<double>(st.decode_steps) * 1000.0 / st.decode_ms)
+                                  : 0.0;
+
+    char tail[256];
+    std::snprintf(tail, sizeof(tail),
+                  "\",\"ctx\":%u,\"max_seq\":%u,\"prefill_tok\":%zu,\"prefill_tps\":%.2f,"
+                  "\"decode_tok\":%zu,\"decode_tps\":%.2f}",
+                  state.current_pos, base_opts.max_seq,
+                  st.prefill_tokens, std::isfinite(prefill_tps) ? prefill_tps : 0.0,
+                  st.generated_tokens, std::isfinite(decode_tps) ? decode_tps : 0.0);
+
+    std::string done_line;
+    done_line.reserve(tool_call_raw.size() + 320);
+    done_line += "{\"type\":\"done\",\"finish_reason\":\"";
+    done_line += finish_reason;
+    done_line += "\",\"tool_call_raw\":\"";
+    done_line += json_escape(tool_call_raw);
+    done_line += tail;
+    emit_json_line(done_line);
+}
+
+void run_stdio_json_loop(mxw::InferenceEngine& engine,
+                         const mxw::Tokenizer& tok,
+                         const CliOptions& opts,
+                         const SpecialIds& sid) {
+    install_stdio_abort_handler();
+    const MxwHeader& hdr = engine.model_config();
+    const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
+    const mxw::EngineMemoryUsage mem = engine.memory_usage();
+
+    char ready_buf[256];
+    std::snprintf(ready_buf, sizeof(ready_buf),
+                  "{\"type\":\"ready\",\"arch\":\"%s\",\"max_seq\":%u,"
+                  "\"arena_mib\":%.2f,\"weights_mib\":%.2f,\"kv_mib\":%.2f}",
+                  is_lfm3 ? "LFM3" : "Qwen3",
+                  opts.max_seq,
+                  bytes_to_mib(mem.total_bytes()),
+                  bytes_to_mib(mem.weights_bytes),
+                  bytes_to_mib(mem.kv_cache_bytes));
+    emit_json_line(ready_buf);
+
+    ReplState state;
+    std::string active_system_prompt = opts.system_prompt;
+    std::string line;
+
+    while (std::getline(std::cin, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+            line.pop_back();
+        }
+        size_t first_non_ws = 0;
+        while (first_non_ws < line.size() && (line[first_non_ws] == ' ' || line[first_non_ws] == '\t')) {
+            ++first_non_ws;
+        }
+        if (first_non_ws == line.size()) continue;
+
+        std::unordered_map<std::string, JsonVal> obj;
+        std::string parse_err;
+        if (!parse_json_object(line, obj, parse_err)) {
+            emit_json_error("JSON parse error: " + parse_err);
+            continue;
+        }
+
+        auto cmd_it = obj.find("cmd");
+        if (cmd_it == obj.end() || cmd_it->second.kind != JsonVal::Kind::String) {
+            emit_json_error("Missing or invalid 'cmd' string");
+            continue;
+        }
+        const std::string& cmd = cmd_it->second.str;
+
+        if (cmd == "quit") {
+            break;
+        }
+
+        if (cmd == "reset") {
+            engine.reset_kv_cache();
+            state = ReplState{};
+            auto sys_it = obj.find("system");
+            if (sys_it != obj.end()) {
+                if (sys_it->second.kind == JsonVal::Kind::String) {
+                    active_system_prompt = sys_it->second.str;
+                } else if (sys_it->second.kind == JsonVal::Kind::Null) {
+                    active_system_prompt.clear();
+                } else {
+                    emit_json_error("'system' must be a string or null");
+                    continue;
+                }
+            }
+            auto hist_it = obj.find("history");
+            if (hist_it != obj.end() && hist_it->second.kind != JsonVal::Kind::Null) {
+                if (hist_it->second.kind != JsonVal::Kind::HistoryArray) {
+                    emit_json_error("'history' must be an array of {role, content} objects");
+                    continue;
+                }
+                if (!hist_it->second.history.empty()) {
+                    std::vector<uint32_t> replay_tokens;
+                    std::string hist_err;
+                    if (!build_history_replay_tokens(sid, tok, active_system_prompt,
+                                                     hist_it->second.history, is_lfm3,
+                                                     replay_tokens, hist_err)) {
+                        emit_json_error(hist_err);
+                        continue;
+                    }
+                    if (replay_tokens.size() >= opts.max_seq - 1) {
+                        char buf[160];
+                        std::snprintf(buf, sizeof(buf),
+                                      "history exceeds max_seq: need=%zu, max_seq=%u",
+                                      replay_tokens.size(), opts.max_seq);
+                        emit_json_error(buf);
+                        continue;
+                    }
+                    std::string prefill_err;
+                    const auto t0 = Clock::now();
+                    if (!engine.prefill(replay_tokens.data(), replay_tokens.size(), 0, &prefill_err)) {
+                        emit_json_error("history prefill failed: " + prefill_err);
+                        continue;
+                    }
+                    const auto t1 = Clock::now();
+                    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    const double prefill_tps = (prefill_ms > 0.0)
+                                                   ? (static_cast<double>(replay_tokens.size()) * 1000.0 / prefill_ms)
+                                                   : 0.0;
+                    state.current_pos = static_cast<uint32_t>(replay_tokens.size());
+                    state.bos_sent = is_lfm3;
+                    state.has_assistant_turn = false;
+                    char ok_buf[192];
+                    std::snprintf(ok_buf, sizeof(ok_buf),
+                                  "{\"type\":\"reset_ok\",\"ctx\":%u,\"prefill_tok\":%zu,\"prefill_tps\":%.2f}",
+                                  state.current_pos, replay_tokens.size(),
+                                  std::isfinite(prefill_tps) ? prefill_tps : 0.0);
+                    emit_json_line(ok_buf);
+                    continue;
+                }
+            }
+            emit_json_line("{\"type\":\"reset_ok\",\"ctx\":0}");
+            continue;
+        }
+
+        if (cmd == "user" || cmd == "tool_response") {
+            auto content_it = obj.find("content");
+            if (content_it == obj.end() || content_it->second.kind != JsonVal::Kind::String) {
+                emit_json_error("Missing or invalid 'content' string");
+                continue;
+            }
+            bool think_enabled = !opts.no_think;
+            auto think_it = obj.find("think");
+            if (think_it != obj.end() && think_it->second.kind == JsonVal::Kind::Bool) {
+                think_enabled = think_it->second.b;
+            }
+            uint32_t max_tokens = opts.max_tokens;
+            auto mt_it = obj.find("max_tokens");
+            if (mt_it != obj.end() && mt_it->second.kind == JsonVal::Kind::Number && mt_it->second.num >= 1.0) {
+                max_tokens = static_cast<uint32_t>(mt_it->second.num);
+            }
+
+            mxw::SamplingParams sampling;
+            sampling.temperature = opts.temperature;
+            sampling.top_k = opts.top_k;
+            sampling.top_p = opts.top_p;
+            sampling.presence_penalty = opts.presence_penalty;
+            sampling.repetition_penalty = opts.repetition_penalty;
+            sampling.seed = opts.seed;
+
+            auto temp_it = obj.find("temp");
+            if (temp_it != obj.end() && temp_it->second.kind == JsonVal::Kind::Number && temp_it->second.num >= 0.0) {
+                sampling.temperature = static_cast<float>(temp_it->second.num);
+            }
+            auto topk_it = obj.find("top_k");
+            if (topk_it != obj.end() && topk_it->second.kind == JsonVal::Kind::Number && topk_it->second.num >= 0.0) {
+                sampling.top_k = static_cast<uint32_t>(topk_it->second.num);
+            }
+            auto topp_it = obj.find("top_p");
+            if (topp_it != obj.end() && topp_it->second.kind == JsonVal::Kind::Number &&
+                topp_it->second.num > 0.0 && topp_it->second.num <= 1.0) {
+                sampling.top_p = static_cast<float>(topp_it->second.num);
+            }
+            auto pp_it = obj.find("presence_penalty");
+            if (pp_it != obj.end() && pp_it->second.kind == JsonVal::Kind::Number && std::isfinite(pp_it->second.num)) {
+                sampling.presence_penalty = static_cast<float>(pp_it->second.num);
+            }
+            auto rp_it = obj.find("repetition_penalty");
+            if (rp_it != obj.end() && rp_it->second.kind == JsonVal::Kind::Number &&
+                std::isfinite(rp_it->second.num) && rp_it->second.num > 0.0) {
+                sampling.repetition_penalty = static_cast<float>(rp_it->second.num);
+            }
+            auto seed_it = obj.find("seed");
+            if (seed_it != obj.end() && seed_it->second.kind == JsonVal::Kind::Number && seed_it->second.num >= 0.0) {
+                sampling.seed = static_cast<uint64_t>(seed_it->second.num);
+            }
+
+            run_stdio_json_turn(engine, tok, opts, sid, active_system_prompt,
+                                /*is_tool_response=*/(cmd == "tool_response"),
+                                content_it->second.str, think_enabled, max_tokens, sampling, state);
+            continue;
+        }
+
+        emit_json_error("Unknown cmd: " + cmd);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -732,6 +1787,17 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         print_usage(argv[0]);
         return 1;
+    }
+
+    if (!opts.system_file.empty()) {
+        std::ifstream sf(opts.system_file, std::ios::binary);
+        if (!sf) {
+            std::fprintf(stderr, "Error: cannot open --system-file '%s'\n", opts.system_file.c_str());
+            return 1;
+        }
+        std::ostringstream ss;
+        ss << sf.rdbuf();
+        opts.system_prompt = ss.str();
     }
 
     mxw::Tokenizer tok;
@@ -774,19 +1840,24 @@ int main(int argc, char** argv) {
     SpecialIds sid;
     if (is_lfm3) {
         const uint32_t V = hdr.vocab_size;
-        sid.bos         = resolve_special_token(tok, "<|startoftext|>", hdr.bos_token_id, V);
-        sid.im_start    = resolve_special_token(tok, "<|im_start|>", hdr.im_start_token_id, V);
-        sid.im_end      = resolve_special_token(tok, "<|im_end|>", hdr.im_end_token_id, V);
-        sid.eot         = resolve_special_token(tok, "<|endoftext|>", hdr.eos_token_id, V);
-        sid.think_start = resolve_special_token(tok, "<think>", hdr.think_start_token_id, V);
-        sid.think_end   = resolve_special_token(tok, "</think>", hdr.think_end_token_id, V);
+        sid.bos             = resolve_special_token(tok, "<|startoftext|>", hdr.bos_token_id, V);
+        sid.im_start        = resolve_special_token(tok, "<|im_start|>", hdr.im_start_token_id, V);
+        sid.im_end          = resolve_special_token(tok, "<|im_end|>", hdr.im_end_token_id, V);
+        sid.eot             = resolve_special_token(tok, "<|endoftext|>", hdr.eos_token_id, V);
+        sid.think_start     = resolve_special_token(tok, "<think>", hdr.think_start_token_id, V);
+        sid.think_end       = resolve_special_token(tok, "</think>", hdr.think_end_token_id, V);
+        sid.tool_call_start = resolve_special_token(tok, "<tool_call>", mxw::kInvalidToken, V);
+        sid.tool_call_end   = resolve_special_token(tok, "</tool_call>", mxw::kInvalidToken, V);
     } else {
-        sid.bos         = hdr.bos_token_id;
-        sid.im_start    = hdr.im_start_token_id;
-        sid.im_end      = hdr.im_end_token_id;
-        sid.eot         = resolve_endoftext_token_id(tok, hdr);
-        sid.think_start = hdr.think_start_token_id;
-        sid.think_end   = hdr.think_end_token_id;
+        const uint32_t V = hdr.vocab_size;
+        sid.bos             = hdr.bos_token_id;
+        sid.im_start        = hdr.im_start_token_id;
+        sid.im_end          = hdr.im_end_token_id;
+        sid.eot             = resolve_endoftext_token_id(tok, hdr);
+        sid.think_start     = hdr.think_start_token_id;
+        sid.think_end       = hdr.think_end_token_id;
+        sid.tool_call_start = resolve_special_token(tok, "<tool_call>", mxw::kInvalidToken, V);
+        sid.tool_call_end   = resolve_special_token(tok, "</tool_call>", mxw::kInvalidToken, V);
     }
     const uint32_t endoftext_token_id = sid.eot;
     const mxw::EngineMemoryUsage mem = engine->memory_usage();
@@ -817,6 +1888,11 @@ int main(int argc, char** argv) {
 
     ReplState state;
     TurnStats last_stats;
+
+    if (opts.stdio_json) {
+        run_stdio_json_loop(*engine, tok, opts, sid);
+        return 0;
+    }
 
     if (opts.has_prompt) {
         if (!run_turn(*engine, tok, opts, sid, opts.prompt, state, last_stats)) {

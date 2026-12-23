@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>maxwell-llm · Lokaler KI-Chat</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <!-- Linke Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Chat-Verlauf">
+      <div class="sidebar-top">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">maxwell-llm</span>
+          <span class="brand-tag">K620</span>
+        </div>
+        <button id="new-chat-btn" class="new-chat-btn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+          <span>Neuer Chat</span>
+        </button>
+      </div>
+
+      <div class="sidebar-list-wrap">
+        <div id="chat-list" class="chat-list" role="list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="theme-toggle" class="icon-text-btn" type="button" title="Farbschema wechseln">
+          <svg id="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          <svg id="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+          <span id="theme-label">Hell-Modus</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Hauptbereich -->
+    <div class="main-column">
+      <header class="top-header">
+        <div class="header-left">
+          <button id="sidebar-toggle" class="icon-btn" type="button" title="Sidebar umschalten" aria-label="Sidebar umschalten">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line></svg>
+          </button>
+          <h1 id="chat-title" class="chat-title">Neuer Chat</h1>
+        </div>
+
+        <div id="status-pill" class="status-pill" title="Quadro K620 Engine-Status">
+          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="status-model" class="status-model">LFM3</span>
+          <span class="status-sep">·</span>
+          <span id="status-state" class="status-state">Verbinde…</span>
+          <span class="status-sep hide-xs">·</span>
+          <span class="ctx-wrap hide-xs" title="Kontext-Auslastung">
+            <span class="ctx-bar"><span id="ctx-fill" class="ctx-fill"></span></span>
+            <span id="status-ctx" class="status-mono">0 / 16384</span>
+          </span>
+          <span class="status-sep hide-sm">·</span>
+          <span id="status-vram" class="status-mono hide-sm">— MiB</span>
+        </div>
+      </header>
+
+      <main id="messages-scroll" class="messages-scroll">
+        <div class="messages-container">
+          <!-- Leerer Zustand -->
+          <section id="empty-state" class="empty-state">
+            <div class="empty-badge">Lokal auf NVIDIA Quadro K620 (sm_50)</div>
+            <h2 class="empty-heading">Wie kann ich dir helfen?</h2>
+            <p class="empty-sub">Stateful LFM3-Engine mit 16k Kontext, optionalem Thinking und lokaler Web-Suche.</p>
+            <div class="prompt-grid">
+              <button type="button" class="prompt-card" data-prompt="Erkläre mir kurz, warum INT8-KV-Cache auf einer 2-GB-GPU wie der Quadro K620 so viel Kontext ermöglicht." data-web="false">
+                <span class="prompt-card-tag">Lokal · Tech</span>
+                <span class="prompt-card-text">Warum spart INT8-KV-Cache auf der Quadro K620 so viel VRAM?</span>
+              </button>
+              <button type="button" class="prompt-card" data-prompt="Suche im Web nach dem Erscheinungsdatum und den technischen Daten der NVIDIA Quadro K620 und fasse es in 3 Stichpunkten zusammen." data-web="true">
+                <span class="prompt-card-tag">Web-Suche</span>
+                <span class="prompt-card-text">Release-Datum &amp; Eckdaten der Quadro K620 im Web nachschlagen</span>
+              </button>
+              <button type="button" class="prompt-card" data-prompt="Schreibe eine saubere Python-Funktion mit Type-Hints, die eine CSV-Datei zeilenweise streamt und Durchschnittswerte pro Kategorie berechnet." data-web="false">
+                <span class="prompt-card-tag">Lokal · Code</span>
+                <span class="prompt-card-text">Python-Streaming-Aggregation für CSV-Dateien schreiben</span>
+              </button>
+              <button type="button" class="prompt-card" data-prompt="Suche im Web nach den aktuellen LTS-Versionen von Ubuntu und nenne kurz das Support-Ende der neuesten LTS." data-web="true">
+                <span class="prompt-card-tag">Web-Suche</span>
+                <span class="prompt-card-text">Aktuelle Ubuntu-LTS-Versionen und Support-Ende recherchieren</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Nachrichtenliste -->
+          <div id="messages-list" class="messages-list" aria-live="polite"></div>
+        </div>
+      </main>
+
+      <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" hidden title="Nach unten scrollen" aria-label="Nach unten scrollen">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+      </button>
+
+      <!-- Composer -->
+      <footer class="composer-wrap">
+        <div class="composer-box">
+          <textarea
+            id="prompt-input"
+            class="prompt-input"
+            rows="1"
+            placeholder="Nachricht an maxwell-llm senden… (Enter = Senden, Shift+Enter = Umbruch)"
+            aria-label="Nachricht eingeben"
+          ></textarea>
+
+          <div class="composer-toolbar">
+            <div class="composer-controls">
+              <button id="toggle-think" class="pill-toggle active" type="button" aria-pressed="true" title="Thinking-Modus ein-/ausschalten">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"></path><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"></path></svg>
+                <span>Thinking</span>
+              </button>
+
+              <button id="toggle-web" class="pill-toggle active" type="button" aria-pressed="true" title="Web-Suche ein-/ausschalten">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+                <span>Web-Suche</span>
+              </button>
+
+              <div class="params-anchor">
+                <button id="params-btn" class="pill-toggle" type="button" aria-expanded="false" aria-controls="params-popover" title="Sampling-Parameter">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>
+                  <span id="params-summary">T 0.2 · 1024</span>
+                </button>
+
+                <div id="params-popover" class="params-popover" hidden>
+                  <div class="param-row">
+                    <label for="param-temp">Temperature <span id="param-temp-val" class="param-val">0.2</span></label>
+                    <input id="param-temp" type="range" min="0" max="1.5" step="0.05" value="0.2" />
+                  </div>
+                  <div class="param-row">
+                    <label for="param-max-tokens">Max Tokens</label>
+                    <input id="param-max-tokens" type="number" min="64" max="4096" step="64" value="1024" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <button id="send-btn" class="send-btn" type="button" title="Senden" aria-label="Senden">
+              <svg id="send-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline></svg>
+              <svg id="stop-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><rect x="4" y="4" width="16" height="16" rx="2"></rect></svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Toast-Benachrichtigungen -->
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+
+  <!-- Modaler Dialog für Umbenennen / Löschen -->
+  <div id="modal-overlay" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title" class="modal-title">Dialog</h3>
+      <p id="modal-desc" class="modal-desc" hidden></p>
+      <input id="modal-input" class="modal-input" type="text" maxlength="200" hidden />
+      <div class="modal-actions">
+        <button id="modal-cancel" class="modal-btn" type="button">Abbrechen</button>
+        <button id="modal-confirm" class="modal-btn primary" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/markdown.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
