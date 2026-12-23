@@ -1,9 +1,9 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Projekt v1 abgeschlossen (Phase 0–6)** (`gemm_q4_f32` Chunked Prefill, `INT8`-KV Split-K Flash-Decoding, `mxw_chat` CLI/REPL, reproduzierbare End-Benchmarks & Clean-Build verifiziert)
+- **Release `v1.1` abgeschlossen (Branch `v1.1`)** (Loader-Hardening, `ext/-8.0`, `eval_ppl`, exakter Qwen2/3-UTF-8-Pre-Tokenizer, `C < 8`, `kInvalidToken`, `<|endoftext|>`, `<think>`-Stripping, isolierter INT8-Attention-Test, Presence-/Repetition-Penalty + Fast Bitonic Top-K/Top-P GPU-Sampler)
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
-- **Letzte Aktualisierung:** 2026-12-22
+- **Letzte Aktualisierung:** 2026-12-23
 
 ## System-Status (Verifiziert)
 - **OS / Kernel:** Ubuntu 24.04.5 LTS (`noble`), Kernel `6.8.0-163-generic`
@@ -54,3 +54,9 @@
 - [x] Phase 5B: `src/cli/main.cpp` + CMake-Target `mxw_chat` (Qwen3-ChatML mit Special-Token-IDs aus `MxwHeader`, `--no-think`, Multi-Turn-KV-Reuse per Delta-Prefill, UTF-8-Streaming-Puffer, `--stats`, REPL-Befehle `/reset`, `/stats`, `/quit`/`/exit`). Verifiziert auf K620 mit `Qwen3-1.7B` (`--kv int8`, Arena `1406.16 MiB`): Thinking `29.07 tok/s` Prefill / `16.74 tok/s` Decode, Non-Thinking `28.18 tok/s` Prefill / `16.88 tok/s` Decode, 2-Turn-REPL inkl. Emoji (`🌸`) + `/reset` (`ctx: 93 -> 160 -> 0/4096`)
 - [x] Phase 5C: Custom Tiled `gemm_q4_f32` (`sm_50`, kein cuBLAS, `BM=128/BN=64/BK=32` mit Software-Prefetch + `64×32` Small-N-Pfad, `0 B` Spill, bis `498.04 GFLOP/s`), Batched Prefill-Helper + 2-Token-GQA-2:1 Online-Softmax Causal Attention, Arena-Aliasing (`+4.06 MiB` 0.6B / `+8.06 MiB` 1.7B). Verifiziert auf K620 (`3× RESULT: PASS`, inkl. Rand-Kacheln & Multi-Turn `13+135@13` auf 0.6B & 1.7B): `0.6B` `pp128=439.57` / `pp512=354.80` / `tg128=40.96 tok/s`, Peak `695 MiB`; `1.7B` `pp128=156.88` / `pp512=145.69` / `tg128=16.94 tok/s`, Peak `1443 MiB` (`nvidia-smi`, Hard Gate `<= 1760 MiB`)
 - [x] Phase 6: Clean-Build-Check (alle Targets `test_cpu_ref`, `test_cuda_kernels`, `test_cuda_engine`, `mxw_chat` ohne Compiler-Warnings, ohne `-mavx2`/`-mfma`/`-mbmi2`), reproduzierbares Benchmark-Skript `scripts/run_benchmarks.sh` ausgeführt (`0.6B`: `pp128=439.17`, `pp512=354.87`, `tg128=41.07`, `2k=30.90`, `4k=25.15 tok/s`, `695 MiB`; `1.7B`: `pp128=156.98`, `pp512=145.47`, `tg128=16.97`, `2k=14.94`, `4k=13.46 tok/s`, `1443 MiB`), `README.md` und `docs/BENCHMARKS.md` finalisiert
+- [x] Release `v1.1` (4 Commits auf Branch `v1.1`):
+  - `d2613f3` (Block 1): `mxw_loader`-Hardening, `Q4_S` `ext/-8.0`-Scaling in `tools/export_mxw.py` (`docs/SPEC_MXW.md`), `eval_ppl`-Harness (`CMakeLists.txt`, `tests/eval_ppl.cpp`)
+  - `66570a6` (Block 1b): exakter Qwen2/3-UTF-8-Pre-Tokenizer (`src/common/tokenizer.cpp`) & `--dump-nll` in `eval_ppl`
+  - `e81b250` (Block 2): Prefill Break-Even (`C < 8`), `kInvalidToken`-Sampler-Sentinel, `<|endoftext|>`-Stop, `<think>`-Stripping im Multi-Turn-REPL (`src/cli/main.cpp`), isolierter INT8-Attention-Test (`tests/test_cuda_kernels.cu`, `rel_err <= 1.118e-07`)
+  - `2ebb17f` (Block 3): Presence-/Repetition-Penalty (`apply_penalties` + `argmax_logits`, positionssynchronisierte Token-History inkl. Rewind-Parity-Test), Fast Bitonic Top-K/Top-P GPU-Sampler (`0.089 ms/call` vs. `+1,41 ms/tok` zuvor), CLI-Flags `--presence-penalty` & `--rep-penalty`
+  - **Finale Verifikation (`v1.1`, K620):** Clean-Release-Build (`0` Compiler-Warnings, ohne `-mavx2`/`-mfma`/`-mbmi2`), `test_cpu_ref` / `test_cuda_kernels` / `test_cuda_engine` (0.6B & 1.7B `--gen 64`) alle `PASS`; `run_benchmarks.sh`: `0.6B` `pp128=438.43`, `pp512=354.25`, `tg128=40.89`, `2k=30.78`, `4k=25.06 tok/s`, `695 MiB`; `1.7B` `pp128=157.16`, `pp512=145.70`, `tg128=16.99`, `2k=14.94`, `4k=13.45 tok/s`, `1443 MiB`; `eval_ppl` `ppl_eval_10k.txt` (`--second-half`, `kv=int8`): `0.6B` **`22.9061 ± 1.1083`**, `1.7B` **`20.4942 ± 1.1073`** (`ppl_eval_1536.txt`: `0.6B v1.0 = 15.7518` → `v1.1 = 15.1717`, `llama.cpp Q4_K_M = 13.9380`); `mxw_chat` 1.7B Sampling: `16.90` (`temp=0`) / `16.91` (`T=0.6,k=20,p=0.95`) / `16.88 tok/s` (`T=0.7,k=20,p=0.8,presence=1.5`)

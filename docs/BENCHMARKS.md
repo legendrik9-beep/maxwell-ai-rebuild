@@ -131,3 +131,46 @@ Reproduzierter End-to-End-Lauf nach Clean-Build (`./scripts/run_benchmarks.sh`, 
 | **Qwen3-0.6B** | `llama.cpp` (`Q4_K_M`, `-ngl 99 -t 4`) | `328.65` | `433.07` | `33.96` | n/a | `785 MiB` |
 | **Qwen3-1.7B** | `maxwell-llm` (`Q4_S`+`Q8_S`, `INT8 KV`) | **`156.98`** (`+28.4%`) | `145.47` (`-14.9%`) | **`16.97`** (`+9.3%`) | `14.94` / `13.46` | **`1443 MiB`** (`-3.7%`) / `1416.2 MiB` |
 | **Qwen3-1.7B** | `llama.cpp` (`Q4_K_M`, `-ngl 99 -t 4`) | `122.27` | `171.01` | `15.53` | n/a | `1499 MiB` |
+
+## 9. Release `v1.1` Verifikation, Perplexity & Fast GPU-Sampler
+Clean-Release-Build (`-DCMAKE_BUILD_TYPE=Release`, `-arch=sm_50`, ohne `-mavx2`/`-mfma`/`-mbmi2`, `0` Compiler-Warnings; nur der bekannte `nvcc`-Hinweis zur künftigen Entfernung von `<sm_75`). Verifiziert auf Quadro K620 (`580.196.07`, CUDA `12.8.93`, Idle-VRAM `2 MiB`):
+- `test_cpu_ref`: `PASS` (`Tokenizer MATCH`, `FP32` `5/5`, `Q4_S` `4/5` pos 4 `' Paris'`)
+- `test_cuda_kernels`: `PASS (0 failures)` — inkl. isoliertem INT8-Attention-Test (`len = 29, 36, 37, 134, 149, 150, 878, 899, 900`, alle `OK`, `rel_err <= 1.118e-07`), `apply_penalties` + `argmax_logits` (`max_abs=0.000e+00`) und Fast Bitonic Top-K/Top-P GPU-Sampler (**`0.089 ms/call`** bei `V=151936`, `top_k=20`, `top_p=0.95` — Overhead-Drop von `+1,41 ms/tok` vor Block 3)
+- `test_cuda_engine 0.6B --gen 64`: `RESULT: PASS` (`top1_match=69/69`, `free-run INT8 KV: 64/64`, `rewind penalty: OK`)
+- `test_cuda_engine 1.7B --no-cpu --skip-f6 --gen 64`: `RESULT: PASS` (`prefill equiv` `16/16` auf allen Längen, `pos=4095 finite=OK`, Peak `1443 MiB`)
+
+### 9.1 Reproduzierter `v1.1`-Benchmark (`scripts/run_benchmarks.sh`)
+| Modell | Engine / Quant | `pp128` (tok/s) | `pp512` (tok/s) | `tg128` (tok/s) | `2k` / `4k` Decode (tok/s) | Peak VRAM (`nvidia-smi` / Delta) |
+|---|---|---:|---:|---:|---:|---:|
+| **Qwen3-0.6B** | `maxwell-llm v1.1` (`Q4_S`+`Q8_S`, `INT8 KV`) | **`438.43`** (`+33.4%`) | `354.25` (`-18.2%`) | **`40.89`** (`+20.4%`) | `30.78` / `25.06` | **`695 MiB`** (`-11.5%`) / `667.6 MiB` |
+| **Qwen3-0.6B** | `llama.cpp` (`Q4_K_M`, `-ngl 99 -t 4`) | `328.65` | `433.07` | `33.96` | n/a | `785 MiB` |
+| **Qwen3-1.7B** | `maxwell-llm v1.1` (`Q4_S`+`Q8_S`, `INT8 KV`) | **`157.16`** (`+28.5%`) | `145.70` (`-14.8%`) | **`16.99`** (`+9.4%`) | `14.94` / `13.45` | **`1443 MiB`** (`-3.7%`) / `1416.2 MiB` |
+| **Qwen3-1.7B** | `llama.cpp` (`Q4_K_M`, `-ngl 99 -t 4`) | `122.27` | `171.01` | `15.53` | n/a | `1499 MiB` |
+
+### 9.2 Perplexity (`eval_ppl --second-half`, `kv=int8`, `ctx=512`, `stride=512`)
+Finaler `v1.1`-Lauf auf `artifacts/ppl_eval_10k.txt` (`10159` Tokens, `scored=4864`, `chunks=19`):
+
+| Modell | Artefakt | `NLL` | `PPL ± SE` | Durchsatz | Arena-VRAM |
+|---|---|---:|---:|---:|---:|
+| **Qwen3-0.6B** (`v1.1 ext/-8.0`) | `artifacts/qwen3-0.6b.mxw` | `3.131404` | **`22.9061 ± 1.1083`** | `33.32 tok/s` (`145.99 s`) | `463.44 MiB` |
+| **Qwen3-1.7B** (`v1.1 ext/-8.0`) | `artifacts/qwen3-1.7b.mxw` | `3.020140` | **`20.4942 ± 1.1073`** | `14.61 tok/s` (`332.98 s`) | `1212.10 MiB` |
+
+Vergleich `v1.0` (`sym/-7`) vs. `v1.1` (`ext/-8.0`) & `llama.cpp`-Referenz auf `artifacts/ppl_eval_1536.txt` (`1445` Tokens, `scored=512`, `chunks=2`, `ctx=512`):
+
+| Modell | Engine / Quant | `NLL` | `PPL ± SE` | Hinweis |
+|---|---|---:|---:|---|
+| **Qwen3-0.6B** | `maxwell-llm v1.0` (`sym/-7`, `qwen3-0.6b-embq8.mxw`) | `2.756958` | `15.7518 ± 2.5153` | Export vor `ext/-8.0` |
+| **Qwen3-0.6B** | `maxwell-llm v1.1` (`ext/-8.0`, `qwen3-0.6b.mxw`) | `2.719431` | **`15.1717 ± 2.4070`** | `-0.5801 PPL` (`-3.7%`) vs. `v1.0` |
+| **Qwen3-0.6B** | `llama.cpp` (`Q4_K_M`, `-c 512 -ngl 99 -t 4`) | n/a | `13.9380 ± 2.29845` | `llama-perplexity`-Referenz |
+| **Qwen3-1.7B** | `maxwell-llm v1.1` (`ext/-8.0`, `qwen3-1.7b.mxw`) | `2.628157` | **`13.8482 ± 2.3642`** | `llama-perplexity` brach auf 2 GiB K620 ab (`-b 2048` & `-b 512`) |
+
+### 9.3 Chat-Sampling-Speed (`Qwen3-1.7B`, `mxw_chat --no-think --max-tokens 128 --stats`)
+Prompt: `"Explain the Linux virtual memory subsystem in detail."` (`prefill: 22 tok`, `ctx: 149/4096`, `arena: 1414.24 MiB`):
+
+| Sampling-Konfiguration | Decode (`127 steps`) | ms / step | Prefill (`22 tok`) |
+|---|---:|---:|---:|
+| `--temp 0` (Greedy / F6 Fast-Path) | `16.90 tok/s` (`7515.42 ms`) | `59.18` | `66.19 tok/s` (`332.39 ms`) |
+| `--temp 0.6 --top-k 20 --top-p 0.95` | `16.91 tok/s` (`7508.98 ms`) | `59.13` | `66.24 tok/s` (`332.10 ms`) |
+| `--temp 0.7 --top-k 20 --top-p 0.8 --presence-penalty 1.5` | `16.88 tok/s` (`7521.61 ms`) | `59.23` | `66.11 tok/s` (`332.76 ms`) |
+
+*Sampler-Overhead:* Durch den Bitonic-Top-K/Top-P-Kernel in Shared Memory sank die `sample_logits`-Latenz von **`+1,41 ms/tok`** (vor Block 3) auf **`0.089 ms/call`**. End-to-End in `mxw_chat` sind Greedy, Top-K/Top-P und Presence-Penalty innerhalb des Messrauschens gleich schnell (`16.88 – 16.91 tok/s`).
