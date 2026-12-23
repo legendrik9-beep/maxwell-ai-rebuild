@@ -21,27 +21,35 @@ void   gemv_print_attrs(int rows_per_warp);  // regs / smem / occupancy via CUDA
 // dtype codes: 1 = Q4_S, 2 = Q8_S (== MxwDtype).
 // Embedding lookup: x[H] = dequant_row(embed, token)
 cudaError_t embed_lookup(int dtype, const void* qs, const float* scales, int token, float* x, int H, cudaStream_t st);
-// cs[0..D/2) = cos, cs[D/2..D) = sin of pos * theta^(-2j/D) (computed in double)
-cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st);
+// cs[0..D/2) = cos, cs[D/2..D) = sin of pos * theta^(-2j/D) (computed in double).
+// Zero-Tail Partial RoPE: rotary_pairs < 0 defaults to D/2 (full); j >= rotary_pairs gets cos=1, sin=0.
+cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st, int rotary_pairs = -1);
 // F1+F2: RMSNorm prolog + fused Q/K/V projection (all Q4_S). out = [q(Mq) | k(Mk) | v(Mk)]
 cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const float* const sc[3], const float* x, const float* norm_w,
                          float* out, int Mq, int Mk, int K, float eps, cudaStream_t st);
 // F3: per-head QK-RMSNorm + RoPE (in place on q/k inside qkv) + KV write at `pos`.
-// kc/vc are the per-layer bases, layout [nKV][max_seq][D]; scales layout [nKV][max_seq].
+// kc/vc layout: [nKV][kv_stride][D], scales layout [nKV][kv_stride], where kv_stride = (kv_ring_size > 0 ? kv_ring_size : max_seq).
+// Supports generic GQA (nH/nKV), Zero-Tail Partial RoPE (rotary_pairs, default 64), and ring-buffer KV write (kv_ring_size > 0).
 cudaError_t qknorm_rope_kv(float* qkv, const float* q_norm, const float* k_norm, const float* cs, float* kc, float* vc,
-                           int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
+                           int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st,
+                           int rotary_pairs = 64, int kv_ring_size = 0);
 cudaError_t qknorm_rope_kv_i8(float* qkv, const float* q_norm, const float* k_norm, const float* cs,
                               int8_t* kc, float* kc_sc, int8_t* vc, float* vc_sc,
-                              int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
-// GQA decode attention over positions 0..len-1 (D == 128), Split-K Flash-Decoding with Online-Softmax.
+                              int pos, int max_seq, int nH, int nKV, float eps, cudaStream_t st,
+                              int rotary_pairs = 64, int kv_ring_size = 0);
+// GQA decode attention over positions [k_start..len-1] (D == 128), Split-K Flash-Decoding with Online-Softmax.
+// Supports arbitrary GQA ratio (nH/nKV), optional sliding_window (>0 -> k_start = max(0, len - sliding_window)),
+// and optional ring buffer (kv_ring_size > 0 -> kv_stride = kv_ring_size, kv_slot = k_pos % kv_ring_size).
 static constexpr int kAttnMaxSplits = 16;
 cudaError_t attention_decode(const float* q, const float* kc, const float* vc, float* out,
                              float* part_o, float* part_m, float* part_l,
-                             int len, int max_seq, int nH, int nKV, cudaStream_t st);
+                             int len, int max_seq, int nH, int nKV, cudaStream_t st,
+                             int sliding_window = 0, int kv_ring_size = 0);
 cudaError_t attention_decode_i8(const float* q, const int8_t* kc, const float* kc_sc,
                                 const int8_t* vc, const float* vc_sc, float* out,
                                 float* part_o, float* part_m, float* part_l,
-                                int len, int max_seq, int nH, int nKV, cudaStream_t st);
+                                int len, int max_seq, int nH, int nKV, cudaStream_t st,
+                                int sliding_window = 0, int kv_ring_size = 0);
 // F5: out[row] = resid[row] + W[row,:] * x   (Q4_S; resid may alias out)
 cudaError_t gemv_q4_resid(const uint32_t* qs, const float* scales, const float* x, const float* resid, float* out,
                           int M, int K, cudaStream_t st);
@@ -77,27 +85,55 @@ void gemm_print_attrs();
 cudaError_t embed_lookup_batched(int dtype, const void* qs, const float* scales,
                                  const uint32_t* tokens, float* x, int C, int H, cudaStream_t st);
 // Batched RoPE cos/sin table for positions start_pos .. start_pos+C-1 (computed in double).
-// cs layout: [C, D] where [c, 0..D/2) = cos, [c, D/2..D) = sin.
-cudaError_t rope_table_batched(int start_pos, int C, float theta, int D, float* cs, cudaStream_t st);
+// cs layout: [C, D] where [c, 0..D/2) = cos, [c, D/2..D) = sin. rotary_pairs < 0 defaults to D/2.
+cudaError_t rope_table_batched(int start_pos, int C, float theta, int D, float* cs, cudaStream_t st,
+                               int rotary_pairs = -1);
 // Batched RMSNorm: out[c, :] = rms_norm(x[c, :], norm_w, eps) for c in 0..C-1.
 cudaError_t rmsnorm_batched(const float* x, const float* norm_w, float* out, int C, int H, float eps, cudaStream_t st);
 // Batched per-head QK-RMSNorm + RoPE (in-place on q[C, nH*D]) + KV write at start_pos+c (FP32 or INT8).
+// Supports Zero-Tail Partial RoPE (rotary_pairs, default 64) and ring-buffer KV write (kv_ring_size > 0).
 cudaError_t qknorm_rope_kv_batched(float* q, const float* k, const float* v,
                                    const float* q_norm, const float* k_norm, const float* cs,
                                    float* kc, float* vc,
-                                   int start_pos, int C, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
+                                   int start_pos, int C, int max_seq, int nH, int nKV, float eps, cudaStream_t st,
+                                   int rotary_pairs = 64, int kv_ring_size = 0);
 cudaError_t qknorm_rope_kv_batched_i8(float* q, const float* k, const float* v,
                                       const float* q_norm, const float* k_norm, const float* cs,
                                       int8_t* kc, float* kc_sc, int8_t* vc, float* vc_sc,
-                                      int start_pos, int C, int max_seq, int nH, int nKV, float eps, cudaStream_t st);
-// Batched Causal GQA-2:1 Attention (Online-Softmax, D == 128):
-// query c attends to KV cache positions 0 .. start_pos + c.
+                                      int start_pos, int C, int max_seq, int nH, int nKV, float eps, cudaStream_t st,
+                                      int rotary_pairs = 64, int kv_ring_size = 0);
+// Batched Causal GQA Prefill Attention (Online-Softmax, D == 128, arbitrary nH/nKV):
+// query c attends to [max(0, start_pos+c-sliding_window+1) .. start_pos+c]; supports ring buffer kv_ring_size > 0.
 cudaError_t attention_prefill(const float* q, const float* kc, const float* vc, float* out,
-                              int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st);
+                              int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
+                              int sliding_window = 0, int kv_ring_size = 0);
 cudaError_t attention_prefill_i8(const float* q, const int8_t* kc, const float* kc_sc,
                                  const int8_t* vc, const float* vc_sc, float* out,
-                                 int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st);
+                                 int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
+                                 int sliding_window = 0, int kv_ring_size = 0);
 // Batched in-place SwiGLU: gate[i] = silu(gate[i]) * up[i] for i in 0..n_elems-1.
 cudaError_t swiglu_batched(float* gate, const float* up, int n_elems, cudaStream_t st);
+
+// ===================== v2.0 Phase 2A: LFM3 Hybrid Kernels (sm_50, 0-spill) =====================
+// Gated Short Convolution (k = 7, rolling state [6, D], FP32):
+// bcx layout: [B(D) | C(D) | x(D)] (decode) or [T, 3*D] (prefill); conv_w: [D, 7]; conv_bias optional (nullptr).
+// Computes u = B * x, 7-tap causal depthwise conv with conv_state[0..5, d] + u, shifts conv_state, writes y = C * conv_out.
+cudaError_t short_conv1d_decode(const float* bcx, const float* conv_w, const float* conv_bias,
+                                float* conv_state, float* out, int D, cudaStream_t st = 0);
+cudaError_t short_conv1d_prefill(const float* bcx, const float* conv_w, const float* conv_bias,
+                                 float* conv_state, float* out, int T, int D, cudaStream_t st = 0);
+
+// Fused Sandwich-Norm + Residual: x[t, :] += rms_norm(op_out[t, :], norm_w, eps) for t in 0..T-1 (T=1 decode, T=C prefill).
+cudaError_t rmsnorm_add_residual(float* x, const float* op_out, const float* norm_w,
+                                 int T, int H, float eps, cudaStream_t st = 0);
+
+// Per-Head Sigmoid Attention Output Gate (gate_proj is [nH, H] FP32):
+// g[t, h] = sigmoid(dot(gate_proj[h, :], x_normed[t, :])); attn_out[t, h, 0..head_dim) *= g[t, h] in-place.
+cudaError_t attn_gate_mul_decode(const float* gate_proj, const float* x_normed, float* attn_out,
+                                 int nH, int head_dim, int H, cudaStream_t st = 0);
+cudaError_t attn_gate_mul_prefill(const float* gate_proj, const float* x_normed, float* attn_out,
+                                  int T, int nH, int head_dim, int H, cudaStream_t st = 0);
+
+void lfm3_print_attrs();
 
 } // namespace mxw_cuda

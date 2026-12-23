@@ -146,22 +146,22 @@ Gesamtzahl Tensoren `LFM3-1.7B` (tied, ohne Conv-Bias): `1 (embed) + 1 (final_no
 | `Q4_S` + `emb=Q4_S` + `gate=FP32` | `156.25 MiB` | `496.73 MiB` | `379.87 MiB` | `1,032.85 MiB` |
 | `Q4_S` + `emb=Q4_S` + `gate=Q4_S` | `156.25 MiB` | `496.73 MiB` | `378.71 MiB` | `1,031.69 MiB` |
 
-### 5.2 Statische Runtime-Arena (Decode `B=1`, INT8-KV + SWA-Ring-Buffer `W=256`)
+### 5.2 Statische Runtime-Arena (Decode `B=1` + Chunked Prefill `C<=128`, INT8-KV + SWA-Ring-Buffer `W=256`, `R=512`)
 
 - **Conv-State (`13 × 2048 × 6 × FP32`):** **`0.61 MiB`** (`638,976 B`, konstant für alle Kontextlängen!)
-- **SWA-KV (`5 × min(ctx, 256) × 1,056 B`, Ring-Buffer):** **`1.29 MiB`** (konstant für `ctx >= 256`!)
-- **State-Snapshot-Puffer (Rewind / `<think>`-Stripping im Multi-Turn-Chat):** **`1.90 MiB`** (`0.61 MiB` Conv-State + `1.29 MiB` SWA-Ring-Buffer; erlaubt verlustfreies Zurücksetzen auf das Turn-Ende ohne Re-Prefill!)
+- **SWA-KV (`5 × 512 × 1,056 B`, Ring-Buffer `R = 512`, `slot = pos & 511`):** **`2.58 MiB`** (+1,29 MiB gegenüber `R = 256`; schützt vor Chunked-Prefill-Overwrite für Chunks bis `C <= 257`, insb. `C = 128`, da `[start_pos - 255 .. start_pos + C - 1]` gleichzeitig konfliktfrei im Ring liegen!)
+- **State-Snapshot-Puffer (Rewind / `<think>`-Stripping im Multi-Turn-Chat):** **`1.90 MiB`** (`0.61 MiB` Conv-State + `1.29 MiB` aktive 256 SWA-Fenster-Slots; erlaubt verlustfreies Zurücksetzen auf das Turn-Ende ohne Re-Prefill!)
 - **KV pro Token & Layer (INT8 symmetrisch + FP32-Scale pro Head):** `2 × 4 × (128 + 4) = 1,056 B`
 - **Full-Attn-KV (`6 × ctx × 1,056 B`):** linear in `ctx`
 
-| Kontext | Full-KV (INT8, 6L) | SWA-KV (Ring 256, 5L) | Conv-State | Snapshot | Scratchpad | **Arena (`emb=Q8_S`)** | **Headroom ≤ 1.760 MiB** | Arena (`emb=Q4_S`) |
+| Kontext | Full-KV (INT8, 6L) | SWA-KV (Ring 512, 5L) | Conv-State | Snapshot | Scratchpad | **Arena (`emb=Q8_S`)** | **Headroom ≤ 1.760 MiB** | Arena (`emb=Q4_S`) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **4k (4096)** | `24.75 MiB` | `1.29 MiB` | `0.61 MiB` | `1.90 MiB` | `0.86 MiB` | **`1,187.27 MiB`** | **`+572.73 MiB`** | `1,061.11 MiB` |
-| **8k (8192)** | `49.50 MiB` | `1.29 MiB` | `0.61 MiB` | `1.90 MiB` | `1.11 MiB` | **`1,212.27 MiB`** | **`+547.73 MiB`** | `1,086.11 MiB` |
-| **16k (16384)** | `99.00 MiB` | `1.29 MiB` | `0.61 MiB` | `1.90 MiB` | `1.61 MiB` | **`1,262.27 MiB`** | **`+497.73 MiB`** | `1,136.11 MiB` |
-| **32k (32768)** | `198.00 MiB` | `1.29 MiB` | `0.61 MiB` | `1.90 MiB` | `2.61 MiB` | **`1,362.27 MiB`** | **`+397.73 MiB`** | `1,236.11 MiB` |
+| **4k (4096)** | `24.75 MiB` | `2.58 MiB` | `0.61 MiB` | `1.90 MiB` | `0.86 MiB` | **`1,188.56 MiB`** | **`+571.44 MiB`** | `1,062.40 MiB` |
+| **8k (8192)** | `49.50 MiB` | `2.58 MiB` | `0.61 MiB` | `1.90 MiB` | `1.11 MiB` | **`1,213.56 MiB`** | **`+546.44 MiB`** | `1,087.40 MiB` |
+| **16k (16384)** | `99.00 MiB` | `2.58 MiB` | `0.61 MiB` | `1.90 MiB` | `1.61 MiB` | **`1,263.56 MiB`** | **`+496.44 MiB`** | `1,137.40 MiB` |
+| **32k (32768)** | `198.00 MiB` | `2.58 MiB` | `0.61 MiB` | `1.90 MiB` | `2.61 MiB` | **`1,363.56 MiB`** | **`+396.44 MiB`** | `1,237.40 MiB` |
 
-> **Fazit:** Durch den hybriden Aufbau (nur 6 Full-Attention-Layer, `nKV=4`, SWA-Ring-Buffer `W=256`, 13 Conv-Layer mit 0,61 MiB State) passt **`LFM3-1.7B` selbst mit `emb=Q8_S`, `1,90 MiB` Rewind-Snapshot und 32k Kontext komfortabel in ~1.362 MiB Arena-VRAM** auf der Quadro K620!
+> **Fazit:** Durch den hybriden Aufbau (nur 6 Full-Attention-Layer, `nKV=4`, konfliktfreier SWA-Ring-Buffer `W=256 / R=512`, 13 Conv-Layer mit 0,61 MiB State) passt **`LFM3-1.7B` selbst mit `emb=Q8_S`, `1,90 MiB` Rewind-Snapshot und 32k Kontext komfortabel in ~1.364 MiB Arena-VRAM** auf der Quadro K620!
 
 ### 5.3 Geplanter verlustfreier `QAD-Q4_0`-GGUF-Importpfad
 

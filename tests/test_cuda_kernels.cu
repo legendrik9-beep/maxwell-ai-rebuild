@@ -472,6 +472,725 @@ static int run_sampler_tests() {
     return local_fails;
 }
 
+// ===========================================================================================
+// v2.0 Phase 2A: Isolated LFM3 CUDA Kernel Unit Tests
+// ===========================================================================================
+
+// 1. Gated Short Convolution (k = 7, D = 2048): decode (16 steps) + prefill (T=1,7,13,128) + equiv
+static int run_lfm3_short_conv_tests() {
+    printf("\n=== Phase 2A.1: short_conv1d_decode & short_conv1d_prefill (k=7, D=2048) ===\n");
+    const int D = 2048;
+    const int maxT = 128;
+    std::vector<float> h_w((size_t)D * 7), h_bias(D), h_init_state((size_t)6 * D);
+    std::vector<float> h_bcx((size_t)maxT * 3 * D);
+    for (auto& v : h_w) v = rndf() * 0.5f;
+    for (auto& v : h_bias) v = rndf() * 0.25f;
+    for (auto& v : h_init_state) v = rndf();
+    for (auto& v : h_bcx) v = rndf();
+
+    auto cpu_short_conv = [&](const float* bcx, const float* w, const float* bias,
+                              std::vector<float>& state, std::vector<float>& out, int T) {
+        out.assign((size_t)T * D, 0.f);
+        for (int t = 0; t < T; ++t) {
+            const float* row = bcx + (size_t)t * 3 * D;
+            const float* B = row;
+            const float* C = row + D;
+            const float* X = row + 2 * D;
+            for (int d = 0; d < D; ++d) {
+                const double u = (double)B[d] * (double)X[d];
+                double acc = bias ? (double)bias[d] : 0.0;
+                const float* cw = w + (size_t)d * 7;
+                for (int k = 0; k < 6; ++k) acc += (double)cw[k] * (double)state[(size_t)k * D + d];
+                acc += (double)cw[6] * u;
+                out[(size_t)t * D + d] = (float)((double)C[d] * acc);
+                for (int k = 0; k < 5; ++k) state[(size_t)k * D + d] = state[(size_t)(k + 1) * D + d];
+                state[(size_t)5 * D + d] = (float)u;
+            }
+        }
+    };
+
+    float *d_bcx = nullptr, *d_w = nullptr, *d_bias = nullptr;
+    float *d_st_dec = nullptr, *d_st_pre = nullptr, *d_out_dec = nullptr, *d_out_pre = nullptr;
+    CK(cudaMalloc(&d_bcx, h_bcx.size() * sizeof(float)));
+    CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    CK(cudaMalloc(&d_bias, h_bias.size() * sizeof(float)));
+    CK(cudaMalloc(&d_st_dec, h_init_state.size() * sizeof(float)));
+    CK(cudaMalloc(&d_st_pre, h_init_state.size() * sizeof(float)));
+    CK(cudaMalloc(&d_out_dec, (size_t)maxT * D * sizeof(float)));
+    CK(cudaMalloc(&d_out_pre, (size_t)maxT * D * sizeof(float)));
+    CK(cudaMemcpy(d_bcx, h_bcx.data(), h_bcx.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    int local_fails = 0;
+    struct Case { const char* name; int T; bool zero_init; bool with_bias; };
+    const Case cases[] = {
+        {"decode 16 steps (zero st)", 16,  true,  false},
+        {"prefill T=1   (non0 st)",    1,  false, false},
+        {"prefill T=7   (non0 st)",    7,  false, false},
+        {"prefill T=13  (non0 st)",   13,  false, false},
+        {"prefill T=128 (non0 st)",  128,  false, false},
+        {"prefill T=128 (zero st)",  128,  true,  false},
+        {"prefill T=13  (+bias)",     13,  false, true},
+    };
+
+    printf("  %-26s | %-10s %-10s | %-10s %-10s | status\n",
+           "case", "out_vs_cpu", "st_vs_cpu", "dec_vs_pre", "st_d_vs_p");
+    for (const Case& tc : cases) {
+        std::vector<float> st_init = tc.zero_init ? std::vector<float>((size_t)6 * D, 0.f) : h_init_state;
+        std::vector<float> ref_st = st_init, ref_out;
+        cpu_short_conv(h_bcx.data(), h_w.data(), tc.with_bias ? h_bias.data() : nullptr, ref_st, ref_out, tc.T);
+
+        // Run T sequential decode steps
+        CK(cudaMemcpy(d_st_dec, st_init.data(), st_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_out_dec, 0xFF, (size_t)tc.T * D * sizeof(float)));
+        for (int t = 0; t < tc.T; ++t) {
+            CK(mxw_cuda::short_conv1d_decode(d_bcx + (size_t)t * 3 * D, d_w,
+                                             tc.with_bias ? d_bias : nullptr,
+                                             d_st_dec, d_out_dec + (size_t)t * D, D, 0));
+        }
+        // Run single prefill call
+        CK(cudaMemcpy(d_st_pre, st_init.data(), st_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_out_pre, 0xFF, (size_t)tc.T * D * sizeof(float)));
+        CK(mxw_cuda::short_conv1d_prefill(d_bcx, d_w, tc.with_bias ? d_bias : nullptr,
+                                          d_st_pre, d_out_pre, tc.T, D, 0));
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> g_out_dec((size_t)tc.T * D), g_out_pre((size_t)tc.T * D);
+        std::vector<float> g_st_dec((size_t)6 * D), g_st_pre((size_t)6 * D);
+        CK(cudaMemcpy(g_out_dec.data(), d_out_dec, g_out_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_out_pre.data(), d_out_pre, g_out_pre.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_st_dec.data(), d_st_dec, g_st_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_st_pre.data(), d_st_pre, g_st_pre.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        double err_out = 0.0, err_st = 0.0, eq_out = 0.0, eq_st = 0.0;
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            err_out = std::max(err_out, std::max(std::fabs((double)g_out_dec[i] - (double)ref_out[i]),
+                                                 std::fabs((double)g_out_pre[i] - (double)ref_out[i])));
+            eq_out  = std::max(eq_out, std::fabs((double)g_out_dec[i] - (double)g_out_pre[i]));
+        }
+        for (size_t i = 0; i < ref_st.size(); ++i) {
+            err_st = std::max(err_st, std::max(std::fabs((double)g_st_dec[i] - (double)ref_st[i]),
+                                               std::fabs((double)g_st_pre[i] - (double)ref_st[i])));
+            eq_st  = std::max(eq_st, std::fabs((double)g_st_dec[i] - (double)g_st_pre[i]));
+        }
+        const bool ok = (err_out < 1e-5) && (err_st < 1e-5) && (eq_out < 1e-5) && (eq_st < 1e-5);
+        printf("  %-26s | %-10.3e %-10.3e | %-10.3e %-10.3e | %s\n",
+               tc.name, err_out, err_st, eq_out, eq_st, ok ? "OK" : "FAIL");
+        if (!ok) ++local_fails;
+    }
+
+    cudaFree(d_bcx); cudaFree(d_w); cudaFree(d_bias);
+    cudaFree(d_st_dec); cudaFree(d_st_pre); cudaFree(d_out_dec); cudaFree(d_out_pre);
+    return local_fails;
+}
+
+// 2. Sandwich-Norm-Residual: rmsnorm_add_residual (T=1 & T=37) vs CPU ref
+static int run_lfm3_rmsnorm_add_residual_tests() {
+    printf("\n=== Phase 2A.2: rmsnorm_add_residual (T=1, T=37, H=2048) ===\n");
+    const int H = 2048;
+    const float eps = 1e-5f;
+    const int Ts[] = {1, 37};
+    const int maxT = 37;
+    std::vector<float> h_x0((size_t)maxT * H), h_op((size_t)maxT * H), h_w(H);
+    for (auto& v : h_x0) v = rndf() * 2.0f;
+    for (auto& v : h_op) v = rndf() * 2.0f;
+    for (auto& v : h_w)  v = 0.5f + rndf() * 0.5f;
+
+    float *d_x = nullptr, *d_op = nullptr, *d_w = nullptr;
+    CK(cudaMalloc(&d_x, h_x0.size() * sizeof(float)));
+    CK(cudaMalloc(&d_op, h_op.size() * sizeof(float)));
+    CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    CK(cudaMemcpy(d_op, h_op.data(), h_op.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    int local_fails = 0;
+    for (int T : Ts) {
+        std::vector<double> ref((size_t)T * H);
+        for (int t = 0; t < T; ++t) {
+            double ss = 0.0;
+            for (int d = 0; d < H; ++d) {
+                const double v = (double)h_op[(size_t)t * H + d];
+                ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / (double)H + (double)eps);
+            for (int d = 0; d < H; ++d) {
+                ref[(size_t)t * H + d] = (double)h_x0[(size_t)t * H + d] +
+                                         (double)h_op[(size_t)t * H + d] * inv * (double)h_w[d];
+            }
+        }
+        CK(cudaMemcpy(d_x, h_x0.data(), (size_t)T * H * sizeof(float), cudaMemcpyHostToDevice));
+        CK(mxw_cuda::rmsnorm_add_residual(d_x, d_op, d_w, T, H, eps, 0));
+        CK(cudaDeviceSynchronize());
+        std::vector<float> got((size_t)T * H);
+        CK(cudaMemcpy(got.data(), d_x, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double max_abs = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            max_abs = std::max(max_abs, std::fabs((double)got[i] - ref[i]));
+        }
+        const bool ok = (max_abs < 1e-5);
+        printf("  T=%-3d H=%d eps=%.0e | max_abs=%.3e | %s\n", T, H, eps, max_abs, ok ? "OK" : "FAIL");
+        if (!ok) ++local_fails;
+    }
+
+    cudaFree(d_x); cudaFree(d_op); cudaFree(d_w);
+    return local_fails;
+}
+
+// 3. Dual-RoPE + Zero-Tail Partial RoPE + GQA 16:4 + Ring KV-Write (Decode & Prefill, FP32 & INT8)
+static int run_lfm3_qk_norm_rope_tests() {
+    printf("\n=== Phase 2A.3: Dual-RoPE + Zero-Tail Partial RoPE + GQA 16:4 (Decode & Prefill) ===\n");
+    const int nH = 16, nKV = 4, D = 128, D2 = 64;
+    const float eps = 1e-5f;
+    const int C = 17;
+    const int max_seq = 512;
+
+    std::vector<float> h_qn(D), h_kn(D);
+    for (int d = 0; d < D; ++d) {
+        h_qn[d] = 0.8f + 0.4f * rndf();
+        h_kn[d] = 0.8f + 0.4f * rndf();
+    }
+    std::vector<float> h_q((size_t)C * nH * D), h_k((size_t)C * nKV * D), h_v((size_t)C * nKV * D);
+    for (auto& v : h_q) v = rndf() * 2.0f;
+    for (auto& v : h_k) v = rndf() * 2.0f;
+    for (auto& v : h_v) v = rndf() * 2.0f;
+
+    auto cpu_qk_rope = [&](const float* src, const float* nw, int pos, double theta, int rotary_pairs,
+                           std::vector<float>& normed_out, std::vector<float>& rot_out) {
+        normed_out.resize(D);
+        rot_out.resize(D);
+        double ss = 0.0;
+        for (int d = 0; d < D; ++d) ss += (double)src[d] * (double)src[d];
+        const double inv = 1.0 / std::sqrt(ss / (double)D + (double)eps);
+        for (int d = 0; d < D; ++d) normed_out[d] = (float)((double)src[d] * inv * (double)nw[d]);
+        rot_out = normed_out;
+        for (int j = 0; j < rotary_pairs; ++j) {
+            const double inv_f = std::pow(theta, -2.0 * (double)j / (double)D);
+            const double ang = (double)pos * inv_f;
+            const double co = std::cos(ang), si = std::sin(ang);
+            const double x0 = (double)normed_out[j], x1 = (double)normed_out[j + D2];
+            rot_out[j]      = (float)(x0 * co - x1 * si);
+            rot_out[j + D2] = (float)(x1 * co + x0 * si);
+        }
+    };
+
+    float *d_qn = nullptr, *d_kn = nullptr, *d_cs = nullptr;
+    float *d_qkv = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    float *d_kc = nullptr, *d_vc = nullptr;
+    int8_t *d_kci = nullptr, *d_vci = nullptr;
+    float *d_kcs = nullptr, *d_vcs = nullptr;
+    const size_t kv_slots = (size_t)nKV * max_seq;
+    CK(cudaMalloc(&d_qn, D * sizeof(float)));
+    CK(cudaMalloc(&d_kn, D * sizeof(float)));
+    CK(cudaMalloc(&d_cs, (size_t)C * D * sizeof(float)));
+    CK(cudaMalloc(&d_qkv, (size_t)(nH + 2 * nKV) * D * sizeof(float)));
+    CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    CK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
+    CK(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
+    CK(cudaMalloc(&d_kc, kv_slots * D * sizeof(float)));
+    CK(cudaMalloc(&d_vc, kv_slots * D * sizeof(float)));
+    CK(cudaMalloc(&d_kci, kv_slots * D));
+    CK(cudaMalloc(&d_vci, kv_slots * D));
+    CK(cudaMalloc(&d_kcs, kv_slots * sizeof(float)));
+    CK(cudaMalloc(&d_vcs, kv_slots * sizeof(float)));
+    CK(cudaMemcpy(d_qn, h_qn.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_kn, h_kn.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+
+    struct RopeCase { const char* name; int rotary_pairs; float theta; int start_pos; int ring_size; };
+    const RopeCase cases[] = {
+        {"ZeroTail rot=32 th=1e6 lin", 32, 1000000.0f, 137, 0},
+        {"FullRoPE rot=64 th=1e4 rng", 64,   10000.0f, 505, 512},
+    };
+
+    int local_fails = 0;
+    for (const RopeCase& tc : cases) {
+        const int kv_stride = (tc.ring_size > 0) ? tc.ring_size : max_seq;
+
+        // ---- Decode test (single token at start_pos) ----
+        std::vector<float> h_qkv((size_t)(nH + 2 * nKV) * D);
+        std::memcpy(h_qkv.data(), h_q.data(), (size_t)nH * D * sizeof(float));
+        std::memcpy(h_qkv.data() + (size_t)nH * D, h_k.data(), (size_t)nKV * D * sizeof(float));
+        std::memcpy(h_qkv.data() + (size_t)(nH + nKV) * D, h_v.data(), (size_t)nKV * D * sizeof(float));
+        CK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_kc, 0, kv_slots * D * sizeof(float)));
+        CK(cudaMemset(d_vc, 0, kv_slots * D * sizeof(float)));
+
+        CK(mxw_cuda::rope_table(tc.start_pos, tc.theta, D, d_cs, 0, tc.rotary_pairs));
+        CK(mxw_cuda::qknorm_rope_kv(d_qkv, d_qn, d_kn, d_cs, d_kc, d_vc,
+                                    tc.start_pos, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> g_cs(D), g_qkv(h_qkv.size()), g_kc(kv_slots * D), g_vc(kv_slots * D);
+        CK(cudaMemcpy(g_cs.data(), d_cs, D * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_qkv.data(), d_qkv, g_qkv.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_kc.data(), d_kc, g_kc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_vc.data(), d_vc, g_vc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Verify rope_table tail is exact cos=1, sin=0 for j >= rotary_pairs
+        double tail_cs_err = 0.0;
+        for (int j = tc.rotary_pairs; j < D2; ++j) {
+            tail_cs_err = std::max(tail_cs_err, std::fabs((double)g_cs[j] - 1.0));
+            tail_cs_err = std::max(tail_cs_err, std::fabs((double)g_cs[D2 + j] - 0.0));
+        }
+
+        double max_q_err = 0.0, max_k_err = 0.0, max_v_err = 0.0, max_unrot_err = 0.0;
+        const int dec_slot = (tc.ring_size > 0) ? (tc.start_pos % tc.ring_size) : tc.start_pos;
+        for (int h = 0; h < nH; ++h) {
+            std::vector<float> normed, rot;
+            cpu_qk_rope(h_q.data() + (size_t)h * D, h_qn.data(), tc.start_pos, tc.theta, tc.rotary_pairs, normed, rot);
+            for (int d = 0; d < D; ++d) {
+                const double e = std::fabs((double)g_qkv[(size_t)h * D + d] - (double)rot[d]);
+                max_q_err = std::max(max_q_err, e);
+            }
+            for (int j = tc.rotary_pairs; j < D2; ++j) {
+                max_unrot_err = std::max(max_unrot_err, std::fabs((double)g_qkv[(size_t)h * D + j] - (double)normed[j]));
+                max_unrot_err = std::max(max_unrot_err, std::fabs((double)g_qkv[(size_t)h * D + j + D2] - (double)normed[j + D2]));
+            }
+        }
+        for (int h = 0; h < nKV; ++h) {
+            std::vector<float> normed, rot;
+            cpu_qk_rope(h_k.data() + (size_t)h * D, h_kn.data(), tc.start_pos, tc.theta, tc.rotary_pairs, normed, rot);
+            const size_t base = ((size_t)h * kv_stride + dec_slot) * D;
+            for (int d = 0; d < D; ++d) {
+                max_k_err = std::max(max_k_err, std::fabs((double)g_kc[base + d] - (double)rot[d]));
+                max_v_err = std::max(max_v_err, std::fabs((double)g_vc[base + d] - (double)h_v[(size_t)h * D + d]));
+            }
+            for (int j = tc.rotary_pairs; j < D2; ++j) {
+                max_unrot_err = std::max(max_unrot_err, std::fabs((double)g_kc[base + j] - (double)normed[j]));
+                max_unrot_err = std::max(max_unrot_err, std::fabs((double)g_kc[base + j + D2] - (double)normed[j + D2]));
+            }
+        }
+        const bool ok_dec = (max_q_err < 1e-5) && (max_k_err < 1e-5) && (max_v_err < 1e-6) &&
+                            (max_unrot_err < 1e-5) && (tail_cs_err == 0.0);
+        printf("  %-26s DEC | q=%.2e k=%.2e v=%.2e tail=%.2e cs=%.1e | %s\n",
+               tc.name, max_q_err, max_k_err, max_v_err, max_unrot_err, tail_cs_err, ok_dec ? "OK" : "FAIL");
+        if (!ok_dec) ++local_fails;
+
+        // ---- Batched Prefill test (C tokens, FP32 + INT8 KV) ----
+        CK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_kc, 0, kv_slots * D * sizeof(float)));
+        CK(cudaMemset(d_vc, 0, kv_slots * D * sizeof(float)));
+
+        CK(mxw_cuda::rope_table_batched(tc.start_pos, C, tc.theta, D, d_cs, 0, tc.rotary_pairs));
+        CK(mxw_cuda::qknorm_rope_kv_batched(d_q, d_k, d_v, d_qn, d_kn, d_cs, d_kc, d_vc,
+                                            tc.start_pos, C, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> g_q(h_q.size());
+        CK(cudaMemcpy(g_q.data(), d_q, g_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_kc.data(), d_kc, g_kc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_vc.data(), d_vc, g_vc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        double pq_err = 0.0, pk_err = 0.0, pv_err = 0.0, punrot_err = 0.0;
+        for (int c = 0; c < C; ++c) {
+            const int pos = tc.start_pos + c;
+            const int slot = (tc.ring_size > 0) ? (pos % tc.ring_size) : pos;
+            for (int h = 0; h < nH; ++h) {
+                std::vector<float> normed, rot;
+                cpu_qk_rope(h_q.data() + ((size_t)c * nH + h) * D, h_qn.data(), pos, tc.theta, tc.rotary_pairs, normed, rot);
+                const float* gqh = g_q.data() + ((size_t)c * nH + h) * D;
+                for (int d = 0; d < D; ++d) pq_err = std::max(pq_err, std::fabs((double)gqh[d] - (double)rot[d]));
+                for (int j = tc.rotary_pairs; j < D2; ++j) {
+                    punrot_err = std::max(punrot_err, std::fabs((double)gqh[j] - (double)normed[j]));
+                    punrot_err = std::max(punrot_err, std::fabs((double)gqh[j + D2] - (double)normed[j + D2]));
+                }
+            }
+            for (int h = 0; h < nKV; ++h) {
+                std::vector<float> normed, rot;
+                cpu_qk_rope(h_k.data() + ((size_t)c * nKV + h) * D, h_kn.data(), pos, tc.theta, tc.rotary_pairs, normed, rot);
+                const size_t base = ((size_t)h * kv_stride + slot) * D;
+                const float* hvh = h_v.data() + ((size_t)c * nKV + h) * D;
+                for (int d = 0; d < D; ++d) {
+                    pk_err = std::max(pk_err, std::fabs((double)g_kc[base + d] - (double)rot[d]));
+                    pv_err = std::max(pv_err, std::fabs((double)g_vc[base + d] - (double)hvh[d]));
+                }
+                for (int j = tc.rotary_pairs; j < D2; ++j) {
+                    punrot_err = std::max(punrot_err, std::fabs((double)g_kc[base + j] - (double)normed[j]));
+                    punrot_err = std::max(punrot_err, std::fabs((double)g_kc[base + j + D2] - (double)normed[j + D2]));
+                }
+            }
+        }
+        // Also check INT8 batched KV write against FP32 KV dequantization tolerance
+        CK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(mxw_cuda::qknorm_rope_kv_batched_i8(d_q, d_k, d_v, d_qn, d_kn, d_cs, d_kci, d_kcs, d_vci, d_vcs,
+                                               tc.start_pos, C, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> g_kci(kv_slots * D), g_vci(kv_slots * D);
+        std::vector<float> g_kcs(kv_slots), g_vcs(kv_slots);
+        CK(cudaMemcpy(g_kci.data(), d_kci, g_kci.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_vci.data(), d_vci, g_vci.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_kcs.data(), d_kcs, g_kcs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g_vcs.data(), d_vcs, g_vcs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double i8_deq_err = 0.0;
+        for (int c = 0; c < C; ++c) {
+            const int slot = (tc.ring_size > 0) ? ((tc.start_pos + c) % tc.ring_size) : (tc.start_pos + c);
+            for (int h = 0; h < nKV; ++h) {
+                const size_t sidx = (size_t)h * kv_stride + slot;
+                const float ks = g_kcs[sidx], vs = g_vcs[sidx];
+                const float bound_k = ks * 0.5f + 1e-5f;
+                const float bound_v = vs * 0.5f + 1e-5f;
+                for (int d = 0; d < D; ++d) {
+                    const double dk = std::fabs((double)g_kci[sidx * D + d] * ks - (double)g_kc[sidx * D + d]);
+                    const double dv = std::fabs((double)g_vci[sidx * D + d] * vs - (double)g_vc[sidx * D + d]);
+                    if (dk > bound_k) i8_deq_err = std::max(i8_deq_err, dk);
+                    if (dv > bound_v) i8_deq_err = std::max(i8_deq_err, dv);
+                }
+            }
+        }
+        const bool ok_pre = (pq_err < 1e-5) && (pk_err < 1e-5) && (pv_err < 1e-6) &&
+                            (punrot_err < 1e-5) && (i8_deq_err == 0.0);
+        printf("  %-26s PRE | q=%.2e k=%.2e v=%.2e tail=%.2e i8=%.1e | %s\n",
+               tc.name, pq_err, pk_err, pv_err, punrot_err, i8_deq_err, ok_pre ? "OK" : "FAIL");
+        if (!ok_pre) ++local_fails;
+    }
+
+    cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_cs);
+    cudaFree(d_qkv); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
+    cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_kci); cudaFree(d_vci); cudaFree(d_kcs); cudaFree(d_vcs);
+    return local_fails;
+}
+
+// 4. GQA 16:4 + Sliding-Window-Attention (W=256, R=512) Decode & Prefill (FP32 & INT8 KV),
+//    including wraparound pos=0..620 and Chunked Prefill C=128 at start_pos=250 & start_pos=450.
+static int run_lfm3_gqa4_swa_attention_tests() {
+    printf("\n=== Phase 2A.4: GQA 16:4 + SWA (W=256, R=512) Attention (FP32 & INT8 KV) ===\n");
+    const int nH = 16, nKV = 4, D = 128, G = nH / nKV;
+    const int W = 256, R = 512;
+    const int total_pos = 620;  // covers pos=0..400 AND wraparound past R=512!
+
+    // Ground-truth logical KV history [nKV][total_pos][D] (both FP32 and INT8 quantized)
+    const size_t hist_slots = (size_t)nKV * total_pos;
+    std::vector<float> hk_hist(hist_slots * D), hv_hist(hist_slots * D);
+    std::vector<int8_t> hki_hist(hist_slots * D), hvi_hist(hist_slots * D);
+    std::vector<float> hks_hist(hist_slots), hvs_hist(hist_slots);
+    for (size_t s = 0; s < hist_slots; ++s) {
+        float kmax = 0.f, vmax = 0.f;
+        for (int d = 0; d < D; ++d) {
+            const float kv = rndf() * 1.5f;
+            const float vv = rndf() * 1.5f;
+            hk_hist[s * D + d] = kv;
+            hv_hist[s * D + d] = vv;
+            kmax = std::max(kmax, std::fabs(kv));
+            vmax = std::max(vmax, std::fabs(vv));
+        }
+        const float ks = kmax / 127.0f, vs = vmax / 127.0f;
+        hks_hist[s] = ks; hvs_hist[s] = vs;
+        const float iks = (ks > 1e-30f) ? (1.0f / ks) : 0.f;
+        const float ivs = (vs > 1e-30f) ? (1.0f / vs) : 0.f;
+        for (int d = 0; d < D; ++d) {
+            hki_hist[s * D + d] = (int8_t)std::max(-127, std::min(127, (int)std::lrint(hk_hist[s * D + d] * iks)));
+            hvi_hist[s * D + d] = (int8_t)std::max(-127, std::min(127, (int)std::lrint(hv_hist[s * D + d] * ivs)));
+        }
+    }
+
+    // Exact CPU SWA reference reading from logical ground-truth history [max(0, q_pos-W+1) .. q_pos]
+    auto cpu_swa_attn = [&](const float* q_row, int q_pos, int win, bool use_i8, std::vector<double>& out) {
+        out.assign((size_t)nH * D, 0.0);
+        const int k_start = (win > 0 && q_pos >= win) ? (q_pos - win + 1) : 0;
+        const double inv_sqrt_d = 1.0 / std::sqrt((double)D);
+        std::vector<double> scores((size_t)(q_pos - k_start + 1));
+        for (int h = 0; h < nH; ++h) {
+            const int kvh = h / G;
+            const float* qh = q_row + (size_t)h * D;
+            double m = -1e300;
+            for (int t = k_start; t <= q_pos; ++t) {
+                const size_t sidx = (size_t)kvh * total_pos + t;
+                double dot = 0.0;
+                if (use_i8) {
+                    const double ks = (double)hks_hist[sidx];
+                    const int8_t* kh = &hki_hist[sidx * D];
+                    for (int d = 0; d < D; ++d) dot += (double)qh[d] * (double)kh[d];
+                    dot *= ks * inv_sqrt_d;
+                } else {
+                    const float* kh = &hk_hist[sidx * D];
+                    for (int d = 0; d < D; ++d) dot += (double)qh[d] * (double)kh[d];
+                    dot *= inv_sqrt_d;
+                }
+                scores[(size_t)(t - k_start)] = dot;
+                if (dot > m) m = dot;
+            }
+            double l = 0.0;
+            for (double& s : scores) { s = std::exp(s - m); l += s; }
+            for (int t = k_start; t <= q_pos; ++t) {
+                const double p = scores[(size_t)(t - k_start)] / l;
+                const size_t sidx = (size_t)kvh * total_pos + t;
+                if (use_i8) {
+                    const double ps = p * (double)hvs_hist[sidx];
+                    const int8_t* vh = &hvi_hist[sidx * D];
+                    for (int d = 0; d < D; ++d) out[(size_t)h * D + d] += ps * (double)vh[d];
+                } else {
+                    const float* vh = &hv_hist[sidx * D];
+                    for (int d = 0; d < D; ++d) out[(size_t)h * D + d] += p * (double)vh[d];
+                }
+            }
+        }
+    };
+
+    const size_t ring_slots = (size_t)nKV * R;
+    const size_t part_n = (size_t)nH * mxw_cuda::kAttnMaxSplits;
+    float *d_kc = nullptr, *d_vc = nullptr, *d_kcs = nullptr, *d_vcs = nullptr;
+    int8_t *d_kci = nullptr, *d_vci = nullptr;
+    float *d_q = nullptr, *d_out_dec = nullptr, *d_out_pre = nullptr;
+    float *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr;
+    CK(cudaMalloc(&d_kc, ring_slots * D * sizeof(float)));
+    CK(cudaMalloc(&d_vc, ring_slots * D * sizeof(float)));
+    CK(cudaMalloc(&d_kci, ring_slots * D));
+    CK(cudaMalloc(&d_vci, ring_slots * D));
+    CK(cudaMalloc(&d_kcs, ring_slots * sizeof(float)));
+    CK(cudaMalloc(&d_vcs, ring_slots * sizeof(float)));
+    CK(cudaMalloc(&d_q, (size_t)128 * nH * D * sizeof(float)));
+    CK(cudaMalloc(&d_out_dec, (size_t)nH * D * sizeof(float)));
+    CK(cudaMalloc(&d_out_pre, (size_t)128 * nH * D * sizeof(float)));
+    CK(cudaMalloc(&d_po, part_n * D * sizeof(float)));
+    CK(cudaMalloc(&d_pm, part_n * sizeof(float)));
+    CK(cudaMalloc(&d_pl, part_n * sizeof(float)));
+
+    std::vector<float> ring_k(ring_slots * D, 0.f), ring_v(ring_slots * D, 0.f);
+    std::vector<int8_t> ring_ki(ring_slots * D, 0), ring_vi(ring_slots * D, 0);
+    std::vector<float> ring_ks(ring_slots, 0.f), ring_vs(ring_slots, 0.f);
+
+    auto write_pos_to_ring = [&](int pos) {
+        const int slot = pos & (R - 1);
+        for (int h = 0; h < nKV; ++h) {
+            const size_t src = (size_t)h * total_pos + pos;
+            const size_t dst = (size_t)h * R + slot;
+            std::memcpy(&ring_k[dst * D], &hk_hist[src * D], D * sizeof(float));
+            std::memcpy(&ring_v[dst * D], &hv_hist[src * D], D * sizeof(float));
+            std::memcpy(&ring_ki[dst * D], &hki_hist[src * D], D);
+            std::memcpy(&ring_vi[dst * D], &hvi_hist[src * D], D);
+            ring_ks[dst] = hks_hist[src];
+            ring_vs[dst] = hvs_hist[src];
+        }
+    };
+    auto upload_ring = [&]() {
+        CK(cudaMemcpy(d_kc, ring_k.data(), ring_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vc, ring_v.data(), ring_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_kci, ring_ki.data(), ring_ki.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vci, ring_vi.data(), ring_vi.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_kcs, ring_ks.data(), ring_ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vcs, ring_vs.data(), ring_vs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    };
+
+    int local_fails = 0;
+
+    // 4a. Sequential Decode walk across pos = 0..619 (checks pos=0..400 + wraparound > 512)
+    const int dec_checks[] = {0, 127, 255, 256, 300, 400, 511, 512, 600, 619};
+    int next_chk = 0;
+    std::vector<float> h_q1((size_t)nH * D), g_dec((size_t)nH * D);
+    double dec_f32_max = 0.0, dec_i8_max = 0.0;
+    for (int pos = 0; pos < total_pos; ++pos) {
+        write_pos_to_ring(pos);
+        if (next_chk < (int)(sizeof(dec_checks) / sizeof(dec_checks[0])) && pos == dec_checks[next_chk]) {
+            ++next_chk;
+            upload_ring();
+            for (auto& v : h_q1) v = rndf();
+            CK(cudaMemcpy(d_q, h_q1.data(), h_q1.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            // FP32 decode
+            std::vector<double> ref_f32, ref_i8;
+            cpu_swa_attn(h_q1.data(), pos, W, false, ref_f32);
+            CK(mxw_cuda::attention_decode(d_q, d_kc, d_vc, d_out_dec, d_po, d_pm, d_pl,
+                                          pos + 1, total_pos, nH, nKV, 0, W, R));
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(g_dec.data(), d_out_dec, g_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < g_dec.size(); ++i)
+                dec_f32_max = std::max(dec_f32_max, std::fabs((double)g_dec[i] - ref_f32[i]));
+
+            // INT8 decode
+            cpu_swa_attn(h_q1.data(), pos, W, true, ref_i8);
+            CK(mxw_cuda::attention_decode_i8(d_q, d_kci, d_kcs, d_vci, d_vcs, d_out_dec, d_po, d_pm, d_pl,
+                                             pos + 1, total_pos, nH, nKV, 0, W, R));
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(g_dec.data(), d_out_dec, g_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < g_dec.size(); ++i)
+                dec_i8_max = std::max(dec_i8_max, std::fabs((double)g_dec[i] - ref_i8[i]));
+        }
+    }
+    const bool ok_dec_walk = (dec_f32_max < 1e-5) && (dec_i8_max < 1e-5);
+    printf("  SWA decode pos=0..619 (wrap>512) | f32_vs_cpu=%.3e i8_vs_cpu=%.3e | %s\n",
+           dec_f32_max, dec_i8_max, ok_dec_walk ? "OK" : "FAIL");
+    if (!ok_dec_walk) ++local_fails;
+
+    // 4b. Chunked Prefill C=128 at start_pos=250 (no overwrite!) AND start_pos=450 (wraps 511->0..65!)
+    struct ChunkCase { const char* name; int start_pos; int C; };
+    const ChunkCase ccases[] = {
+        {"Chunked C=128 @ pos=250", 250, 128},
+        {"Chunked C=128 @ pos=450", 450, 128},
+    };
+    for (const ChunkCase& cc : ccases) {
+        std::fill(ring_k.begin(), ring_k.end(), 0.f);
+        std::fill(ring_v.begin(), ring_v.end(), 0.f);
+        std::fill(ring_ki.begin(), ring_ki.end(), (int8_t)0);
+        std::fill(ring_vi.begin(), ring_vi.end(), (int8_t)0);
+        std::fill(ring_ks.begin(), ring_ks.end(), 0.f);
+        std::fill(ring_vs.begin(), ring_vs.end(), 0.f);
+
+        // Populate prefix [0 .. start_pos-1] AND THEN write entire chunk [start_pos .. start_pos+C-1]
+        // BEFORE running attention_prefill -> proves R=512 never overwrites needed keys in [start_pos-255..start_pos]!
+        for (int pos = 0; pos < cc.start_pos + cc.C; ++pos) write_pos_to_ring(pos);
+        upload_ring();
+
+        std::vector<float> h_qc((size_t)cc.C * nH * D);
+        for (auto& v : h_qc) v = rndf();
+        CK(cudaMemcpy(d_q, h_qc.data(), h_qc.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        CK(cudaMemset(d_out_pre, 0xFF, h_qc.size() * sizeof(float)));
+        CK(mxw_cuda::attention_prefill(d_q, d_kc, d_vc, d_out_pre,
+                                       cc.start_pos, cc.C, total_pos, nH, nKV, 0, W, R));
+        CK(cudaDeviceSynchronize());
+        std::vector<float> g_pre_f32(h_qc.size());
+        CK(cudaMemcpy(g_pre_f32.data(), d_out_pre, g_pre_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        CK(cudaMemset(d_out_pre, 0xFF, h_qc.size() * sizeof(float)));
+        CK(mxw_cuda::attention_prefill_i8(d_q, d_kci, d_kcs, d_vci, d_vcs, d_out_pre,
+                                          cc.start_pos, cc.C, total_pos, nH, nKV, 0, W, R));
+        CK(cudaDeviceSynchronize());
+        std::vector<float> g_pre_i8(h_qc.size());
+        CK(cudaMemcpy(g_pre_i8.data(), d_out_pre, g_pre_i8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const int check_cs[] = {0, 1, 5, 6, 63, 64, 126, 127};
+        double f32_cpu = 0.0, i8_cpu = 0.0, f32_eq = 0.0, i8_eq = 0.0;
+        for (int c : check_cs) {
+            const int q_pos = cc.start_pos + c;
+            const float* qc = h_qc.data() + (size_t)c * nH * D;
+            const float* pf32 = g_pre_f32.data() + (size_t)c * nH * D;
+            const float* pi8  = g_pre_i8.data()  + (size_t)c * nH * D;
+
+            std::vector<double> ref_f32, ref_i8;
+            cpu_swa_attn(qc, q_pos, W, false, ref_f32);
+            cpu_swa_attn(qc, q_pos, W, true,  ref_i8);
+
+            // Decode on the exact same ring buffer at len = q_pos + 1
+            CK(mxw_cuda::attention_decode(d_q + (size_t)c * nH * D, d_kc, d_vc, d_out_dec, d_po, d_pm, d_pl,
+                                          q_pos + 1, total_pos, nH, nKV, 0, W, R));
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(g_dec.data(), d_out_dec, g_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < g_dec.size(); ++i) {
+                f32_cpu = std::max(f32_cpu, std::fabs((double)pf32[i] - ref_f32[i]));
+                f32_eq  = std::max(f32_eq,  std::fabs((double)pf32[i] - (double)g_dec[i]));
+            }
+
+            CK(mxw_cuda::attention_decode_i8(d_q + (size_t)c * nH * D, d_kci, d_kcs, d_vci, d_vcs, d_out_dec,
+                                             d_po, d_pm, d_pl, q_pos + 1, total_pos, nH, nKV, 0, W, R));
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(g_dec.data(), d_out_dec, g_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < g_dec.size(); ++i) {
+                i8_cpu = std::max(i8_cpu, std::fabs((double)pi8[i] - ref_i8[i]));
+                i8_eq  = std::max(i8_eq,  std::fabs((double)pi8[i] - (double)g_dec[i]));
+            }
+        }
+        const bool ok_cc = (f32_cpu < 1e-4) && (i8_cpu < 1e-4) && (f32_eq < 1e-4) && (i8_eq < 1e-4);
+        printf("  %-26s     | f32(cpu=%.2e eq=%.2e) i8(cpu=%.2e eq=%.2e) | %s\n",
+               cc.name, f32_cpu, f32_eq, i8_cpu, i8_eq, ok_cc ? "OK" : "FAIL");
+        if (!ok_cc) ++local_fails;
+    }
+
+    // 4c. Guard check: sliding_window + C - 1 > kv_ring_size must return cudaErrorInvalidValue
+    const cudaError_t guard_e = mxw_cuda::attention_prefill(d_q, d_kc, d_vc, d_out_pre,
+                                                            250, 128, total_pos, nH, nKV, 0, 256, 256);
+    const bool ok_guard = (guard_e == cudaErrorInvalidValue);
+    printf("  %-26s     | err=%d (exp %d) | %s\n", "SWA overwrite guard R=256",
+           (int)guard_e, (int)cudaErrorInvalidValue, ok_guard ? "OK" : "FAIL");
+    if (!ok_guard) ++local_fails;
+
+    // 4d. Full Attention GQA 16:4 Split-K (len=500, sliding_window=0, kv_ring_size=0)
+    {
+        const int full_len = 500;
+        const size_t full_slots = (size_t)nKV * full_len;
+        float *dkf = nullptr, *dvf = nullptr;
+        CK(cudaMalloc(&dkf, full_slots * D * sizeof(float)));
+        CK(cudaMalloc(&dvf, full_slots * D * sizeof(float)));
+        std::vector<float> fk(full_slots * D), fv(full_slots * D);
+        for (int h = 0; h < nKV; ++h) {
+            std::memcpy(&fk[(size_t)h * full_len * D], &hk_hist[(size_t)h * total_pos * D], (size_t)full_len * D * sizeof(float));
+            std::memcpy(&fv[(size_t)h * full_len * D], &hv_hist[(size_t)h * total_pos * D], (size_t)full_len * D * sizeof(float));
+        }
+        CK(cudaMemcpy(dkf, fk.data(), fk.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dvf, fv.data(), fv.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (auto& v : h_q1) v = rndf();
+        CK(cudaMemcpy(d_q, h_q1.data(), h_q1.size() * sizeof(float), cudaMemcpyHostToDevice));
+        std::vector<double> ref_full;
+        cpu_swa_attn(h_q1.data(), full_len - 1, 0, false, ref_full);
+        CK(mxw_cuda::attention_decode(d_q, dkf, dvf, d_out_dec, d_po, d_pm, d_pl,
+                                      full_len, full_len, nH, nKV, 0, 0, 0));
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(g_dec.data(), d_out_dec, g_dec.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double full_err = 0.0;
+        for (size_t i = 0; i < g_dec.size(); ++i)
+            full_err = std::max(full_err, std::fabs((double)g_dec[i] - ref_full[i]));
+        const bool ok_full = (full_err < 1e-5);
+        printf("  %-26s     | full_splitk_err=%.3e | %s\n", "Full GQA 16:4 len=500",
+               full_err, ok_full ? "OK" : "FAIL");
+        if (!ok_full) ++local_fails;
+        cudaFree(dkf); cudaFree(dvf);
+    }
+
+    cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_kci); cudaFree(d_vci); cudaFree(d_kcs); cudaFree(d_vcs);
+    cudaFree(d_q); cudaFree(d_out_dec); cudaFree(d_out_pre);
+    cudaFree(d_po); cudaFree(d_pm); cudaFree(d_pl);
+    return local_fails;
+}
+
+// 5. Per-Head Sigmoid Attention Output Gate: attn_gate_mul_decode & attn_gate_mul_prefill
+static int run_lfm3_attn_gate_mul_tests() {
+    printf("\n=== Phase 2A.5: attn_gate_mul (T=1, T=37, T=128; nH=16, head_dim=128, H=2048) ===\n");
+    const int nH = 16, head_dim = 128, H = 2048;
+    const int maxT = 128;
+    std::vector<float> h_gp((size_t)nH * H), h_xn((size_t)maxT * H), h_ao0((size_t)maxT * nH * head_dim);
+    for (auto& v : h_gp)  v = rndf() * 0.1f;
+    for (auto& v : h_xn)  v = rndf();
+    for (auto& v : h_ao0) v = rndf() * 2.0f;
+
+    float *d_gp = nullptr, *d_xn = nullptr, *d_ao = nullptr;
+    CK(cudaMalloc(&d_gp, h_gp.size() * sizeof(float)));
+    CK(cudaMalloc(&d_xn, h_xn.size() * sizeof(float)));
+    CK(cudaMalloc(&d_ao, h_ao0.size() * sizeof(float)));
+    CK(cudaMemcpy(d_gp, h_gp.data(), h_gp.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_xn, h_xn.data(), h_xn.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    int local_fails = 0;
+    struct GateCase { const char* name; int T; bool use_decode; };
+    const GateCase cases[] = {
+        {"decode  T=1",   1, true},
+        {"prefill T=37", 37, false},
+        {"prefill T=128", 128, false},
+    };
+    for (const GateCase& tc : cases) {
+        const size_t n_ao = (size_t)tc.T * nH * head_dim;
+        std::vector<double> ref(n_ao);
+        for (int t = 0; t < tc.T; ++t) {
+            const float* xt = h_xn.data() + (size_t)t * H;
+            for (int h = 0; h < nH; ++h) {
+                const float* wh = h_gp.data() + (size_t)h * H;
+                double dot = 0.0;
+                for (int i = 0; i < H; ++i) dot += (double)wh[i] * (double)xt[i];
+                const double g = 1.0 / (1.0 + std::exp(-dot));
+                const size_t base = ((size_t)t * nH + h) * head_dim;
+                for (int d = 0; d < head_dim; ++d) ref[base + d] = (double)h_ao0[base + d] * g;
+            }
+        }
+        CK(cudaMemcpy(d_ao, h_ao0.data(), n_ao * sizeof(float), cudaMemcpyHostToDevice));
+        if (tc.use_decode) {
+            CK(mxw_cuda::attn_gate_mul_decode(d_gp, d_xn, d_ao, nH, head_dim, H, 0));
+        } else {
+            CK(mxw_cuda::attn_gate_mul_prefill(d_gp, d_xn, d_ao, tc.T, nH, head_dim, H, 0));
+        }
+        CK(cudaDeviceSynchronize());
+        std::vector<float> got(n_ao);
+        CK(cudaMemcpy(got.data(), d_ao, n_ao * sizeof(float), cudaMemcpyDeviceToHost));
+        double max_abs = 0.0;
+        for (size_t i = 0; i < n_ao; ++i) max_abs = std::max(max_abs, std::fabs((double)got[i] - ref[i]));
+        const bool ok = (max_abs < 1e-5);
+        printf("  %-16s | max_abs=%.3e | %s\n", tc.name, max_abs, ok ? "OK" : "FAIL");
+        if (!ok) ++local_fails;
+    }
+
+    cudaFree(d_gp); cudaFree(d_xn); cudaFree(d_ao);
+    return local_fails;
+}
+
 int main(int argc, char** argv) {
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
     printf("Device: %s sm_%d%d, %d SMM, %.0f MiB\n", p.name, p.major, p.minor, p.multiProcessorCount, p.totalGlobalMem / 1048576.0);
@@ -552,6 +1271,14 @@ int main(int argc, char** argv) {
     fails += run_attention_i8_equivalence();
     fails += run_penalty_tests();
     fails += run_sampler_tests();
+
+    printf("\n=== Phase 2A: LFM3 Kernel Attributes (sm_50 regs / spill) ===\n");
+    mxw_cuda::lfm3_print_attrs();
+    fails += run_lfm3_short_conv_tests();
+    fails += run_lfm3_rmsnorm_add_residual_tests();
+    fails += run_lfm3_qk_norm_rope_tests();
+    fails += run_lfm3_gqa4_swa_attention_tests();
+    fails += run_lfm3_attn_gate_mul_tests();
 
     printf("\nTolerance: max|d| / max(1, max|ref|) < 1e-4 ; gate >= %.1f GB/s (%.0f%% of %.1f)\n", GATE_GBS, 100 * GATE_GBS / BASELINE_GBS, BASELINE_GBS);
     printf("RESULT: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
