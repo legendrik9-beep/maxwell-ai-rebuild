@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * Maxwell-LLM (.mxw) Binary Format Specification v1
+ * Maxwell-LLM (.mxw) Binary Format Specification v1 / v2 (Hybrid)
  * Little-endian, 256-byte-aligned tensors, mmap- and cudaMemcpy-friendly.
  * Optimized for NVIDIA Maxwell 1.0 (GM107 / sm_50): 32-bit coalesced loads,
  * FP32 scales and accumulators (no FP16 math, no dp4a).
@@ -16,15 +16,29 @@ extern "C" {
 
 #define MXW_MAGIC               0x3157584Du /* "MXW1" little-endian */
 #define MXW_FORMAT_VERSION      1u
+#define MXW_FORMAT_VERSION_V2   2u
 #define MXW_ALIGNMENT           256u
 #define MXW_Q4_BLOCK_SIZE       32u
 #define MXW_Q4_WORDS_PER_BLOCK  4u          /* 32 * 4 bits = 128 bits = 4 x uint32_t */
 #define MXW_ARCH_QWEN3          1u
+#define MXW_ARCH_LFM3           2u
+#define MXW_MAX_LAYERS          64u
 
 /* Header feature flags */
 #define MXW_FLAG_TIE_WORD_EMBEDDINGS (1u << 0)
 #define MXW_FLAG_QK_NORM             (1u << 1)
 #define MXW_FLAG_ATTENTION_BIAS      (1u << 2)
+#define MXW_FLAG_SANDWICH_NORM       (1u << 3)
+#define MXW_FLAG_ATTN_GATE           (1u << 4)
+#define MXW_FLAG_CONV_BIAS           (1u << 5)
+#define MXW_FLAG_ZERO_TAIL_ROPE      (1u << 6)
+
+/* Per-layer operator types (stored in MxwHeader::layer_types[i]) */
+typedef enum MxwLayerType {
+    MXW_LAYER_FULL_ATTENTION    = 0,
+    MXW_LAYER_SLIDING_ATTENTION = 1,
+    MXW_LAYER_CONV              = 2
+} MxwLayerType;
 
 /* Tensor storage data types (stored as uint32_t) */
 typedef enum MxwDtype {
@@ -51,9 +65,18 @@ typedef enum MxwTensorRole {
     MXW_TENSOR_K_PROJ         = 21,
     MXW_TENSOR_V_PROJ         = 22,
     MXW_TENSOR_O_PROJ         = 23,
-    MXW_TENSOR_GATE_PROJ      = 24,
-    MXW_TENSOR_UP_PROJ        = 25,
-    MXW_TENSOR_DOWN_PROJ      = 26
+    MXW_TENSOR_GATE_PROJ         = 24,
+    MXW_TENSOR_UP_PROJ           = 25,
+    MXW_TENSOR_DOWN_PROJ         = 26,
+
+    /* v2 hybrid per-layer tensors (layer_idx = 0 .. num_hidden_layers - 1) */
+    MXW_TENSOR_POST_OPERATOR_NORM = 30,
+    MXW_TENSOR_POST_FFN_NORM      = 31,
+    MXW_TENSOR_ATTN_GATE_PROJ     = 32,
+    MXW_TENSOR_CONV_IN_PROJ       = 33,
+    MXW_TENSOR_CONV_WEIGHT        = 34,
+    MXW_TENSOR_CONV_OUT_PROJ      = 35,
+    MXW_TENSOR_CONV_BIAS          = 36
 } MxwTensorRole;
 
 /* Fixed-size 256-byte file header at offset 0 (little-endian). */
@@ -92,7 +115,16 @@ typedef struct MxwHeader {
     uint64_t data_offset;             /* Byte offset of tensor payload arena (256-byte aligned) */
     uint64_t total_file_size;         /* Exact file size in bytes */
 
-    uint8_t  reserved[136];           /* Zero-filled for future extensions */
+    /* v2 hybrid architecture extensions (bytes 120..255; zero-filled in v1) */
+    uint32_t sliding_window;                  /* Offset 120: SWA window size (0 in v1, 256 for LFM3) */
+    uint32_t conv_kernel;                     /* Offset 124: ShortConv kernel size (0 in v1, 7 for LFM3) */
+    float    rope_theta_local;                /* Offset 128: SWA RoPE theta (0.0f in v1, 10000.0f for LFM3) */
+    float    rope_theta_global;               /* Offset 132: Full-attn RoPE theta (0.0f -> rope_theta) */
+    float    partial_rotary_factor_global;    /* Offset 136: Full-attn rotary factor (0.0f -> 1.0f, 0.5f for LFM3) */
+    float    partial_rotary_factor_local;     /* Offset 140: SWA rotary factor (0.0f -> 1.0f) */
+    uint32_t reserved_flags;                  /* Offset 144: Reserved (0) */
+    uint8_t  layer_types[MXW_MAX_LAYERS];     /* Offset 148: MxwLayerType per layer (0 = FULL_ATTENTION) */
+    uint8_t  reserved_v2[44];                 /* Offset 212: Zero-filled padding to 256 bytes */
 } MxwHeader;
 
 /* Fixed-size 64-byte tensor descriptor (little-endian). */
@@ -114,9 +146,13 @@ typedef struct MxwTensorDesc {
 #ifdef __cplusplus
 static_assert(sizeof(MxwHeader) == 256, "MxwHeader must be exactly 256 bytes");
 static_assert(sizeof(MxwTensorDesc) == 64, "MxwTensorDesc must be exactly 64 bytes");
+static_assert(offsetof(MxwHeader, sliding_window) == 120, "sliding_window must be at offset 120");
+static_assert(offsetof(MxwHeader, layer_types) == 148, "layer_types must be at offset 148");
 #else
 _Static_assert(sizeof(MxwHeader) == 256, "MxwHeader must be exactly 256 bytes");
 _Static_assert(sizeof(MxwTensorDesc) == 64, "MxwTensorDesc must be exactly 64 bytes");
+_Static_assert(offsetof(MxwHeader, sliding_window) == 120, "sliding_window must be at offset 120");
+_Static_assert(offsetof(MxwHeader, layer_types) == 148, "layer_types must be at offset 148");
 #endif
 
 /* ============================================================================

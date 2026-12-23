@@ -1,5 +1,5 @@
-// Maxwell-LLM CUDA engine (Phase 5C: Chunked Prefill Q4_S GEMM + FP32/INT8 KV + Split-K GQA 2:1).
-// One cudaMalloc (DeviceArena) in load(); no allocation in forward_token()/prefill()/sample_next_token().
+// Maxwell-LLM CUDA engine (v2.0: Qwen3 + LFM3 Hybrid, Chunked Prefill Q4_S GEMM, FP32/INT8 KV, SWA Ring R=512, ShortConv, Snapshot).
+// One cudaMalloc (DeviceArena) in load(); no allocation in forward_token()/prefill()/sample_next_token()/snapshot().
 #define MXW_ENABLE_CUDA 1
 #include "engine.h"
 #include "arena.cuh"
@@ -15,12 +15,26 @@ namespace mxw {
 namespace {
 
 struct LayerW {
+    uint8_t layer_type = MXW_LAYER_FULL_ATTENTION;
+    int     kv_idx     = -1;       // index in full_kv_ (FULL) or swa_kv_ (SLIDING)
+    int     conv_idx   = -1;       // index in conv_state_ (CONV)
+
     const uint32_t* qs[7]  = {};   // q,k,v,o,gate,up,down
     const float*    sc[7]  = {};
-    const float*    in_norm = nullptr;
-    const float*    post_norm = nullptr;
-    const float*    q_norm = nullptr;
-    const float*    k_norm = nullptr;
+    const uint32_t* conv_in_qs  = nullptr;
+    const float*    conv_in_sc  = nullptr;
+    const uint32_t* conv_out_qs = nullptr;
+    const float*    conv_out_sc = nullptr;
+    const float*    conv_w      = nullptr;  // [H, 7] FP32
+    const float*    conv_bias   = nullptr;  // optional [H] FP32
+
+    const float*    in_norm            = nullptr;  // operator_norm / input_layernorm
+    const float*    post_norm          = nullptr;  // ffn_norm / post_attention_layernorm
+    const float*    post_operator_norm = nullptr;  // sandwich post_operator_norm
+    const float*    post_ffn_norm      = nullptr;  // sandwich post_ffn_norm
+    const float*    q_norm             = nullptr;
+    const float*    k_norm             = nullptr;
+    const float*    attn_gate_proj     = nullptr;  // [nH, H] FP32
 };
 enum { W_Q = 0, W_K, W_V, W_O, W_GATE, W_UP, W_DOWN };
 
@@ -62,9 +76,17 @@ public:
         }
         const uint64_t file_size = (uint64_t)fsize_off;
 
-        if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.version != MXW_FORMAT_VERSION ||
-            hdr_.arch_id != MXW_ARCH_QWEN3 || hdr_.header_size != sizeof(MxwHeader)) {
+        if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.header_size != sizeof(MxwHeader)) {
             set_err(err, "bad .mxw header"); return false;
+        }
+        is_lfm3_ = (hdr_.arch_id == MXW_ARCH_LFM3);
+        const bool is_qwen3 = (hdr_.arch_id == MXW_ARCH_QWEN3 || hdr_.arch_id == 0u);
+        if (is_qwen3) {
+            if (hdr_.version != MXW_FORMAT_VERSION) { set_err(err, "bad Qwen3 .mxw version"); return false; }
+        } else if (is_lfm3_) {
+            if (hdr_.version != MXW_FORMAT_VERSION_V2) { set_err(err, "bad LFM3 .mxw version"); return false; }
+        } else {
+            set_err(err, "unsupported .mxw arch_id"); return false;
         }
         if (hdr_.total_file_size != file_size) {
             set_err(err, "file size mismatch against header.total_file_size"); return false;
@@ -90,11 +112,27 @@ public:
         }
         L_ = (int)hdr_.num_hidden_layers; H_ = (int)hdr_.hidden_size; I_ = (int)hdr_.intermediate_size;
         nH_ = (int)hdr_.num_attention_heads; nKV_ = (int)hdr_.num_key_value_heads; D_ = (int)hdr_.head_dim;
-        V_ = (int)hdr_.vocab_size; eps_ = hdr_.rms_norm_eps; theta_ = hdr_.rope_theta;
+        V_ = (int)hdr_.vocab_size; eps_ = hdr_.rms_norm_eps;
         max_seq_ = (int)cfg.max_seq_len;
-        if (L_ <= 0 || H_ <= 0 || I_ <= 0 || nH_ <= 0 || nKV_ <= 0 || V_ <= 0 || max_seq_ <= 0 ||
-            max_seq_ > (int)hdr_.max_position_embeddings ||
+        use_sandwich_  = ((hdr_.flags & MXW_FLAG_SANDWICH_NORM) != 0);
+        has_attn_gate_ = ((hdr_.flags & MXW_FLAG_ATTN_GATE) != 0);
+        has_qk_norm_   = is_qwen3 || ((hdr_.flags & MXW_FLAG_QK_NORM) != 0);
+        has_conv_bias_ = ((hdr_.flags & MXW_FLAG_CONV_BIAS) != 0);
+        conv_k_        = (int)hdr_.conv_kernel;
+        conv_hist_     = (conv_k_ > 0) ? (conv_k_ - 1) : 0;
+        swa_window_    = (int)hdr_.sliding_window;
+        theta_global_  = (hdr_.rope_theta_global > 0.f) ? hdr_.rope_theta_global : hdr_.rope_theta;
+        theta_local_   = (hdr_.rope_theta_local > 0.f) ? hdr_.rope_theta_local : theta_global_;
+        const float fg = (hdr_.partial_rotary_factor_global > 0.f) ? hdr_.partial_rotary_factor_global : 1.0f;
+        const float fl = (hdr_.partial_rotary_factor_local > 0.f) ? hdr_.partial_rotary_factor_local : 1.0f;
+        rotary_pairs_global_ = (int)(fg * (float)D_) / 2;
+        rotary_pairs_local_  = (int)(fl * (float)D_) / 2;
+
+        if (L_ <= 0 || L_ > (int)MXW_MAX_LAYERS || H_ <= 0 || I_ <= 0 || nH_ <= 0 || nKV_ <= 0 || V_ <= 0 ||
+            max_seq_ <= 0 || max_seq_ > (int)hdr_.max_position_embeddings ||
             D_ != 128 || nH_ % nKV_ || H_ % 128 || I_ % 128 || (nH_ * D_) % 128 || (nKV_ * D_) % 2 ||
+            rotary_pairs_global_ < 0 || rotary_pairs_global_ > 64 ||
+            rotary_pairs_local_ < 0 || rotary_pairs_local_ > 64 ||
             mxw_cuda::gemv_smem_bytes(std::max({H_, I_, nH_ * D_})) > 48 * 1024) {
             set_err(err, "unsupported model shape / max_seq_len for CUDA engine"); return false;
         }
@@ -148,10 +186,15 @@ public:
             if (!validate_desc(d)) return false;
         }
 
-        // ---- map tensors ----
+        // ---- map tensors (v1 Qwen3 + v2 LFM3 hybrid) ----
+        // Slot indices per layer:
+        //  0..6:  q, k, v, o, gate, up, down
+        //  7..10: input_norm, post_attn_norm, q_norm, k_norm
+        // 11..17: post_operator_norm, post_ffn_norm, attn_gate_proj, conv_in_proj, conv_weight, conv_out_proj, conv_bias
+        constexpr int kNumSlots = 18;
         std::vector<LayerW> lw(L_);
         const MxwTensorDesc *embed = nullptr, *lm_head = nullptr, *fnorm = nullptr;
-        std::vector<std::vector<const MxwTensorDesc*>> lt(L_, std::vector<const MxwTensorDesc*>(11, nullptr));
+        std::vector<std::vector<const MxwTensorDesc*>> lt(L_, std::vector<const MxwTensorDesc*>(kNumSlots, nullptr));
         for (const auto& d : td) {
             if (d.layer_idx == -1) {
                 if (d.role == MXW_TENSOR_EMBED_TOKENS) {
@@ -171,12 +214,24 @@ public:
             if (d.layer_idx < 0 || d.layer_idx >= L_) { set_err(err, "layer index out of range"); return false; }
             int s = -1;
             switch (d.role) {
-                case MXW_TENSOR_Q_PROJ: s = 0; break;  case MXW_TENSOR_K_PROJ: s = 1; break;
-                case MXW_TENSOR_V_PROJ: s = 2; break;  case MXW_TENSOR_O_PROJ: s = 3; break;
-                case MXW_TENSOR_GATE_PROJ: s = 4; break; case MXW_TENSOR_UP_PROJ: s = 5; break;
-                case MXW_TENSOR_DOWN_PROJ: s = 6; break;
-                case MXW_TENSOR_INPUT_NORM: s = 7; break; case MXW_TENSOR_POST_ATTN_NORM: s = 8; break;
-                case MXW_TENSOR_Q_NORM: s = 9; break;   case MXW_TENSOR_K_NORM: s = 10; break;
+                case MXW_TENSOR_Q_PROJ:             s = 0; break;
+                case MXW_TENSOR_K_PROJ:             s = 1; break;
+                case MXW_TENSOR_V_PROJ:             s = 2; break;
+                case MXW_TENSOR_O_PROJ:             s = 3; break;
+                case MXW_TENSOR_GATE_PROJ:          s = 4; break;
+                case MXW_TENSOR_UP_PROJ:            s = 5; break;
+                case MXW_TENSOR_DOWN_PROJ:          s = 6; break;
+                case MXW_TENSOR_INPUT_NORM:         s = 7; break;
+                case MXW_TENSOR_POST_ATTN_NORM:     s = 8; break;
+                case MXW_TENSOR_Q_NORM:             s = 9; break;
+                case MXW_TENSOR_K_NORM:             s = 10; break;
+                case MXW_TENSOR_POST_OPERATOR_NORM: s = 11; break;
+                case MXW_TENSOR_POST_FFN_NORM:      s = 12; break;
+                case MXW_TENSOR_ATTN_GATE_PROJ:     s = 13; break;
+                case MXW_TENSOR_CONV_IN_PROJ:       s = 14; break;
+                case MXW_TENSOR_CONV_WEIGHT:        s = 15; break;
+                case MXW_TENSOR_CONV_OUT_PROJ:      s = 16; break;
+                case MXW_TENSOR_CONV_BIAS:          s = 17; break;
                 default: set_err(err, "unknown layer tensor role"); return false;
             }
             if (lt[d.layer_idx][s]) { set_err(err, "duplicate layer tensor"); return false; }
@@ -185,59 +240,134 @@ public:
         if (!lm_head) lm_head = embed;   // tied
         if (!embed || !fnorm || !lm_head) { set_err(err, "missing global tensors"); return false; }
 
-        auto check_shape = [&](const MxwTensorDesc* d, uint32_t exp_r, uint32_t exp_c, const char* name) -> bool {
+        auto check_req = [&](const MxwTensorDesc* d, uint32_t exp_r, uint32_t exp_c,
+                             uint32_t exp_dt, const char* name) -> bool {
+            if (!d) { set_err(err, std::string("missing tensor: ") + name); return false; }
             if (d->rows != exp_r || d->cols != exp_c) {
                 set_err(err, std::string("shape mismatch for tensor: ") + name); return false;
             }
+            if (d->dtype != exp_dt) {
+                set_err(err, std::string("dtype mismatch for tensor: ") + name); return false;
+            }
             return true;
         };
-        if (!check_shape(embed, (uint32_t)V_, (uint32_t)H_, "embed_tokens") ||
-            !check_shape(lm_head, (uint32_t)V_, (uint32_t)H_, "lm_head") ||
-            !check_shape(fnorm, 1u, (uint32_t)H_, "final_norm")) {
+        if (embed->rows != (uint32_t)V_ || embed->cols != (uint32_t)H_ ||
+            lm_head->rows != (uint32_t)V_ || lm_head->cols != (uint32_t)H_ ||
+            !check_req(fnorm, 1u, (uint32_t)H_, MXW_DTYPE_FP32, "final_norm")) {
+            if (!err || err->empty()) set_err(err, "global tensor shape/dtype mismatch");
             return false;
         }
-
-        const uint32_t exp_r[11] = {
-            (uint32_t)(nH_ * D_), (uint32_t)(nKV_ * D_), (uint32_t)(nKV_ * D_), (uint32_t)H_,
-            (uint32_t)I_, (uint32_t)I_, (uint32_t)H_,
-            1u, 1u, 1u, 1u
-        };
-        const uint32_t exp_c[11] = {
-            (uint32_t)H_, (uint32_t)H_, (uint32_t)H_, (uint32_t)(nH_ * D_),
-            (uint32_t)H_, (uint32_t)H_, (uint32_t)I_,
-            (uint32_t)H_, (uint32_t)H_, (uint32_t)D_, (uint32_t)D_
-        };
-        const char* slot_names[11] = {
-            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
-            "input_norm", "post_attn_norm", "q_norm", "k_norm"
-        };
-        for (int l = 0; l < L_; ++l)
-            for (int s = 0; s < 11; ++s) {
-                const MxwTensorDesc* d = lt[l][s];
-                if (!d) { set_err(err, "missing layer tensor"); return false; }
-                if (!check_shape(d, exp_r[s], exp_c[s], slot_names[s])) return false;
-                if (s < 7 && d->dtype != MXW_DTYPE_Q4_S) { set_err(err, "CUDA engine: layer linears must be Q4_S"); return false; }
-                if (s >= 7 && d->dtype != MXW_DTYPE_FP32) { set_err(err, "CUDA engine: norms must be FP32"); return false; }
-            }
         for (auto* d : {embed, lm_head})
-            if (d->dtype != MXW_DTYPE_Q4_S && d->dtype != MXW_DTYPE_Q8_S) { set_err(err, "embed/lm_head must be Q4_S or Q8_S"); return false; }
-        if (fnorm->dtype != MXW_DTYPE_FP32) { set_err(err, "final norm must be FP32"); return false; }
+            if (d->dtype != MXW_DTYPE_Q4_S && d->dtype != MXW_DTYPE_Q8_S) {
+                set_err(err, "embed/lm_head must be Q4_S or Q8_S"); return false;
+            }
         embed_dt_ = (int)embed->dtype; head_dt_ = (int)lm_head->dtype;
 
-        // ---- arena sizing: weights payload + KV (FP32 or INT8) + activations ----
+        num_full_attn_ = 0;
+        num_swa_attn_  = 0;
+        num_conv_      = 0;
+        for (int l = 0; l < L_; ++l) {
+            const uint8_t ltype = (hdr_.version == MXW_FORMAT_VERSION)
+                                      ? (uint8_t)MXW_LAYER_FULL_ATTENTION
+                                      : hdr_.layer_types[l];
+            if (ltype != MXW_LAYER_FULL_ATTENTION &&
+                ltype != MXW_LAYER_SLIDING_ATTENTION &&
+                ltype != MXW_LAYER_CONV) {
+                set_err(err, "invalid layer_type in header"); return false;
+            }
+            lw[l].layer_type = ltype;
+
+            // Common tensors (norms + FFN)
+            if (!check_req(lt[l][7], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "input_norm") ||
+                !check_req(lt[l][8], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "post_attn_norm") ||
+                !check_req(lt[l][4], (uint32_t)I_, (uint32_t)H_, MXW_DTYPE_Q4_S, "gate_proj") ||
+                !check_req(lt[l][5], (uint32_t)I_, (uint32_t)H_, MXW_DTYPE_Q4_S, "up_proj") ||
+                !check_req(lt[l][6], (uint32_t)H_, (uint32_t)I_, MXW_DTYPE_Q4_S, "down_proj")) {
+                return false;
+            }
+            if (use_sandwich_) {
+                if (!check_req(lt[l][11], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "post_operator_norm") ||
+                    !check_req(lt[l][12], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "post_ffn_norm")) {
+                    return false;
+                }
+            }
+            if (ltype == MXW_LAYER_CONV) {
+                if (conv_k_ != 7) { set_err(err, "CUDA ShortConv only supports conv_kernel == 7"); return false; }
+                lw[l].conv_idx = num_conv_++;
+                if (!check_req(lt[l][14], (uint32_t)(3 * H_), (uint32_t)H_, MXW_DTYPE_Q4_S, "conv_in_proj") ||
+                    !check_req(lt[l][15], (uint32_t)H_, 7u, MXW_DTYPE_FP32, "conv_weight") ||
+                    !check_req(lt[l][16], (uint32_t)H_, (uint32_t)H_, MXW_DTYPE_Q4_S, "conv_out_proj")) {
+                    return false;
+                }
+                if (has_conv_bias_) {
+                    if (!check_req(lt[l][17], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "conv_bias")) return false;
+                }
+            } else {
+                lw[l].kv_idx = (ltype == MXW_LAYER_SLIDING_ATTENTION)
+                                   ? num_swa_attn_++
+                                   : num_full_attn_++;
+                if (!check_req(lt[l][0], (uint32_t)(nH_ * D_), (uint32_t)H_, MXW_DTYPE_Q4_S, "q_proj") ||
+                    !check_req(lt[l][1], (uint32_t)(nKV_ * D_), (uint32_t)H_, MXW_DTYPE_Q4_S, "k_proj") ||
+                    !check_req(lt[l][2], (uint32_t)(nKV_ * D_), (uint32_t)H_, MXW_DTYPE_Q4_S, "v_proj") ||
+                    !check_req(lt[l][3], (uint32_t)H_, (uint32_t)(nH_ * D_), MXW_DTYPE_Q4_S, "o_proj")) {
+                    return false;
+                }
+                if (has_qk_norm_) {
+                    if (!check_req(lt[l][9], 1u, (uint32_t)D_, MXW_DTYPE_FP32, "q_norm") ||
+                        !check_req(lt[l][10], 1u, (uint32_t)D_, MXW_DTYPE_FP32, "k_norm")) {
+                        return false;
+                    }
+                }
+                if (has_attn_gate_) {
+                    if (!check_req(lt[l][13], (uint32_t)nH_, (uint32_t)H_, MXW_DTYPE_FP32, "attn_gate_proj")) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        prefill_chunk_ = (cfg.prefill_chunk_size > 1)
+                             ? (int)std::min<uint32_t>(cfg.prefill_chunk_size, (uint32_t)max_seq_)
+                             : 0;
+        if (num_swa_attn_ > 0) {
+            if (swa_window_ <= 0) { set_err(err, "sliding_attention layer requires sliding_window > 0"); return false; }
+            const int min_ring = std::max(512, swa_window_ + std::max(1, prefill_chunk_) - 1);
+            swa_ring_size_ = 512;
+            while (swa_ring_size_ < min_ring) swa_ring_size_ <<= 1;
+        } else {
+            swa_ring_size_ = 0;
+        }
+
+        // ---- single-arena sizing: weights + Full-KV + [Conv-State + SWA-KV + Snapshot] + activations ----
         const size_t payload = (size_t)(hdr_.total_file_size - hdr_.data_offset);
         auto A = [](size_t n) { return mxw_cuda::DeviceArena::align_up(n); };
         const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
-        const size_t kv_slots = (size_t)L_ * nKV_ * max_seq_;
-        const size_t kv_q_per = kv_slots * D_ * (is_i8 ? sizeof(int8_t) : sizeof(float));
-        const size_t kv_s_per = is_i8 ? (kv_slots * sizeof(float)) : 0;
-        const size_t kv_arena = 2 * A(kv_q_per) + (is_i8 ? 2 * A(kv_s_per) : 0);
-        const size_t qkv_n = (size_t)(nH_ + 2 * nKV_) * D_;
-        const int    nblk  = mxw_cuda::lmhead_num_blocks(V_);
+
+        const size_t full_kv_slots = (size_t)num_full_attn_ * nKV_ * max_seq_;
+        const size_t full_kv_q_per = full_kv_slots * D_ * (is_i8 ? sizeof(int8_t) : sizeof(float));
+        const size_t full_kv_s_per = is_i8 ? (full_kv_slots * sizeof(float)) : 0;
+        const size_t full_kv_arena = (num_full_attn_ > 0)
+                                         ? (2 * A(full_kv_q_per) + (is_i8 ? 2 * A(full_kv_s_per) : 0))
+                                         : 0;
+
+        // Contiguous recurrent/SWA state region (so save/restore_state_snapshot is 1 D2D cudaMemcpyAsync)
+        conv_state_bytes_ = (num_conv_ > 0) ? ((size_t)num_conv_ * conv_hist_ * H_ * sizeof(float)) : 0;
+        const size_t swa_kv_slots = (size_t)num_swa_attn_ * nKV_ * swa_ring_size_;
+        const size_t swa_kv_q_per = swa_kv_slots * D_ * (is_i8 ? sizeof(int8_t) : sizeof(float));
+        const size_t swa_kv_s_per = is_i8 ? (swa_kv_slots * sizeof(float)) : 0;
+        const size_t swa_kv_arena = (num_swa_attn_ > 0)
+                                        ? (2 * A(swa_kv_q_per) + (is_i8 ? 2 * A(swa_kv_s_per) : 0))
+                                        : 0;
+        state_snapshot_bytes_ = (conv_state_bytes_ > 0 ? A(conv_state_bytes_) : 0) + swa_kv_arena;
+        const size_t recurrent_arena = (state_snapshot_bytes_ > 0) ? (2 * A(state_snapshot_bytes_)) : 0;
+
+        const size_t qkv_n  = (size_t)(nH_ + 2 * nKV_) * D_;
+        const size_t act_n  = std::max<size_t>((size_t)I_, (num_conv_ > 0) ? (size_t)(3 * H_) : 0);
+        const int    nblk   = mxw_cuda::lmhead_num_blocks(V_);
         const size_t part_n = (size_t)nH_ * mxw_cuda::kAttnMaxSplits;
-        prefill_chunk_ = (cfg.prefill_chunk_size > 1) ? (int)std::min<uint32_t>(cfg.prefill_chunk_size, (uint32_t)max_seq_) : 0;
         size_t prefill_act = 0;
-        size_t p_attn_q = 0, p_attn_k = 0, p_attn_v = 0, p_attn_o = 0, p_mlp_g = 0, p_slab_bytes = 0;
+        size_t p_attn_q = 0, p_attn_k = 0, p_attn_v = 0, p_attn_o = 0, p_mlp_g = 0;
+        size_t p_conv_bcx = 0, p_conv_y = 0, p_slab_bytes = 0;
         if (prefill_chunk_ > 0) {
             const size_t C = (size_t)prefill_chunk_;
             p_attn_q = A(C * nH_ * D_ * sizeof(float));
@@ -245,37 +375,76 @@ public:
             p_attn_v = A(C * nKV_ * D_ * sizeof(float));
             p_attn_o = A(C * nH_ * D_ * sizeof(float));
             p_mlp_g  = A(C * I_ * sizeof(float));
-            p_slab_bytes = std::max(p_attn_q + p_attn_k + p_attn_v + p_attn_o, 2 * p_mlp_g);
-            prefill_act = 2 * A(C * H_ * sizeof(float)) + p_slab_bytes +
-                          A(C * D_ * sizeof(float)) + A(C * sizeof(uint32_t));
+            p_conv_bcx = (num_conv_ > 0) ? A(C * 3 * H_ * sizeof(float)) : 0;
+            p_conv_y   = (num_conv_ > 0) ? A(C * H_ * sizeof(float)) : 0;
+            p_slab_bytes = std::max({p_attn_q + p_attn_k + p_attn_v + p_attn_o,
+                                     2 * p_mlp_g,
+                                     p_conv_bcx + p_conv_y});
+            prefill_act = (use_sandwich_ ? 3 : 2) * A(C * H_ * sizeof(float)) + p_slab_bytes +
+                          (num_swa_attn_ > 0 ? 2 : 1) * A(C * D_ * sizeof(float)) +
+                          A(C * sizeof(uint32_t));
         }
-        const size_t act = A(H_ * 4) + A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) + A((size_t)I_ * 4) + A(D_ * 4) +
+        const size_t act = (use_sandwich_ ? 3 : 2) * A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) +
+                           A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
                            A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) +
                            A((size_t)max_seq_ * sizeof(uint32_t)) + prefill_act;
-        const size_t total = A(payload) + kv_arena + act + 4096;
+        const size_t total = A(payload) + full_kv_arena + recurrent_arena + act + 4096;
         CK(arena_.init(total), "cudaMalloc(arena)");   // <-- the single cudaMalloc
 
         char* wbase = static_cast<char*>(arena_.alloc(payload));
         kc_f32_ = vc_f32_ = nullptr;
         kc_i8_ = vc_i8_ = nullptr;
         kc_sc_ = vc_sc_ = nullptr;
-        if (is_i8) {
-            kc_i8_ = static_cast<int8_t*>(arena_.alloc(kv_q_per));
-            vc_i8_ = static_cast<int8_t*>(arena_.alloc(kv_q_per));
-            kc_sc_ = static_cast<float*>(arena_.alloc(kv_s_per));
-            vc_sc_ = static_cast<float*>(arena_.alloc(kv_s_per));
-        } else {
-            kc_f32_ = static_cast<float*>(arena_.alloc(kv_q_per));
-            vc_f32_ = static_cast<float*>(arena_.alloc(kv_q_per));
+        if (num_full_attn_ > 0) {
+            if (is_i8) {
+                kc_i8_ = static_cast<int8_t*>(arena_.alloc(full_kv_q_per));
+                vc_i8_ = static_cast<int8_t*>(arena_.alloc(full_kv_q_per));
+                kc_sc_ = static_cast<float*>(arena_.alloc(full_kv_s_per));
+                vc_sc_ = static_cast<float*>(arena_.alloc(full_kv_s_per));
+            } else {
+                kc_f32_ = static_cast<float*>(arena_.alloc(full_kv_q_per));
+                vc_f32_ = static_cast<float*>(arena_.alloc(full_kv_q_per));
+            }
         }
+
+        d_state_region_ = d_state_snap_ = nullptr;
+        d_conv_state_ = nullptr;
+        swa_kc_f32_ = swa_vc_f32_ = nullptr;
+        swa_kc_i8_ = swa_vc_i8_ = nullptr;
+        swa_kc_sc_ = swa_vc_sc_ = nullptr;
+        if (state_snapshot_bytes_ > 0) {
+            d_state_region_ = static_cast<char*>(arena_.alloc(state_snapshot_bytes_));
+            d_state_snap_   = static_cast<char*>(arena_.alloc(state_snapshot_bytes_));
+            if (d_state_region_) {
+                size_t off = 0;
+                if (conv_state_bytes_ > 0) {
+                    d_conv_state_ = reinterpret_cast<float*>(d_state_region_ + off);
+                    off += A(conv_state_bytes_);
+                }
+                if (num_swa_attn_ > 0) {
+                    if (is_i8) {
+                        swa_kc_i8_ = reinterpret_cast<int8_t*>(d_state_region_ + off); off += A(swa_kv_q_per);
+                        swa_vc_i8_ = reinterpret_cast<int8_t*>(d_state_region_ + off); off += A(swa_kv_q_per);
+                        swa_kc_sc_ = reinterpret_cast<float*>(d_state_region_ + off);  off += A(swa_kv_s_per);
+                        swa_vc_sc_ = reinterpret_cast<float*>(d_state_region_ + off);  off += A(swa_kv_s_per);
+                    } else {
+                        swa_kc_f32_ = reinterpret_cast<float*>(d_state_region_ + off); off += A(swa_kv_q_per);
+                        swa_vc_f32_ = reinterpret_cast<float*>(d_state_region_ + off); off += A(swa_kv_q_per);
+                    }
+                }
+            }
+        }
+
         const size_t before_act = arena_.used();
         d_x_ = arena_.alloc_n<float>(H_);
         d_xn_ = arena_.alloc_n<float>(H_);
+        d_op_out_ = use_sandwich_ ? arena_.alloc_n<float>(H_) : nullptr;
         d_qkv_ = arena_.alloc_n<float>(qkv_n);
         d_attn_ = arena_.alloc_n<float>((size_t)nH_ * D_);
-        d_act_ = arena_.alloc_n<float>(I_);
+        d_act_ = arena_.alloc_n<float>(act_n);
         d_cs_ = arena_.alloc_n<float>(D_);
+        d_cs_local_ = (num_swa_attn_ > 0) ? arena_.alloc_n<float>(D_) : nullptr;
         d_part_o_ = arena_.alloc_n<float>(part_n * D_);
         d_part_m_ = arena_.alloc_n<float>(part_n);
         d_part_l_ = arena_.alloc_n<float>(part_n);
@@ -285,36 +454,55 @@ public:
         d_argmax_ = arena_.alloc_n<int>(4);
         d_sample_ = arena_.alloc_n<int>(4);
         d_pen_tokens_ = arena_.alloc_n<uint32_t>(max_seq_);
-        d_px_ = d_pxn_ = d_pq_ = d_pk_ = d_pv_ = d_pattn_ = d_pgate_ = d_pup_ = d_pcs_ = nullptr;
+        d_px_ = d_pxn_ = d_pop_ = d_pq_ = d_pk_ = d_pv_ = d_pattn_ = nullptr;
+        d_pgate_ = d_pup_ = d_pbcx_ = d_pconvy_ = d_pcs_ = d_pcs_local_ = nullptr;
         d_ptok_ = nullptr;
         bool prefill_ok = true;
         if (prefill_chunk_ > 0) {
             const size_t C = (size_t)prefill_chunk_;
             d_px_  = arena_.alloc_n<float>(C * H_);
             d_pxn_ = arena_.alloc_n<float>(C * H_);
+            d_pop_ = use_sandwich_ ? arena_.alloc_n<float>(C * H_) : nullptr;
             char* p_slab = static_cast<char*>(arena_.alloc(p_slab_bytes));
             d_pcs_ = arena_.alloc_n<float>(C * D_);
+            d_pcs_local_ = (num_swa_attn_ > 0) ? arena_.alloc_n<float>(C * D_) : nullptr;
             d_ptok_ = arena_.alloc_n<uint32_t>(C);
-            if (!d_px_ || !d_pxn_ || !p_slab || !d_pcs_ || !d_ptok_) {
+            if (!d_px_ || !d_pxn_ || (use_sandwich_ && !d_pop_) || !p_slab ||
+                !d_pcs_ || (num_swa_attn_ > 0 && !d_pcs_local_) || !d_ptok_) {
                 prefill_ok = false;
             } else {
-                d_pq_    = reinterpret_cast<float*>(p_slab);
-                d_pk_    = reinterpret_cast<float*>(p_slab + p_attn_q);
-                d_pv_    = reinterpret_cast<float*>(p_slab + p_attn_q + p_attn_k);
-                d_pattn_ = reinterpret_cast<float*>(p_slab + p_attn_q + p_attn_k + p_attn_v);
-                d_pgate_ = reinterpret_cast<float*>(p_slab);
-                d_pup_   = reinterpret_cast<float*>(p_slab + p_mlp_g);
+                d_pq_     = reinterpret_cast<float*>(p_slab);
+                d_pk_     = reinterpret_cast<float*>(p_slab + p_attn_q);
+                d_pv_     = reinterpret_cast<float*>(p_slab + p_attn_q + p_attn_k);
+                d_pattn_  = reinterpret_cast<float*>(p_slab + p_attn_q + p_attn_k + p_attn_v);
+                d_pgate_  = reinterpret_cast<float*>(p_slab);
+                d_pup_    = reinterpret_cast<float*>(p_slab + p_mlp_g);
+                d_pbcx_   = reinterpret_cast<float*>(p_slab);
+                d_pconvy_ = reinterpret_cast<float*>(p_slab + p_conv_bcx);
             }
         }
-        const bool kv_ok = is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_);
-        if (!wbase || !kv_ok || !prefill_ok || !d_x_ || !d_xn_ || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
-            !d_part_o_ || !d_part_m_ || !d_part_l_ || !d_logits_ || !d_bval_ ||
-            !d_bidx_ || !d_argmax_ || !d_sample_ || !d_pen_tokens_) { set_err(err, "arena overflow"); return false; }
+        const bool full_kv_ok = (num_full_attn_ == 0) ||
+                                (is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_));
+        const bool rec_ok = (state_snapshot_bytes_ == 0) || (d_state_region_ && d_state_snap_);
+        if (!wbase || !full_kv_ok || !rec_ok || !prefill_ok || !d_x_ || !d_xn_ ||
+            (use_sandwich_ && !d_op_out_) || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
+            (num_swa_attn_ > 0 && !d_cs_local_) || !d_part_o_ || !d_part_m_ || !d_part_l_ ||
+            !d_logits_ || !d_bval_ || !d_bidx_ || !d_argmax_ || !d_sample_ || !d_pen_tokens_) {
+            set_err(err, "arena overflow"); return false;
+        }
         mem_.weights_bytes = payload;
-        mem_.kv_cache_bytes = 2 * (kv_q_per + kv_s_per);
+        mem_.kv_cache_bytes = 2 * (full_kv_q_per + full_kv_s_per) +
+                              2 * (swa_kv_q_per + swa_kv_s_per) +
+                              conv_state_bytes_ + state_snapshot_bytes_;
         mem_.activations_bytes = arena_.used() - before_act;
 
         CK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate");
+        if (state_snapshot_bytes_ > 0) {
+            CK(cudaMemsetAsync(d_state_region_, 0, state_snapshot_bytes_, stream_), "zero recurrent state");
+        }
+        snapshot_valid_ = false;
+        snapshot_history_len_ = 0;
+
         const size_t h_prefill_bytes = (prefill_chunk_ > 0) ? A((size_t)prefill_chunk_ * sizeof(uint32_t)) : 0;
         const size_t h_pen_bytes = A((size_t)max_seq_ * sizeof(uint32_t));
         const size_t h_pin_bytes = 256 + h_prefill_bytes + h_pen_bytes;
@@ -361,11 +549,32 @@ public:
         auto base = [&](const MxwTensorDesc* d) { return wbase + (d->data_offset - hdr_.data_offset); };
         auto scl  = [&](const MxwTensorDesc* d) { return reinterpret_cast<const float*>(base(d) + d->scales_offset); };
         for (int l = 0; l < L_; ++l) {
-            for (int s = 0; s < 7; ++s) { lw[l].qs[s] = reinterpret_cast<const uint32_t*>(base(lt[l][s])); lw[l].sc[s] = scl(lt[l][s]); }
-            lw[l].in_norm = reinterpret_cast<const float*>(base(lt[l][7]));
+            lw[l].in_norm   = reinterpret_cast<const float*>(base(lt[l][7]));
             lw[l].post_norm = reinterpret_cast<const float*>(base(lt[l][8]));
-            lw[l].q_norm = reinterpret_cast<const float*>(base(lt[l][9]));
-            lw[l].k_norm = reinterpret_cast<const float*>(base(lt[l][10]));
+            for (int s = W_GATE; s <= W_DOWN; ++s) {
+                lw[l].qs[s] = reinterpret_cast<const uint32_t*>(base(lt[l][s]));
+                lw[l].sc[s] = scl(lt[l][s]);
+            }
+            if (use_sandwich_) {
+                lw[l].post_operator_norm = reinterpret_cast<const float*>(base(lt[l][11]));
+                lw[l].post_ffn_norm      = reinterpret_cast<const float*>(base(lt[l][12]));
+            }
+            if (lw[l].layer_type == MXW_LAYER_CONV) {
+                lw[l].conv_in_qs  = reinterpret_cast<const uint32_t*>(base(lt[l][14]));
+                lw[l].conv_in_sc  = scl(lt[l][14]);
+                lw[l].conv_w      = reinterpret_cast<const float*>(base(lt[l][15]));
+                lw[l].conv_out_qs = reinterpret_cast<const uint32_t*>(base(lt[l][16]));
+                lw[l].conv_out_sc = scl(lt[l][16]);
+                if (lt[l][17]) lw[l].conv_bias = reinterpret_cast<const float*>(base(lt[l][17]));
+            } else {
+                for (int s = W_Q; s <= W_O; ++s) {
+                    lw[l].qs[s] = reinterpret_cast<const uint32_t*>(base(lt[l][s]));
+                    lw[l].sc[s] = scl(lt[l][s]);
+                }
+                if (lt[l][9])  lw[l].q_norm = reinterpret_cast<const float*>(base(lt[l][9]));
+                if (lt[l][10]) lw[l].k_norm = reinterpret_cast<const float*>(base(lt[l][10]));
+                if (lt[l][13]) lw[l].attn_gate_proj = reinterpret_cast<const float*>(base(lt[l][13]));
+            }
         }
         layers_ = std::move(lw);
         embed_qs_ = base(embed); embed_sc_ = scl(embed);
@@ -377,12 +586,42 @@ public:
     }
 
     void reset_kv_cache() override {
+        if (loaded_ && conv_state_bytes_ > 0 && d_conv_state_) {
+            (void)cudaMemsetAsync(d_conv_state_, 0, conv_state_bytes_, stream_);
+        }
+        snapshot_valid_ = false;
+        snapshot_history_len_ = 0;
         sample_counter_ = 0;
         history_len_ = 0;
         pen_unique_count_ = 0;
         pen_synced_count_ = 0;
         pen_dirty_ = true;
-    }   // KV is position-indexed; nothing to clear
+    }
+
+    bool save_state_snapshot() override {
+        if (!loaded_) return false;
+        if (state_snapshot_bytes_ == 0) return true;  // Qwen3 no-op
+        if (cudaMemcpyAsync(d_state_snap_, d_state_region_, state_snapshot_bytes_,
+                            cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+            return false;
+        }
+        snapshot_history_len_ = history_len_;
+        snapshot_valid_ = true;
+        return true;
+    }
+
+    bool restore_state_snapshot() override {
+        if (!loaded_) return false;
+        if (state_snapshot_bytes_ == 0) return true;  // Qwen3 no-op
+        if (!snapshot_valid_) return false;
+        if (cudaMemcpyAsync(d_state_region_, d_state_snap_, state_snapshot_bytes_,
+                            cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+            return false;
+        }
+        history_len_ = snapshot_history_len_;
+        pen_dirty_ = true;
+        return true;
+    }
 
     const MxwHeader& model_config() const override { return hdr_; }
     EngineMemoryUsage memory_usage() const override { return mem_; }
@@ -395,32 +634,86 @@ public:
         cudaStream_t st = stream_;
         const int len = (int)pos + 1;
         CK(K::embed_lookup(embed_dt_, embed_qs_, embed_sc_, (int)token, d_x_, H_, st), "embed");
-        CK(K::rope_table((int)pos, theta_, D_, d_cs_, st), "rope_table");
-        const size_t kv_layer_slots = (size_t)nKV_ * max_seq_;
-        const size_t kv_layer = kv_layer_slots * D_;
+        if (num_full_attn_ > 0) {
+            CK(K::rope_table((int)pos, theta_global_, D_, d_cs_, st, rotary_pairs_global_), "rope_table_global");
+        }
+        if (num_swa_attn_ > 0) {
+            CK(K::rope_table((int)pos, theta_local_, D_, d_cs_local_, st, rotary_pairs_local_), "rope_table_local");
+        }
+        const size_t full_kv_layer_slots = (size_t)nKV_ * max_seq_;
+        const size_t full_kv_layer       = full_kv_layer_slots * D_;
+        const size_t swa_kv_layer_slots  = (size_t)nKV_ * swa_ring_size_;
+        const size_t swa_kv_layer        = swa_kv_layer_slots * D_;
         const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
+
         for (int l = 0; l < L_; ++l) {
             const LayerW& w = layers_[l];
-            const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
-            const float* sc3[3] = {w.sc[W_Q], w.sc[W_K], w.sc[W_V]};
-            CK(K::qkv_fused_q4(qs3, sc3, d_x_, w.in_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
-            if (is_i8) {
-                CK(K::qknorm_rope_kv_i8(d_qkv_, w.q_norm, w.k_norm, d_cs_,
-                                        kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
-                                        vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
-                                        (int)pos, max_seq_, nH_, nKV_, eps_, st), "qknorm_rope_kv_i8");
-                CK(K::attention_decode_i8(d_qkv_, kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
-                                          vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
-                                          d_attn_, d_part_o_, d_part_m_, d_part_l_, len, max_seq_, nH_, nKV_, st), "attention_i8");
+            if (w.layer_type == MXW_LAYER_CONV) {
+                CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "conv_in_norm");
+                CK(K::gemv_q4_f32(w.conv_in_qs, w.conv_in_sc, d_xn_, d_act_, 3 * H_, H_, st), "conv_in_proj");
+                float* cstate = d_conv_state_ + (size_t)w.conv_idx * conv_hist_ * H_;
+                CK(K::short_conv1d_decode(d_act_, w.conv_w, w.conv_bias, cstate, d_xn_, H_, st), "short_conv1d_dec");
+                if (w.post_operator_norm) {
+                    CK(K::gemv_q4_f32(w.conv_out_qs, w.conv_out_sc, d_xn_, d_op_out_, H_, H_, st), "conv_out_proj");
+                    CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
+                } else {
+                    CK(K::gemv_q4_resid(w.conv_out_qs, w.conv_out_sc, d_xn_, d_x_, d_x_, H_, H_, st), "conv_out_proj");
+                }
             } else {
-                CK(K::qknorm_rope_kv(d_qkv_, w.q_norm, w.k_norm, d_cs_, kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
-                                     (int)pos, max_seq_, nH_, nKV_, eps_, st), "qknorm_rope_kv");
-                CK(K::attention_decode(d_qkv_, kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
-                                       d_attn_, d_part_o_, d_part_m_, d_part_l_, len, max_seq_, nH_, nKV_, st), "attention");
+                const bool is_swa = (w.layer_type == MXW_LAYER_SLIDING_ATTENTION);
+                const float* cs_ptr = is_swa ? d_cs_local_ : d_cs_;
+                const int rot_pairs = is_swa ? rotary_pairs_local_ : rotary_pairs_global_;
+                const int swa_win   = is_swa ? swa_window_ : 0;
+                const int ring_sz   = is_swa ? swa_ring_size_ : 0;
+                const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
+
+                if (w.attn_gate_proj) {
+                    // Preserve post-operator_norm x_norm in d_xn_ for attn_gate_mul
+                    CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "attn_in_norm");
+                }
+                const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
+                const float*    sc3[3] = {w.sc[W_Q], w.sc[W_K], w.sc[W_V]};
+                CK(K::qkv_fused_q4(qs3, sc3, d_x_, w.in_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+
+                if (is_i8) {
+                    int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
+                    int8_t* vc   = is_swa ? (swa_vc_i8_ + w.kv_idx * swa_kv_layer)       : (vc_i8_ + w.kv_idx * full_kv_layer);
+                    float*  kc_s = is_swa ? (swa_kc_sc_ + w.kv_idx * swa_kv_layer_slots) : (kc_sc_ + w.kv_idx * full_kv_layer_slots);
+                    float*  vc_s = is_swa ? (swa_vc_sc_ + w.kv_idx * swa_kv_layer_slots) : (vc_sc_ + w.kv_idx * full_kv_layer_slots);
+                    CK(K::qknorm_rope_kv_i8(d_qkv_, w.q_norm, w.k_norm, cs_ptr, kc, kc_s, vc, vc_s,
+                                            (int)pos, kv_cap, nH_, nKV_, eps_, st, rot_pairs, ring_sz), "qknorm_rope_kv_i8");
+                    CK(K::attention_decode_i8(d_qkv_, kc, kc_s, vc, vc_s, d_attn_,
+                                              d_part_o_, d_part_m_, d_part_l_, len, kv_cap, nH_, nKV_, st,
+                                              swa_win, ring_sz), "attention_i8");
+                } else {
+                    float* kc = is_swa ? (swa_kc_f32_ + w.kv_idx * swa_kv_layer) : (kc_f32_ + w.kv_idx * full_kv_layer);
+                    float* vc = is_swa ? (swa_vc_f32_ + w.kv_idx * swa_kv_layer) : (vc_f32_ + w.kv_idx * full_kv_layer);
+                    CK(K::qknorm_rope_kv(d_qkv_, w.q_norm, w.k_norm, cs_ptr, kc, vc,
+                                         (int)pos, kv_cap, nH_, nKV_, eps_, st, rot_pairs, ring_sz), "qknorm_rope_kv");
+                    CK(K::attention_decode(d_qkv_, kc, vc, d_attn_,
+                                           d_part_o_, d_part_m_, d_part_l_, len, kv_cap, nH_, nKV_, st,
+                                           swa_win, ring_sz), "attention");
+                }
+                if (w.attn_gate_proj) {
+                    CK(K::attn_gate_mul_decode(w.attn_gate_proj, d_xn_, d_attn_, nH_, D_, H_, st), "attn_gate_dec");
+                }
+                if (w.post_operator_norm) {
+                    CK(K::gemv_q4_f32(w.qs[W_O], w.sc[W_O], d_attn_, d_op_out_, H_, nH_ * D_, st), "o_proj");
+                    CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
+                } else {
+                    CK(K::gemv_q4_resid(w.qs[W_O], w.sc[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_, st), "o_proj");
+                }
             }
-            CK(K::gemv_q4_resid(w.qs[W_O], w.sc[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_, st), "o_proj");
-            CK(K::gateup_swiglu_q4(w.qs[W_GATE], w.sc[W_GATE], w.qs[W_UP], w.sc[W_UP], d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
-            CK(K::gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_x_, d_x_, H_, I_, st), "down_proj");
+
+            // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
+            CK(K::gateup_swiglu_q4(w.qs[W_GATE], w.sc[W_GATE], w.qs[W_UP], w.sc[W_UP],
+                                   d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+            if (w.post_ffn_norm) {
+                CK(K::gemv_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_op_out_, H_, I_, st), "down_proj");
+                CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_ffn_norm, 1, H_, eps_, st), "post_ffn_norm");
+            } else {
+                CK(K::gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_x_, d_x_, H_, I_, st), "down_proj");
+            }
         }
         if (compute_logits) {
             CK(K::final_rms_norm(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
@@ -431,7 +724,7 @@ public:
         return true;
     }
 
-    // Chunked Prefill (Phase 5C): batched Q4_S GEMM + Causal GQA-2:1 Attention; only last token runs lm_head.
+    // Chunked Prefill (Qwen3 + LFM3 Hybrid): batched Q4_S GEMM + Causal/SWA Attention + ShortConv; only last token runs lm_head.
     bool prefill(const uint32_t* tokens, size_t count, uint32_t start_pos, std::string* err) override {
         if (!loaded_) { set_err(err, "engine not loaded"); return false; }
         if (count == 0) return true;
@@ -449,8 +742,10 @@ public:
 
         namespace K = mxw_cuda;
         cudaStream_t st = stream_;
-        const size_t kv_layer_slots = (size_t)nKV_ * max_seq_;
-        const size_t kv_layer = kv_layer_slots * D_;
+        const size_t full_kv_layer_slots = (size_t)nKV_ * max_seq_;
+        const size_t full_kv_layer       = full_kv_layer_slots * D_;
+        const size_t swa_kv_layer_slots  = (size_t)nKV_ * swa_ring_size_;
+        const size_t swa_kv_layer        = swa_kv_layer_slots * D_;
         const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
 
         for (size_t off = 0; off < count; ) {
@@ -469,35 +764,83 @@ public:
             std::memcpy(h_tokens_, tokens + off, (size_t)C * sizeof(uint32_t));
             CK(cudaMemcpyAsync(d_ptok_, h_tokens_, (size_t)C * sizeof(uint32_t), cudaMemcpyHostToDevice, st), "H2D tokens");
             CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_, d_px_, C, H_, st), "embed_batched");
-            CK(K::rope_table_batched((int)chunk_pos, C, theta_, D_, d_pcs_, st), "rope_batched");
+            if (num_full_attn_ > 0) {
+                CK(K::rope_table_batched((int)chunk_pos, C, theta_global_, D_, d_pcs_, st, rotary_pairs_global_), "rope_batched_global");
+            }
+            if (num_swa_attn_ > 0) {
+                CK(K::rope_table_batched((int)chunk_pos, C, theta_local_, D_, d_pcs_local_, st, rotary_pairs_local_), "rope_batched_local");
+            }
 
             for (int l = 0; l < L_; ++l) {
                 const LayerW& w = layers_[l];
                 CK(K::rmsnorm_batched(d_px_, w.in_norm, d_pxn_, C, H_, eps_, st), "in_norm");
-                CK(K::gemm_q4_f32(w.qs[W_Q], w.sc[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_, st), "q_proj");
-                CK(K::gemm_q4_f32(w.qs[W_K], w.sc[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_, st), "k_proj");
-                CK(K::gemm_q4_f32(w.qs[W_V], w.sc[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_, st), "v_proj");
-                if (is_i8) {
-                    CK(K::qknorm_rope_kv_batched_i8(d_pq_, d_pk_, d_pv_, w.q_norm, w.k_norm, d_pcs_,
-                                                    kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
-                                                    vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
-                                                    (int)chunk_pos, C, max_seq_, nH_, nKV_, eps_, st), "qknorm_kv_batched_i8");
-                    CK(K::attention_prefill_i8(d_pq_, kc_i8_ + l * kv_layer, kc_sc_ + l * kv_layer_slots,
-                                               vc_i8_ + l * kv_layer, vc_sc_ + l * kv_layer_slots,
-                                               d_pattn_, (int)chunk_pos, C, max_seq_, nH_, nKV_, st), "attn_prefill_i8");
+
+                if (w.layer_type == MXW_LAYER_CONV) {
+                    CK(K::gemm_q4_f32(w.conv_in_qs, w.conv_in_sc, d_pxn_, d_pbcx_, nullptr, 3 * H_, C, H_, st), "conv_in_proj");
+                    float* cstate = d_conv_state_ + (size_t)w.conv_idx * conv_hist_ * H_;
+                    CK(K::short_conv1d_prefill(d_pbcx_, w.conv_w, w.conv_bias, cstate, d_pconvy_, C, H_, st), "short_conv1d_pre");
+                    if (w.post_operator_norm) {
+                        CK(K::gemm_q4_f32(w.conv_out_qs, w.conv_out_sc, d_pconvy_, d_pop_, nullptr, H_, C, H_, st), "conv_out_proj");
+                        CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
+                    } else {
+                        CK(K::gemm_q4_f32(w.conv_out_qs, w.conv_out_sc, d_pconvy_, d_px_, d_px_, H_, C, H_, st), "conv_out_proj");
+                    }
                 } else {
-                    CK(K::qknorm_rope_kv_batched(d_pq_, d_pk_, d_pv_, w.q_norm, w.k_norm, d_pcs_,
-                                                 kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
-                                                 (int)chunk_pos, C, max_seq_, nH_, nKV_, eps_, st), "qknorm_kv_batched");
-                    CK(K::attention_prefill(d_pq_, kc_f32_ + l * kv_layer, vc_f32_ + l * kv_layer,
-                                            d_pattn_, (int)chunk_pos, C, max_seq_, nH_, nKV_, st), "attn_prefill");
+                    const bool is_swa = (w.layer_type == MXW_LAYER_SLIDING_ATTENTION);
+                    const float* pcs    = is_swa ? d_pcs_local_ : d_pcs_;
+                    const int rot_pairs = is_swa ? rotary_pairs_local_ : rotary_pairs_global_;
+                    const int swa_win   = is_swa ? swa_window_ : 0;
+                    const int ring_sz   = is_swa ? swa_ring_size_ : 0;
+                    const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
+
+                    CK(K::gemm_q4_f32(w.qs[W_Q], w.sc[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_, st), "q_proj");
+                    CK(K::gemm_q4_f32(w.qs[W_K], w.sc[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_, st), "k_proj");
+                    CK(K::gemm_q4_f32(w.qs[W_V], w.sc[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_, st), "v_proj");
+                    if (is_i8) {
+                        int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
+                        int8_t* vc   = is_swa ? (swa_vc_i8_ + w.kv_idx * swa_kv_layer)       : (vc_i8_ + w.kv_idx * full_kv_layer);
+                        float*  kc_s = is_swa ? (swa_kc_sc_ + w.kv_idx * swa_kv_layer_slots) : (kc_sc_ + w.kv_idx * full_kv_layer_slots);
+                        float*  vc_s = is_swa ? (swa_vc_sc_ + w.kv_idx * swa_kv_layer_slots) : (vc_sc_ + w.kv_idx * full_kv_layer_slots);
+                        CK(K::qknorm_rope_kv_batched_i8(d_pq_, d_pk_, d_pv_, w.q_norm, w.k_norm, pcs,
+                                                        kc, kc_s, vc, vc_s,
+                                                        (int)chunk_pos, C, kv_cap, nH_, nKV_, eps_, st,
+                                                        rot_pairs, ring_sz), "qknorm_kv_batched_i8");
+                        CK(K::attention_prefill_i8(d_pq_, kc, kc_s, vc, vc_s, d_pattn_,
+                                                   (int)chunk_pos, C, kv_cap, nH_, nKV_, st,
+                                                   swa_win, ring_sz), "attn_prefill_i8");
+                    } else {
+                        float* kc = is_swa ? (swa_kc_f32_ + w.kv_idx * swa_kv_layer) : (kc_f32_ + w.kv_idx * full_kv_layer);
+                        float* vc = is_swa ? (swa_vc_f32_ + w.kv_idx * swa_kv_layer) : (vc_f32_ + w.kv_idx * full_kv_layer);
+                        CK(K::qknorm_rope_kv_batched(d_pq_, d_pk_, d_pv_, w.q_norm, w.k_norm, pcs, kc, vc,
+                                                     (int)chunk_pos, C, kv_cap, nH_, nKV_, eps_, st,
+                                                     rot_pairs, ring_sz), "qknorm_kv_batched");
+                        CK(K::attention_prefill(d_pq_, kc, vc, d_pattn_,
+                                                (int)chunk_pos, C, kv_cap, nH_, nKV_, st,
+                                                swa_win, ring_sz), "attn_prefill");
+                    }
+                    if (w.attn_gate_proj) {
+                        // d_pxn_ still holds post-operator_norm x_norm!
+                        CK(K::attn_gate_mul_prefill(w.attn_gate_proj, d_pxn_, d_pattn_, C, nH_, D_, H_, st), "attn_gate_pre");
+                    }
+                    if (w.post_operator_norm) {
+                        CK(K::gemm_q4_f32(w.qs[W_O], w.sc[W_O], d_pattn_, d_pop_, nullptr, H_, C, nH_ * D_, st), "o_proj");
+                        CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
+                    } else {
+                        CK(K::gemm_q4_f32(w.qs[W_O], w.sc[W_O], d_pattn_, d_px_, d_px_, H_, C, nH_ * D_, st), "o_proj");
+                    }
                 }
-                CK(K::gemm_q4_f32(w.qs[W_O], w.sc[W_O], d_pattn_, d_px_, d_px_, H_, C, nH_ * D_, st), "o_proj");
+
+                // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
                 CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
                 CK(K::gemm_q4_f32(w.qs[W_GATE], w.sc[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_, st), "gate_proj");
                 CK(K::gemm_q4_f32(w.qs[W_UP], w.sc[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_, st), "up_proj");
                 CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
-                CK(K::gemm_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_pgate_, d_px_, d_px_, H_, C, I_, st), "down_proj");
+                if (w.post_ffn_norm) {
+                    CK(K::gemm_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_pgate_, d_pop_, nullptr, H_, C, I_, st), "down_proj");
+                    CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_ffn_norm, C, H_, eps_, st), "post_ffn_norm");
+                } else {
+                    CK(K::gemm_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_pgate_, d_px_, d_px_, H_, C, I_, st), "down_proj");
+                }
             }
             if (is_last) {
                 const float* last_x = d_px_ + (size_t)(C - 1) * H_;
@@ -609,11 +952,16 @@ private:
     uint32_t* h_tokens_ = nullptr;
     uint32_t* h_pen_tokens_ = nullptr;
     bool loaded_ = false;
+    bool is_lfm3_ = false;
+    bool use_sandwich_ = false, has_attn_gate_ = false, has_qk_norm_ = false, has_conv_bias_ = false;
     KvCacheDtype kv_dtype_ = KvCacheDtype::INT8;
     int L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, max_seq_ = 0, pos_valid_ = 0;
+    int num_full_attn_ = 0, num_swa_attn_ = 0, num_conv_ = 0;
+    int conv_k_ = 0, conv_hist_ = 0, swa_window_ = 0, swa_ring_size_ = 0;
+    int rotary_pairs_global_ = 64, rotary_pairs_local_ = 64;
     int prefill_chunk_ = 0;
     int embed_dt_ = 0, head_dt_ = 0;
-    float eps_ = 1e-6f, theta_ = 1e6f;
+    float eps_ = 1e-6f, theta_global_ = 1e6f, theta_local_ = 1e6f;
     std::vector<LayerW> layers_;
     std::vector<uint32_t> h_history_;
     std::vector<uint32_t> seen_stamp_;
@@ -622,15 +970,24 @@ private:
     int pen_unique_count_ = 0;
     int pen_synced_count_ = 0;
     bool pen_dirty_ = true;
+    bool snapshot_valid_ = false;
+    int snapshot_history_len_ = 0;
+    size_t conv_state_bytes_ = 0;
+    size_t state_snapshot_bytes_ = 0;
     const void *embed_qs_ = nullptr, *head_qs_ = nullptr;
     const float *embed_sc_ = nullptr, *head_sc_ = nullptr, *final_norm_ = nullptr;
     float *kc_f32_ = nullptr, *vc_f32_ = nullptr, *kc_sc_ = nullptr, *vc_sc_ = nullptr;
     int8_t *kc_i8_ = nullptr, *vc_i8_ = nullptr;
-    float *d_x_ = nullptr, *d_xn_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr, *d_act_ = nullptr,
-          *d_cs_ = nullptr, *d_part_o_ = nullptr, *d_part_m_ = nullptr, *d_part_l_ = nullptr,
-          *d_logits_ = nullptr, *d_bval_ = nullptr;
-    float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr, *d_pv_ = nullptr,
-          *d_pattn_ = nullptr, *d_pgate_ = nullptr, *d_pup_ = nullptr, *d_pcs_ = nullptr;
+    char *d_state_region_ = nullptr, *d_state_snap_ = nullptr;
+    float *d_conv_state_ = nullptr;
+    float *swa_kc_f32_ = nullptr, *swa_vc_f32_ = nullptr, *swa_kc_sc_ = nullptr, *swa_vc_sc_ = nullptr;
+    int8_t *swa_kc_i8_ = nullptr, *swa_vc_i8_ = nullptr;
+    float *d_x_ = nullptr, *d_xn_ = nullptr, *d_op_out_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr,
+          *d_act_ = nullptr, *d_cs_ = nullptr, *d_cs_local_ = nullptr, *d_part_o_ = nullptr,
+          *d_part_m_ = nullptr, *d_part_l_ = nullptr, *d_logits_ = nullptr, *d_bval_ = nullptr;
+    float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pop_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr,
+          *d_pv_ = nullptr, *d_pattn_ = nullptr, *d_pgate_ = nullptr, *d_pup_ = nullptr,
+          *d_pbcx_ = nullptr, *d_pconvy_ = nullptr, *d_pcs_ = nullptr, *d_pcs_local_ = nullptr;
     uint32_t *d_ptok_ = nullptr, *d_pen_tokens_ = nullptr;
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;

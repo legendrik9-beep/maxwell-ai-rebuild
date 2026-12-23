@@ -50,10 +50,46 @@ struct TurnStats {
 struct ReplState {
     uint32_t current_pos = 0;
     bool has_assistant_turn = false;
+    bool bos_sent = false;  // LFM3: <|startoftext|> emitted exactly once per session (reset by /reset)
     bool has_pending_think_strip = false;
     uint32_t pending_strip_pos = 0;
     std::vector<uint32_t> pending_visible_tokens;
 };
+
+// Dynamically resolved special tokens (LFM3: from tokenizer; Qwen3: legacy behaviour).
+struct SpecialIds {
+    uint32_t bos = 0;
+    uint32_t im_start = 0;
+    uint32_t im_end = 0;
+    uint32_t eot = 0;
+    uint32_t think_start = 0;
+    uint32_t think_end = 0;
+};
+
+uint32_t resolve_special_token(const mxw::Tokenizer& tok, const char* text, uint32_t fallback, uint32_t vocab_size) {
+    const std::vector<uint32_t> ids = tok.encode(text);
+    if (ids.size() == 1 && ids[0] < vocab_size) return ids[0];
+    return fallback;
+}
+
+// Strips trailing whitespace from a visible-answer token sequence (chat_template.jinja: `| trim`).
+void trim_trailing_whitespace(std::vector<uint32_t>& ids, const mxw::Tokenizer& tok) {
+    while (!ids.empty()) {
+        std::string piece = tok.decode_token(ids.back());
+        size_t end = piece.size();
+        while (end > 0 && (piece[end - 1] == '\n' || piece[end - 1] == '\r' ||
+                           piece[end - 1] == ' '  || piece[end - 1] == '\t')) {
+            --end;
+        }
+        if (end == piece.size()) return;
+        ids.pop_back();
+        if (end > 0) {
+            const std::vector<uint32_t> t = tok.encode(piece.substr(0, end));
+            ids.insert(ids.end(), t.begin(), t.end());
+            return;
+        }
+    }
+}
 
 uint32_t resolve_endoftext_token_id(const mxw::Tokenizer& tok, const MxwHeader& hdr) {
     const std::vector<uint32_t> ids = tok.encode("<|endoftext|>");
@@ -188,8 +224,8 @@ void print_usage(const char* prog) {
                  "Options:\n"
                  "  --prompt \"...\"         Single-shot prompt mode (omit for interactive REPL)\n"
                  "  --system \"...\"         Optional system prompt\n"
-                 "  --no-think             Insert empty <think>\\n\\n</think>\\n\\n block (Qwen3 non-thinking mode)\n"
-                 "  --max-seq <N>          Max KV cache sequence length (default: 4096)\n"
+                 "  --no-think             Empty think block: Qwen3 <think>\\n\\n</think>\\n\\n, LFM3 <think></think>\n"
+                 "  --max-seq <N>          Max KV cache sequence length (default: 4096; LFM3 e.g. 8192/16384/32768)\n"
                  "  --kv <int8|fp32>       KV cache precision (default: int8)\n"
                  "  --cpu                  Use CPU fallback engine instead of CUDA\n"
                  "  --max-tokens <N>       Max generated tokens per turn (default: 512)\n"
@@ -391,6 +427,45 @@ std::vector<uint32_t> build_turn_delta_tokens(const MxwHeader& hdr,
     return tokens;
 }
 
+// LFM3 delta, 1:1 with chat_template.jinja:
+//   [<|startoftext|>] (once) [<|im_start|>system\n..<|im_end|>\n] <|im_start|>user\n..<|im_end|>\n
+//   <|im_start|>assistant\n   (+ "<think></think>" in --no-think; "<think>" in think mode is
+//   forwarded separately by run_turn() AFTER the state snapshot).
+// `rewind_prefix` (non-empty only when applying think-strip) = <think></think> + trimmed visible answer.
+std::vector<uint32_t> build_lfm3_turn_delta(const SpecialIds& ids,
+                                            const mxw::Tokenizer& tok,
+                                            const CliOptions& opts,
+                                            const std::string& user_msg,
+                                            const ReplState& state,
+                                            bool close_prev_assistant_turn,
+                                            const std::vector<uint32_t>& rewind_prefix) {
+    std::vector<uint32_t> tokens = rewind_prefix;
+    if (close_prev_assistant_turn) {
+        tokens.push_back(ids.im_end);
+        append_encoded(tok, "\n", tokens);
+    }
+    if (!state.bos_sent) {
+        tokens.push_back(ids.bos);
+        if (!opts.system_prompt.empty()) {
+            tokens.push_back(ids.im_start);
+            append_encoded(tok, "system\n" + opts.system_prompt, tokens);
+            tokens.push_back(ids.im_end);
+            append_encoded(tok, "\n", tokens);
+        }
+    }
+    tokens.push_back(ids.im_start);
+    append_encoded(tok, "user\n" + user_msg, tokens);
+    tokens.push_back(ids.im_end);
+    append_encoded(tok, "\n", tokens);
+    tokens.push_back(ids.im_start);
+    append_encoded(tok, "assistant\n", tokens);
+    if (opts.no_think) {
+        tokens.push_back(ids.think_start);
+        tokens.push_back(ids.think_end);
+    }
+    return tokens;
+}
+
 double bytes_to_mib(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
 }
@@ -424,11 +499,13 @@ void print_stats(const mxw::InferenceEngine& engine,
 bool run_turn(mxw::InferenceEngine& engine,
               const mxw::Tokenizer& tok,
               const CliOptions& opts,
-              uint32_t endoftext_token_id,
+              const SpecialIds& sid,
               const std::string& user_msg,
               ReplState& state,
               TurnStats& out_stats) {
     const MxwHeader& hdr = engine.model_config();
+    const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
+    const uint32_t endoftext_token_id = sid.eot;
 
     uint32_t prefill_start = state.current_pos;
     std::vector<uint32_t> delta;
@@ -436,7 +513,24 @@ bool run_turn(mxw::InferenceEngine& engine,
     const uint32_t prev_pos_before_strip = state.current_pos;
     const size_t stripped_visible_count = state.pending_visible_tokens.size();
 
-    if (applying_think_strip) {
+    if (is_lfm3) {
+        std::vector<uint32_t> rewind_prefix;
+        if (applying_think_strip) {
+            // Lossless rewind: conv_state + swa_kv back to assistant_content_start (before <think>),
+            // then re-prefill "<think></think>" + trimmed visible answer (template: past turns).
+            if (!engine.restore_state_snapshot()) {
+                std::fprintf(stderr, "Error: restore_state_snapshot() failed\n");
+                return false;
+            }
+            prefill_start = state.pending_strip_pos;
+            rewind_prefix.push_back(sid.think_start);
+            rewind_prefix.push_back(sid.think_end);
+            rewind_prefix.insert(rewind_prefix.end(), state.pending_visible_tokens.begin(),
+                                 state.pending_visible_tokens.end());
+        }
+        delta = build_lfm3_turn_delta(sid, tok, opts, user_msg, state,
+                                      applying_think_strip || state.has_assistant_turn, rewind_prefix);
+    } else if (applying_think_strip) {
         prefill_start = state.pending_strip_pos;
         delta = state.pending_visible_tokens;
         const std::vector<uint32_t> turn_delta =
@@ -451,7 +545,7 @@ bool run_turn(mxw::InferenceEngine& engine,
         return false;
     }
 
-    if (prefill_start + delta.size() >= opts.max_seq) {
+    if (prefill_start + delta.size() + (is_lfm3 && !opts.no_think ? 1 : 0) >= opts.max_seq) {
         std::printf("[Kontext-Limit erreicht: pos=%u, benötigt=%zu, max_seq=%u. Bitte /reset ausführen.]\n",
                     prefill_start, delta.size(), opts.max_seq);
         std::fflush(stdout);
@@ -464,6 +558,22 @@ bool run_turn(mxw::InferenceEngine& engine,
         std::fprintf(stderr, "Error during prefill: %s\n", err.c_str());
         return false;
     }
+
+    uint32_t extra_prefill = 0;
+    if (is_lfm3 && !opts.no_think) {
+        // Snapshot exactly at assistant_content_start (after "<|im_start|>assistant\n", before "<think>").
+        if (!engine.save_state_snapshot()) {
+            std::fprintf(stderr, "Error: save_state_snapshot() failed\n");
+            return false;
+        }
+        // Template generation prompt in thinking mode: "<|im_start|>assistant\n<think>" (no newline).
+        if (!engine.forward_token(sid.think_start, prefill_start + static_cast<uint32_t>(delta.size()),
+                                  true, &err)) {
+            std::fprintf(stderr, "Error during <think> prefill: %s\n", err.c_str());
+            return false;
+        }
+        extra_prefill = 1;
+    }
     const auto t_prefill_end = Clock::now();
 
     if (applying_think_strip) {
@@ -474,13 +584,14 @@ bool run_turn(mxw::InferenceEngine& engine,
                      prev_pos_before_strip, prefill_start, stripped_visible_count);
     }
 
-    state.current_pos = prefill_start + static_cast<uint32_t>(delta.size());
-    const uint32_t assistant_content_start = state.current_pos;
+    const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
+    state.current_pos = assistant_content_start + extra_prefill;
     state.has_assistant_turn = true;
+    if (is_lfm3) state.bos_sent = true;
 
     TurnStats st;
     st.valid = true;
-    st.prefill_tokens = delta.size();
+    st.prefill_tokens = delta.size() + extra_prefill;
     st.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
 
     mxw::SamplingParams sampling;
@@ -537,8 +648,8 @@ bool run_turn(mxw::InferenceEngine& engine,
             if (!validate_sampled(next_tok)) return false;
         }
 
-        if (next_tok == hdr.im_end_token_id ||
-            next_tok == hdr.eos_token_id ||
+        if (next_tok == sid.im_end ||
+            (!is_lfm3 && next_tok == hdr.eos_token_id) ||
             next_tok == endoftext_token_id) {
             hit_eos = true;
             break;
@@ -587,6 +698,8 @@ bool run_turn(mxw::InferenceEngine& engine,
     if (!opts.no_think) {
         size_t think_end_idx = generated_ids.size();
         bool saw_think_start = false;
+        // LFM3: <think> is part of the prompt (not generated) -> raw think is always "open".
+        if (is_lfm3) saw_think_start = true;
         for (size_t i = 0; i < generated_ids.size(); ++i) {
             if (generated_ids[i] == hdr.think_start_token_id) saw_think_start = true;
             if (generated_ids[i] == hdr.think_end_token_id) think_end_idx = i;
@@ -597,6 +710,7 @@ bool run_turn(mxw::InferenceEngine& engine,
             state.has_pending_think_strip = true;
             state.pending_strip_pos = assistant_content_start;
             state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
+            if (is_lfm3) trim_trailing_whitespace(state.pending_visible_tokens, tok);
         } else if (!hit_eos && !hit_ctx_limit && saw_think_start && !saw_think_end) {
             state.has_pending_think_strip = false;
             state.pending_visible_tokens.clear();
@@ -656,13 +770,40 @@ int main(int argc, char** argv) {
     }
 
     const MxwHeader& hdr = engine->model_config();
-    const uint32_t endoftext_token_id = resolve_endoftext_token_id(tok, hdr);
+    const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
+    SpecialIds sid;
+    if (is_lfm3) {
+        const uint32_t V = hdr.vocab_size;
+        sid.bos         = resolve_special_token(tok, "<|startoftext|>", hdr.bos_token_id, V);
+        sid.im_start    = resolve_special_token(tok, "<|im_start|>", hdr.im_start_token_id, V);
+        sid.im_end      = resolve_special_token(tok, "<|im_end|>", hdr.im_end_token_id, V);
+        sid.eot         = resolve_special_token(tok, "<|endoftext|>", hdr.eos_token_id, V);
+        sid.think_start = resolve_special_token(tok, "<think>", hdr.think_start_token_id, V);
+        sid.think_end   = resolve_special_token(tok, "</think>", hdr.think_end_token_id, V);
+    } else {
+        sid.bos         = hdr.bos_token_id;
+        sid.im_start    = hdr.im_start_token_id;
+        sid.im_end      = hdr.im_end_token_id;
+        sid.eot         = resolve_endoftext_token_id(tok, hdr);
+        sid.think_start = hdr.think_start_token_id;
+        sid.think_end   = hdr.think_end_token_id;
+    }
+    const uint32_t endoftext_token_id = sid.eot;
     const mxw::EngineMemoryUsage mem = engine->memory_usage();
     const char* backend_name = (engine->backend_kind() == mxw::BackendKind::CUDA) ? "CUDA" : "CPU";
     const char* kv_name = (opts.kv_dtype == mxw::KvCacheDtype::INT8) ? "int8" : "fp32";
 
+    if (is_lfm3) {
+        std::fprintf(stderr,
+                     "[mxw_chat] arch=LFM3 backend=%s kv=%s max_seq=%u mode=%s arena=%.2f MiB "
+                     "(w=%.2f, kv=%.2f, act=%.2f) | special=[bos=%u, im_start=%u, im_end=%u, eot=%u, think=%u/%u]\n",
+                     backend_name, kv_name, opts.max_seq, opts.no_think ? "no-think" : "think",
+                     bytes_to_mib(mem.total_bytes()), bytes_to_mib(mem.weights_bytes),
+                     bytes_to_mib(mem.kv_cache_bytes), bytes_to_mib(mem.activations_bytes),
+                     sid.bos, sid.im_start, sid.im_end, sid.eot, sid.think_start, sid.think_end);
+    } else
     std::fprintf(stderr,
-                 "[mxw_chat] backend=%s kv=%s max_seq=%u mode=%s arena=%.2f MiB "
+                 "[mxw_chat] arch=Qwen3 backend=%s kv=%s max_seq=%u mode=%s arena=%.2f MiB "
                  "(w=%.2f, kv=%.2f, act=%.2f) | special=[im_start=%u, im_end=%u, eos=%u, eot=%u, think=%u/%u]\n",
                  backend_name, kv_name, opts.max_seq,
                  opts.no_think ? "no-think" : "think",
@@ -678,7 +819,7 @@ int main(int argc, char** argv) {
     TurnStats last_stats;
 
     if (opts.has_prompt) {
-        if (!run_turn(*engine, tok, opts, endoftext_token_id, opts.prompt, state, last_stats)) {
+        if (!run_turn(*engine, tok, opts, sid, opts.prompt, state, last_stats)) {
             return 1;
         }
         if (opts.show_stats) {
@@ -720,7 +861,7 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        if (!run_turn(*engine, tok, opts, endoftext_token_id, line, state, last_stats)) {
+        if (!run_turn(*engine, tok, opts, sid, line, state, last_stats)) {
             return 1;
         }
         if (opts.show_stats) {
