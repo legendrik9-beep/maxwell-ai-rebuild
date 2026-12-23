@@ -39,6 +39,7 @@ struct Args {
     uint32_t prefill_chunk = 128;
     uint32_t dump_tokens = 0;
     bool second_half = false;
+    std::string bos = "off";  // off | replace (llama-perplexity style: BOS prepended + replaces 1st token of every window)
     bool quiet = false;
 };
 
@@ -53,6 +54,8 @@ void print_usage(const char* prog) {
         "  --max-tokens <N>        Truncate tokenized input to N tokens (default: 0 = all)\n"
         "  --prefill-chunk <N>     Prefill chunk size (default: 128)\n"
         "  --second-half           Score only [ctx/2 .. ctx-1] per chunk (matches llama-perplexity)\n"
+        "  --bos <off|replace>     LFM3: 'replace' mimics llama-perplexity (BOS prepended to text and\n"
+        "                          written over the first token of every window); default: off\n"
         "  --dump-tokens <N>       Print total token count and first N token IDs\n"
         "  --dump-nll <file>       Write per-token NLL values (one float64 per line)\n"
         "  --quiet                 Suppress per-chunk progress lines\n",
@@ -96,6 +99,8 @@ bool parse_args(int argc, char** argv, Args& a) {
             const char* v = next(); if (!v || !parse_u32(v, a.dump_tokens)) return false;
         } else if (arg == "--dump-nll") {
             const char* v = next(); if (!v) return false; a.dump_nll_path = v;
+        } else if (arg == "--bos") {
+            const char* v = next(); if (!v) return false; a.bos = v;
         } else if (arg == "--second-half") {
             a.second_half = true;
         } else if (arg == "--quiet") {
@@ -115,6 +120,10 @@ bool parse_args(int argc, char** argv, Args& a) {
     }
     if (a.kv != "int8" && a.kv != "fp32") {
         std::fprintf(stderr, "Invalid --kv value: %s (expected int8 or fp32)\n", a.kv.c_str());
+        return false;
+    }
+    if (a.bos != "off" && a.bos != "replace") {
+        std::fprintf(stderr, "Invalid --bos value: %s (expected off or replace)\n", a.bos.c_str());
         return false;
     }
     if (a.backend != "cuda" && a.backend != "cpu") {
@@ -209,14 +218,21 @@ int main(int argc, char** argv) {
 
     const MxwHeader& hdr = engine->model_config();
     const size_t V = hdr.vocab_size;
+    const bool use_bos = (args.bos == "replace");
+    uint32_t bos_id = hdr.bos_token_id;
+    if (use_bos) {
+        const std::vector<uint32_t> b = tok.encode("<|startoftext|>");
+        if (b.size() == 1 && b[0] < V) bos_id = b[0];
+        tokens.insert(tokens.begin(), bos_id);  // llama-perplexity tokenizes with add_bos=true
+    }
     std::vector<float> logits(V, 0.0f);
 
     const mxw::EngineMemoryUsage mem = engine->memory_usage();
     std::printf(
-        "eval_ppl: model=%s backend=%s kv=%s ctx=%u stride=%u tokens=%zu load=%.2fs "
+        "eval_ppl: model=%s backend=%s kv=%s ctx=%u stride=%u bos=%s tokens=%zu load=%.2fs "
         "vram_arena=%.2fMiB (weights=%.2f kv=%.2f act=%.2f)\n",
         args.model_path.c_str(), args.backend.c_str(), args.kv.c_str(),
-        args.ctx, args.stride, tokens.size(), load_s,
+        args.ctx, args.stride, args.bos.c_str(), tokens.size(), load_s,
         static_cast<double>(mem.total_bytes()) / (1024.0 * 1024.0),
         static_cast<double>(mem.weights_bytes) / (1024.0 * 1024.0),
         static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0),
@@ -251,6 +267,8 @@ int main(int argc, char** argv) {
         if (first_target >= win_len) continue;
 
         engine->reset_kv_cache();
+        const uint32_t saved_first = tokens[win_start];
+        if (use_bos) tokens[win_start] = bos_id;  // llama-perplexity: tokens[batch_start] = BOS per chunk
 
         // If we have an unscored context prefix, batch it through prefill().
         // prefill() computes logits for the last token of the prefix (index first_target - 1).
@@ -296,6 +314,7 @@ int main(int argc, char** argv) {
             pos = target_idx;
         }
         (void)pos;
+        if (use_bos) tokens[win_start] = saved_first;
 
         ++window_idx;
         if (!args.quiet) {
