@@ -160,10 +160,33 @@ int main(int argc, char** argv) {
         return dump_tokens_mode(argv[2], argv[3]);
     }
 
-    const std::string model_dir  = (argc > 1) ? argv[1] : "artifacts/lfm3-1.7b";
-    const std::string fp32_mxw   = (argc > 2) ? argv[2] : "artifacts/lfm3-1.7b-fp32.mxw";
-    const std::string ptq_mxw    = (argc > 3) ? argv[3] : "artifacts/lfm3-1.7b-ptq.mxw";
-    const std::string golden_bin = (argc > 4) ? argv[4] : "artifacts/golden_lfm3-1.7b.bin";
+    std::string model_dir  = "artifacts/lfm3-1.7b";
+    std::string fp32_mxw   = "artifacts/lfm3-1.7b-fp32.mxw";
+    std::string ptq_mxw    = "artifacts/lfm3-1.7b-ptq.mxw";
+    std::string golden_bin = "artifacts/golden_lfm3-1.7b.bin";
+    bool skip_swa = false;
+
+    int pos_arg = 0;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) {
+            ptq_mxw = argv[++i];
+        } else if (a == "--fp32" && i + 1 < argc) {
+            fp32_mxw = argv[++i];
+        } else if (a == "--model-dir" && i + 1 < argc) {
+            model_dir = argv[++i];
+        } else if (a == "--golden" && i + 1 < argc) {
+            golden_bin = argv[++i];
+        } else if (a == "--skip-swa") {
+            skip_swa = true;
+        } else {
+            if (pos_arg == 0) model_dir = a;
+            else if (pos_arg == 1) fp32_mxw = a;
+            else if (pos_arg == 2) ptq_mxw = a;
+            else if (pos_arg == 3) golden_bin = a;
+            ++pos_arg;
+        }
+    }
 
     bool all_ok = true;
 
@@ -250,7 +273,12 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     std::cout << "\n=== 2. FP32 CPU Engine vs Golden ===\n";
     {
-        auto eng = mxw::create_cpu_engine();
+        std::ifstream probe(fp32_mxw, std::ios::binary);
+        if (!probe.good()) {
+            std::cout << "  [SKIP] FP32 model not present: " << fp32_mxw << "\n";
+        } else {
+            probe.close();
+            auto eng = mxw::create_cpu_engine();
         mxw::EngineConfig cfg;
         cfg.max_seq_len = 64;
         cfg.kv_dtype = mxw::KvCacheDtype::FP32;
@@ -375,12 +403,13 @@ int main(int argc, char** argv) {
         if (!pf_ok) all_ok = false;
         std::printf("  Prefill vs seq forward_token: prompt_max_diff=%.8f post_decode_max_diff=%.8f [%s]\n",
                     pf_max_diff, pf_step1_diff, pf_ok ? "PASS" : "FAIL");
+        }
     }
 
     // ------------------------------------------------------------------------
-    // 3. Q4_S-PTQ Engine (FP32 KV & INT8 KV): Sanity, 16-Token Greedy, Prefill Consistency
+    // 3. Quantized Model Engine (FP32 KV & INT8 KV): Sanity, 16-Token Greedy, Prefill Consistency
     // ------------------------------------------------------------------------
-    std::cout << "\n=== 3. Q4_S-PTQ CPU Engine (FP32 KV & INT8 KV) ===\n";
+    std::cout << "\n=== 3. Quantized CPU Engine (" << ptq_mxw << ") ===\n";
     for (int kv_mode = 0; kv_mode < 2; ++kv_mode) {
         const auto kv_dt = (kv_mode == 0) ? mxw::KvCacheDtype::FP32 : mxw::KvCacheDtype::INT8;
         const char* label = (kv_mode == 0) ? "PTQ Q4_S + FP32 KV" : "PTQ Q4_S + INT8 KV";
@@ -457,7 +486,9 @@ int main(int argc, char** argv) {
     // 4. Multi-Turn / SWA-Wraparound Check (270 tokens > W=256)
     // ------------------------------------------------------------------------
     std::cout << "\n=== 4. SWA Ring-Buffer Wraparound Check (270 tokens > W=256) ===\n";
-    {
+    if (skip_swa) {
+        std::cout << "  [SKIP] --skip-swa specified\n";
+    } else {
         auto eng = mxw::create_cpu_engine();
         mxw::EngineConfig cfg;
         cfg.max_seq_len = 320;
