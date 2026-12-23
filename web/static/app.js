@@ -525,6 +525,7 @@
     let thinkStartTs = 0;
     let thinkTimer = null;
     let thinkFinished = false;
+    let thinkRoundBreakPending = false;
     const seenUrls = new Set();
 
     copyBtn.addEventListener("click", async () => {
@@ -541,14 +542,17 @@
     });
 
     function startThinkTimer() {
-      if (thinkStartTs) return;
-      thinkStartTs = performance.now();
+      if (!thinkStartTs) {
+        thinkStartTs = performance.now();
+      }
       thinkPulse.hidden = false;
-      thinkLabel.textContent = "Denkt nach… (0,1s)";
-      thinkTimer = setInterval(() => {
-        if (thinkFinished) return;
-        thinkLabel.textContent = "Denkt nach… (" + formatDurationSec(performance.now() - thinkStartTs) + ")";
-      }, 100);
+      thinkLabel.textContent = "Denkt nach… (" + formatDurationSec(performance.now() - thinkStartTs) + ")";
+      if (!thinkTimer) {
+        thinkTimer = setInterval(() => {
+          if (thinkFinished) return;
+          thinkLabel.textContent = "Denkt nach… (" + formatDurationSec(performance.now() - thinkStartTs) + ")";
+        }, 100);
+      }
     }
 
     function finishThinking() {
@@ -569,6 +573,13 @@
     function appendThink(chunk) {
       if (!chunk) return;
       thinkBox.hidden = false;
+      if (thinkRoundBreakPending) {
+        thinkRoundBreakPending = false;
+        thinkFinished = false;
+        if (rawThink && !rawThink.endsWith("\n\n") && !chunk.startsWith("\n")) {
+          rawThink += rawThink.endsWith("\n") ? "\n" : "\n\n";
+        }
+      }
       if (!thinkFinished) startThinkTimer();
       rawThink += chunk;
       thinkContent.textContent = rawThink;
@@ -589,6 +600,7 @@
 
     function addToolEvent(name, args, running) {
       finishThinking();
+      thinkRoundBreakPending = true;
       toolActivity.hidden = false;
       const chip = document.createElement("div");
       chip.className = "tool-chip" + (running ? " running" : "");

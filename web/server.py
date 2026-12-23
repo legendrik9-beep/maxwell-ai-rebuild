@@ -25,7 +25,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mxw.server")
 
-MAX_TOOL_ROUNDS = 3
+MAX_TOOL_ROUNDS = 5
+TOOL_LIMIT_SYNTHESIS_PROMPT = (
+    "Tool call limit reached. Do not call any more tools. "
+    "Answer the user's question now using the information gathered so far, "
+    "or state clearly what could not be retrieved."
+)
+EMPTY_FALLBACK_CONTENT = (
+    "Ich konnte anhand der bisherigen Suchergebnisse leider keine vollständige Antwort "
+    "erzeugen. Bitte formuliere die Frage etwas spezifischer oder versuche es erneut."
+)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
@@ -99,9 +108,9 @@ async def _execute_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             return {
                 "name": name,
                 "arguments": {"url": url},
-                "ok": True,
+                "ok": not bool(res.get("blocked", False)),
                 "provider": "httpx",
-                "sources": [res["source"]],
+                "sources": [res["source"]] if not res.get("blocked", False) else [],
                 "text": res["text"],
             }
         except SSRFBlockedError as exc:
@@ -238,9 +247,11 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             next_cmd = "user"
             next_payload = user_content
             tool_round = 0
+            forced_synthesis = False
 
             while True:
                 round_done: dict[str, Any] | None = None
+                round_has_think = False
                 async for ev in worker.stream_turn(
                     next_cmd,
                     next_payload,
@@ -260,6 +271,14 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                         if not txt:
                             continue
                         if ch == "think":
+                            if not round_has_think:
+                                round_has_think = True
+                                if thinking_parts:
+                                    tail = "".join(thinking_parts[-2:])
+                                    if not tail.endswith("\n\n") and not txt.startswith("\n\n"):
+                                        sep = "\n" if (tail.endswith("\n") or txt.startswith("\n")) else "\n\n"
+                                        thinking_parts.append(sep)
+                                        yield _sse("think", {"text": sep})
                             thinking_parts.append(txt)
                             yield _sse("think", {"text": txt})
                         elif ch == "content":
@@ -293,70 +312,91 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     }
                 )
 
-                if finish_reason == "tool_call" and req.web_search and tool_round < MAX_TOOL_ROUNDS:
-                    raw_calls = str(round_done.get("tool_call_raw", ""))
-                    parsed_calls = parse_tool_calls(raw_calls)
-                    if not parsed_calls:
-                        break
+                if finish_reason == "tool_call" and req.web_search:
+                    if not forced_synthesis and tool_round < MAX_TOOL_ROUNDS:
+                        raw_calls = str(round_done.get("tool_call_raw", ""))
+                        parsed_calls = parse_tool_calls(raw_calls)
+                        if not parsed_calls:
+                            break
 
-                    tool_round += 1
-                    response_blocks: list[str] = []
+                        tool_round += 1
+                        response_blocks: list[str] = []
 
-                    for call in parsed_calls:
-                        call_name = call["name"]
-                        call_args = call["arguments"]
-                        yield _sse(
-                            "tool_call",
-                            {
+                        for call in parsed_calls:
+                            call_name = call["name"]
+                            call_args = call["arguments"]
+                            yield _sse(
+                                "tool_call",
+                                {
+                                    "round": tool_round,
+                                    "name": call_name,
+                                    "arguments": call_args,
+                                },
+                            )
+
+                            result = await _execute_tool(call_name, call_args)
+                            for src in result["sources"]:
+                                u = src.get("url", "")
+                                if u and u not in seen_urls:
+                                    seen_urls.add(u)
+                                    sources.append(src)
+
+                            tool_event = {
                                 "round": tool_round,
                                 "name": call_name,
-                                "arguments": call_args,
-                            },
-                        )
-
-                        result = await _execute_tool(call_name, call_args)
-                        for src in result["sources"]:
-                            u = src.get("url", "")
-                            if u and u not in seen_urls:
-                                seen_urls.add(u)
-                                sources.append(src)
-
-                        tool_event = {
-                            "round": tool_round,
-                            "name": call_name,
-                            "arguments": result["arguments"],
-                            "ok": result["ok"],
-                            "provider": result["provider"],
-                            "sources": result["sources"],
-                            "preview": result["text"][:300],
-                        }
-                        tool_events.append(tool_event)
-
-                        yield _sse(
-                            "tool_result",
-                            {
-                                "round": tool_round,
-                                "name": call_name,
+                                "arguments": result["arguments"],
                                 "ok": result["ok"],
                                 "provider": result["provider"],
                                 "sources": result["sources"],
-                                "chars": len(result["text"]),
+                                "preview": result["text"][:300],
+                            }
+                            tool_events.append(tool_event)
+
+                            yield _sse(
+                                "tool_result",
+                                {
+                                    "round": tool_round,
+                                    "name": call_name,
+                                    "ok": result["ok"],
+                                    "provider": result["provider"],
+                                    "sources": result["sources"],
+                                    "chars": len(result["text"]),
+                                },
+                            )
+                            response_blocks.append(result["text"])
+
+                        yield _sse(
+                            "status",
+                            {
+                                "phase": "tool_response",
+                                "round": tool_round,
+                                "ctx": last_ctx,
+                                "max_seq": last_max_seq,
                             },
                         )
-                        response_blocks.append(result["text"])
+                        next_cmd = "tool_response"
+                        next_payload = "\n\n---\n\n".join(response_blocks)
+                        continue
 
-                    yield _sse(
-                        "status",
-                        {
-                            "phase": "tool_response",
-                            "round": tool_round,
-                            "ctx": last_ctx,
-                            "max_seq": last_max_seq,
-                        },
-                    )
-                    next_cmd = "tool_response"
-                    next_payload = "\n\n---\n\n".join(response_blocks)
-                    continue
+                    if not forced_synthesis:
+                        forced_synthesis = True
+                        yield _sse(
+                            "status",
+                            {
+                                "phase": "tool_response",
+                                "round": tool_round,
+                                "synthesis": True,
+                                "ctx": last_ctx,
+                                "max_seq": last_max_seq,
+                            },
+                        )
+                        next_cmd = "tool_response"
+                        next_payload = TOOL_LIMIT_SYNTHESIS_PROMPT
+                        continue
+
+                    # Model still emitted a tool_call during the forced synthesis round.
+                    finish_reason = "tool_limit"
+                    break
 
                 break
 
@@ -364,6 +404,9 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             final_content = "".join(content_parts).strip()
             if finish_reason == "aborted" and not final_content:
                 final_content = "[Aborted]"
+            elif not final_content:
+                final_content = EMPTY_FALLBACK_CONTENT
+                yield _sse("content", {"text": final_content})
 
             total_prefill_tok = sum(r["prefill_tok"] for r in rounds_stats)
             total_decode_tok = sum(r["decode_tok"] for r in rounds_stats)

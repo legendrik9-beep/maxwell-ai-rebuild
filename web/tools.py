@@ -64,6 +64,8 @@ def build_system_prompt(web_search: bool = False, today: date | None = None) -> 
         "\nYou have access to web search tools. Use `web_search` when asked about current events, "
         "specific facts, release dates, or information that benefits from web verification, and "
         "use `fetch_page` only if you need more detail from a specific URL. "
+        "For current facts or weather, use specific queries (in German for German locations, e.g. "
+        "\"Wetter Aachen aktuell Temperatur\"), and do not repeatedly fetch blocked or JS-only pages. "
         "Cite key facts concisely based on the tool results."
     )
     return f"{base}{guidance}\n\n{render_tools_block()}"

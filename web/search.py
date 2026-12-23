@@ -7,6 +7,7 @@ import ipaddress
 import os
 import re
 import socket
+import sys
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
@@ -22,6 +23,45 @@ MAX_REDIRECTS = 3
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
     "Gecko/20100101 Firefox/128.0"
+)
+ACCEPT_LANGUAGE = "de-DE,de;q=0.9,en;q=0.8"
+
+UNUSABLE_PAGE_MSG = (
+    "Could not extract useful content (likely JavaScript-rendered or blocked). "
+    "Try a different source or search for a more specific query."
+)
+
+_STRONG_BLOCK_PATTERNS = (
+    "enable javascript",
+    "please enable javascript",
+    "javascript is required",
+    "javascript is disabled",
+    "turn on javascript",
+    "bitte aktivieren sie javascript",
+    "access denied",
+    "403 forbidden",
+    "too many requests",
+    "verify you are human",
+    "checking your browser",
+    "just a moment",
+    "attention required",
+    "pardon our interruption",
+)
+
+_COOKIE_WALL_PATTERNS = (
+    "accept cookies",
+    "accept all cookies",
+    "alle cookies akzeptieren",
+    "alle akzeptieren",
+    "cookie settings",
+    "cookie-einstellungen",
+    "manage cookies",
+    "privacy preferences",
+    "datenschutzeinstellungen",
+    "zustimmen und weiter",
+    "akzeptieren und weiter",
+    "wir verwenden cookies",
+    "we use cookies",
 )
 
 
@@ -193,8 +233,8 @@ async def _search_ddg_html(query: str, max_results: int) -> list[dict[str, str]]
         timeout=HTTP_TIMEOUT_S,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": ACCEPT_LANGUAGE,
         },
         follow_redirects=True,
     ) as client:
@@ -214,6 +254,36 @@ async def _search_ddg_html(query: str, max_results: int) -> list[dict[str, str]]
         title = a.get_text(" ", strip=True) or url
         snip_el = res.select_one(".result__snippet")
         snippet = snip_el.get_text(" ", strip=True) if snip_el else ""
+        out.append({"title": title, "url": url, "snippet": snippet})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+async def _search_ddg_lite(query: str, max_results: int) -> list[dict[str, str]]:
+    async with httpx.AsyncClient(
+        timeout=HTTP_TIMEOUT_S,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": ACCEPT_LANGUAGE,
+        },
+        follow_redirects=True,
+    ) as client:
+        resp = await client.post("https://lite.duckduckgo.com/lite/", data={"q": query})
+        resp.raise_for_status()
+        html = resp.text
+
+    soup = BeautifulSoup(html, "html.parser")
+    out: list[dict[str, str]] = []
+    links = soup.select("a.result-link")
+    snippets = soup.select("td.result-snippet")
+    for idx, a in enumerate(links):
+        url = _unwrap_ddg_redirect(a.get("href", "").strip())
+        if not url or not url.startswith(("http://", "https://")):
+            continue
+        title = a.get_text(" ", strip=True) or url
+        snippet = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
         out.append({"title": title, "url": url, "snippet": snippet})
         if len(out) >= max_results:
             break
@@ -245,20 +315,60 @@ async def web_search(query: str, max_results: int = 3) -> dict[str, Any]:
         try:
             sources = await _search_searxng(clean_query, limit)
         except Exception as exc:
-            errors.append(f"searxng: {exc}")
+            err_str = f"{type(exc).__name__}: {exc}"
+            errors.append(f"searxng: {err_str}")
+            print(f"[web_search] searxng error for {clean_query!r}: {err_str}", file=sys.stderr, flush=True)
     else:
         try:
             sources = await asyncio.to_thread(_search_ddgs_sync, clean_query, limit)
+            if not sources:
+                print(
+                    f"[web_search] ddgs returned 0 results for {clean_query!r}; falling back to ddg-html",
+                    file=sys.stderr,
+                    flush=True,
+                )
         except Exception as exc:
-            errors.append(f"ddgs: {exc}")
+            err_str = f"{type(exc).__name__}: {exc}"
+            errors.append(f"ddgs: {err_str}")
+            print(
+                f"[web_search] ddgs error for {clean_query!r}: {err_str}; falling back to ddg-html",
+                file=sys.stderr,
+                flush=True,
+            )
 
         if not sources:
             try:
                 sources = await _search_ddg_html(clean_query, limit)
                 if sources:
                     used_provider = "ddg-html"
+                else:
+                    print(
+                        f"[web_search] ddg-html returned 0 results for {clean_query!r}; falling back to ddg-lite",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             except Exception as exc:
-                errors.append(f"ddg-html: {exc}")
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"ddg-html: {err_str}")
+                print(
+                    f"[web_search] ddg-html error for {clean_query!r}: {err_str}; falling back to ddg-lite",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        if not sources:
+            try:
+                sources = await _search_ddg_lite(clean_query, limit)
+                if sources:
+                    used_provider = "ddg-lite"
+            except Exception as exc:
+                err_str = f"{type(exc).__name__}: {exc}"
+                errors.append(f"ddg-lite: {err_str}")
+                print(
+                    f"[web_search] ddg-lite error for {clean_query!r}: {err_str}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     text = _format_search_results(clean_query, sources)
     if not sources and errors:
@@ -289,6 +399,42 @@ def _extract_readable_text(html: str) -> tuple[str, str]:
     return title, cleaned
 
 
+def _is_unusable_extracted_text(extracted: str) -> bool:
+    """Detect very short, JS-only, blocked, or cookie-wall pages."""
+    text = (extracted or "").strip()
+    if len(text) < 150:
+        return True
+
+    lower = text.lower()
+    head = lower[:800]
+    if any(pat in head for pat in _STRONG_BLOCK_PATTERNS):
+        return True
+    if len(text) < 1800 and any(pat in lower for pat in _STRONG_BLOCK_PATTERNS):
+        return True
+
+    cookie_hits = sum(1 for pat in _COOKIE_WALL_PATTERNS if pat in lower)
+    if cookie_hits >= 1 and len(text) < 900:
+        return True
+    if cookie_hits >= 2 and len(text) < 2200:
+        return True
+
+    return False
+
+
+def _blocked_page_result(url: str, title: str = "") -> dict[str, Any]:
+    return {
+        "url": url,
+        "title": title or url,
+        "blocked": True,
+        "text": UNUSABLE_PAGE_MSG,
+        "source": {
+            "title": title or url,
+            "url": url,
+            "snippet": UNUSABLE_PAGE_MSG,
+        },
+    }
+
+
 async def fetch_page(url: str) -> dict[str, Any]:
     """Fetch a public web page safely (SSRF-checked, <= 512 KiB download, <= 3200 chars text)."""
     current_url = await validate_public_url(url)
@@ -301,6 +447,7 @@ async def fetch_page(url: str) -> dict[str, Any]:
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+            "Accept-Language": ACCEPT_LANGUAGE,
         },
         follow_redirects=False,
     ) as client:
@@ -314,6 +461,9 @@ async def fetch_page(url: str) -> dict[str, Any]:
                     current_url = await validate_public_url(next_url)
                     final_url = current_url
                     continue
+
+                if resp.status_code in (403, 429):
+                    return _blocked_page_result(final_url)
 
                 resp.raise_for_status()
                 content_type = (resp.headers.get("content-type") or "").lower()
@@ -332,6 +482,8 @@ async def fetch_page(url: str) -> dict[str, Any]:
         extracted = _clean_whitespace(raw_str)
     else:
         title, extracted = _extract_readable_text(raw_str)
+        if _is_unusable_extracted_text(extracted):
+            return _blocked_page_result(final_url, title=title)
 
     header = f"Page: {title}\nURL: {final_url}\n\n" if title else f"URL: {final_url}\n\n"
     capped_body = _truncate(extracted, max(200, MAX_FETCH_CHARS - len(header)))
@@ -340,6 +492,7 @@ async def fetch_page(url: str) -> dict[str, Any]:
     return {
         "url": final_url,
         "title": title or final_url,
+        "blocked": False,
         "text": full_text,
         "source": {
             "title": title or final_url,
