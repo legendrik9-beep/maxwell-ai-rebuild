@@ -25,7 +25,25 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mxw.server")
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
 MAX_TOOL_ROUNDS = 5
+MAX_FETCH_PAGES = _env_int("MXW_MAX_FETCH_PAGES", 2)
+THINK_BUDGET_TOOL = _env_int("MXW_THINK_BUDGET_TOOL", 0)
+THINK_BUDGET_FINAL = _env_int("MXW_THINK_BUDGET_FINAL", 0)
+FETCH_LIMIT_MSG = (
+    "Fetch limit reached (max 2 pages). Do NOT call fetch_page again; "
+    "answer the user now with the search snippets and fetched pages already provided."
+)
 TOOL_LIMIT_SYNTHESIS_PROMPT = (
     "Tool call limit reached. Do not call any more tools. "
     "Answer the user's question now using the information gathered so far, "
@@ -223,6 +241,15 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
         last_max_seq = worker.max_seq
 
         try:
+            yield _sse(
+                "status",
+                {
+                    "phase": "preparing",
+                    "ctx": last_ctx,
+                    "max_seq": last_max_seq,
+                },
+            )
+
             reset_info = await worker.ensure_chat_state(
                 chat_id=chat_id,
                 web_search=req.web_search,
@@ -247,9 +274,15 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             next_cmd = "user"
             next_payload = user_content
             tool_round = 0
+            successful_fetches = 0
             forced_synthesis = False
 
             while True:
+                round_think_budget = 0
+                if req.web_search and req.think:
+                    round_think_budget = (
+                        THINK_BUDGET_FINAL if (forced_synthesis or tool_round >= 1) else THINK_BUDGET_TOOL
+                    )
                 round_done: dict[str, Any] | None = None
                 round_has_think = False
                 async for ev in worker.stream_turn(
@@ -257,6 +290,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     next_payload,
                     think=req.think,
                     max_tokens=req.max_tokens,
+                    think_budget=round_think_budget,
                     temp=req.temp,
                     top_k=req.top_k,
                     top_p=req.top_p,
@@ -308,6 +342,9 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                         "prefill_tps": float(round_done.get("prefill_tps", 0.0)),
                         "decode_tok": int(round_done.get("decode_tok", 0)),
                         "decode_tps": float(round_done.get("decode_tps", 0.0)),
+                        "think_tok": int(round_done.get("think_tok", 0)),
+                        "think_forced": bool(round_done.get("think_forced", False)),
+                        "think_budget": round_think_budget,
                         "ctx": last_ctx,
                     }
                 )
@@ -334,7 +371,20 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                                 },
                             )
 
-                            result = await _execute_tool(call_name, call_args)
+                            if call_name == "fetch_page" and successful_fetches >= MAX_FETCH_PAGES:
+                                url = str(call_args.get("url", "")).strip()
+                                result = {
+                                    "name": call_name,
+                                    "arguments": {"url": url},
+                                    "ok": False,
+                                    "provider": "limit",
+                                    "sources": [],
+                                    "text": FETCH_LIMIT_MSG,
+                                }
+                            else:
+                                result = await _execute_tool(call_name, call_args)
+                                if call_name == "fetch_page" and result["ok"]:
+                                    successful_fetches += 1
                             for src in result["sources"]:
                                 u = src.get("url", "")
                                 if u and u not in seen_urls:

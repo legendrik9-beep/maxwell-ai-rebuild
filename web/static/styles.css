@@ -621,6 +621,12 @@ textarea {
   color: var(--text);
 }
 
+.tool-chip.error {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: var(--danger-soft);
+  color: var(--text-muted);
+}
+
 .tool-chip em {
   font-style: normal;
   color: var(--text);
