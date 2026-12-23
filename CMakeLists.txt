@@ -58,6 +58,8 @@ if(CMAKE_CUDA_COMPILER)
     target_link_libraries(mxw_cuda_engine PUBLIC mxw_cuda_kernels CUDA::cudart)
     add_executable(test_cuda_engine tests/test_cuda_engine.cpp)
     target_link_libraries(test_cuda_engine PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
+    add_executable(test_lfm3_cuda tests/test_lfm3_cuda.cpp)
+    target_link_libraries(test_lfm3_cuda PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
     target_link_libraries(test_lfm3_cpu PRIVATE mxw_cuda_engine CUDA::cudart)
 endif()
 

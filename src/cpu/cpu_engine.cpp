@@ -228,6 +228,18 @@ struct KvPool {
         }
     }
 
+    void copy_from(const KvPool& src) {
+        if (dtype == KvCacheDtype::FP32) {
+            if (!k_f32.empty()) std::memcpy(k_f32.data(), src.k_f32.data(), k_f32.size() * sizeof(float));
+            if (!v_f32.empty()) std::memcpy(v_f32.data(), src.v_f32.data(), v_f32.size() * sizeof(float));
+        } else {
+            if (!k_i8.empty()) std::memcpy(k_i8.data(), src.k_i8.data(), k_i8.size());
+            if (!v_i8.empty()) std::memcpy(v_i8.data(), src.v_i8.data(), v_i8.size());
+            if (!k_sc.empty()) std::memcpy(k_sc.data(), src.k_sc.data(), k_sc.size() * sizeof(float));
+            if (!v_sc.empty()) std::memcpy(v_sc.data(), src.v_sc.data(), v_sc.size() * sizeof(float));
+        }
+    }
+
     void reset() {
         if (dtype == KvCacheDtype::FP32) {
             std::fill(k_f32.begin(), k_f32.end(), 0.0f);
@@ -480,12 +492,17 @@ public:
         if (num_swa_attn_ > 0) {
             const uint32_t swa_cap = std::min(cfg_.max_seq_len, swa_window_);
             kv_bytes += swa_kv_.allocate(num_swa_attn_, swa_cap, nKV, D, cfg_.kv_dtype);
+            kv_bytes += swa_kv_snap_.allocate(num_swa_attn_, swa_cap, nKV, D, cfg_.kv_dtype);
         } else {
             swa_kv_.allocate(0, 0, nKV, D, cfg_.kv_dtype);
+            swa_kv_snap_.allocate(0, 0, nKV, D, cfg_.kv_dtype);
         }
         const size_t conv_slots = static_cast<size_t>(num_conv_) * H * conv_hist_;
         conv_state_.assign(conv_slots, 0.0f);
-        kv_bytes += conv_slots * sizeof(float);
+        conv_state_snap_.assign(conv_slots, 0.0f);
+        kv_bytes += 2ull * conv_slots * sizeof(float);
+        snapshot_valid_ = false;
+        snapshot_history_len_ = 0;
 
         mem_.weights_bytes = file_.file_size() - h.data_offset;
         mem_.kv_cache_bytes = kv_bytes;
@@ -502,6 +519,34 @@ public:
         std::fill(conv_state_.begin(), conv_state_.end(), 0.0f);
         std::fill(history_.begin(), history_.end(), kInvalidToken);
         history_len_ = 0;
+        snapshot_valid_ = false;
+        snapshot_history_len_ = 0;
+    }
+
+    bool save_state_snapshot() override {
+        if (num_conv_ == 0 && num_swa_attn_ == 0) return true;
+        if (!conv_state_.empty()) {
+            std::memcpy(conv_state_snap_.data(), conv_state_.data(), conv_state_.size() * sizeof(float));
+        }
+        if (num_swa_attn_ > 0) {
+            swa_kv_snap_.copy_from(swa_kv_);
+        }
+        snapshot_history_len_ = history_len_;
+        snapshot_valid_ = true;
+        return true;
+    }
+
+    bool restore_state_snapshot() override {
+        if (num_conv_ == 0 && num_swa_attn_ == 0) return true;
+        if (!snapshot_valid_) return false;
+        if (!conv_state_.empty()) {
+            std::memcpy(conv_state_.data(), conv_state_snap_.data(), conv_state_.size() * sizeof(float));
+        }
+        if (num_swa_attn_ > 0) {
+            swa_kv_.copy_from(swa_kv_snap_);
+        }
+        history_len_ = snapshot_history_len_;
+        return true;
     }
 
     const MxwHeader& model_config() const override { return file_.header(); }
@@ -840,7 +885,11 @@ private:
 
     KvPool full_kv_;
     KvPool swa_kv_;
+    KvPool swa_kv_snap_;
     std::vector<float> conv_state_;
+    std::vector<float> conv_state_snap_;
+    bool snapshot_valid_ = false;
+    size_t snapshot_history_len_ = 0;
 
     std::vector<uint32_t> history_;
     std::vector<uint32_t> seen_stamp_;

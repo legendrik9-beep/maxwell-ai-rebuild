@@ -251,19 +251,19 @@ int main(int argc, char** argv) {
     }
 
 #ifdef MXW_ENABLE_CUDA
-    // Verify CUDA backend cleanly rejects LFM3 with exact message
+    // Verify CUDA backend loads LFM3 cleanly (Phase 2B hybrid backend)
     {
         auto cuda_eng = mxw::create_cuda_engine();
         mxw::EngineConfig ccfg;
         ccfg.max_seq_len = 64;
         std::string cerr;
         const bool loaded = cuda_eng->load(ptq_mxw, ccfg, &cerr);
-        if (loaded || cerr != "LFM3 CUDA backend not yet implemented") {
-            std::cerr << "FAIL: CudaEngine::load(LFM3) returned loaded=" << loaded
-                      << " err='" << cerr << "'\n";
+        if (!loaded) {
+            std::cerr << "FAIL: CudaEngine::load(LFM3) failed: '" << cerr << "'\n";
             all_ok = false;
         } else {
-            std::cout << "PASS: CudaEngine::load(LFM3) cleanly rejected: \"" << cerr << "\"\n";
+            std::cout << "PASS: CudaEngine::load(LFM3) succeeded (weights="
+                      << (cuda_eng->memory_usage().weights_bytes / 1048576.0) << " MiB)\n";
         }
     }
 #endif

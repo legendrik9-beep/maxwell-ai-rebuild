@@ -71,6 +71,12 @@ public:
     /* Reset KV cache state for a new sequence without freeing arenas. */
     virtual void reset_kv_cache() = 0;
 
+    /* Save / restore recurrent hybrid state (ShortConv rolling state + SWA KV ring buffer)
+     * for lossless rewind (e.g., <think> stripping) without re-prefilling.
+     * Default no-op (returns true) for models without recurrent/ring state (e.g., Qwen3). */
+    virtual bool save_state_snapshot() { return true; }
+    virtual bool restore_state_snapshot() { return true; }
+
     virtual const MxwHeader&  model_config() const = 0;
     virtual EngineMemoryUsage memory_usage() const = 0;
     virtual BackendKind       backend_kind() const = 0;
