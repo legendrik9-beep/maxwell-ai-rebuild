@@ -425,7 +425,7 @@
           }
           if (Array.isArray(msg.tool_events) && msg.tool_events.length) {
             for (const te of msg.tool_events) {
-              ctrl.addToolEvent(te.name, te.arguments || {}, false);
+              ctrl.addToolEvent(te.name, te.arguments || {}, false, te.ok !== false);
             }
           }
           if (Array.isArray(msg.sources) && msg.sources.length) {
@@ -598,31 +598,32 @@
       }
     }
 
-    function addToolEvent(name, args, running) {
+    function addToolEvent(name, args, running, ok = true) {
       finishThinking();
       thinkRoundBreakPending = true;
       toolActivity.hidden = false;
+      const failed = !running && ok === false;
       const chip = document.createElement("div");
-      chip.className = "tool-chip" + (running ? " running" : "");
+      chip.className = "tool-chip" + (running ? " running" : "") + (failed ? " error" : "");
 
       if (running) {
         const sp = document.createElement("span");
         sp.className = "spinner";
         chip.appendChild(sp);
       } else {
-        const check = document.createElement("span");
-        check.textContent = "✓";
-        check.style.color = "var(--ok)";
-        chip.appendChild(check);
+        const icon = document.createElement("span");
+        icon.textContent = failed ? "✗" : "✓";
+        icon.style.color = failed ? "var(--danger)" : "var(--ok)";
+        chip.appendChild(icon);
       }
 
       const txt = document.createElement("span");
       const em = document.createElement("em");
       if (name === "web_search") {
-        txt.textContent = running ? "Sucht im Web:" : "Gesucht:";
+        txt.textContent = running ? "Sucht im Web:" : (failed ? "Suche fehlgeschlagen:" : "Gesucht:");
         em.textContent = (args && args.query) || "";
       } else if (name === "fetch_page") {
-        txt.textContent = running ? "Liest Seite:" : "Gelesen:";
+        txt.textContent = running ? "Liest Seite:" : (failed ? "Nicht gelesen:" : "Gelesen:");
         em.textContent = extractDomain((args && args.url) || "");
       } else {
         txt.textContent = name + ":";
@@ -635,20 +636,28 @@
       return chip;
     }
 
-    function markLastToolDone(chip) {
+    function markLastToolDone(chip, ok = true) {
       if (!chip) return;
+      const failed = ok === false;
       chip.classList.remove("running");
+      if (failed) {
+        chip.classList.add("error");
+      }
       const sp = chip.querySelector(".spinner");
       if (sp) {
-        const check = document.createElement("span");
-        check.textContent = "✓";
-        check.style.color = "var(--ok)";
-        sp.replaceWith(check);
+        const icon = document.createElement("span");
+        icon.textContent = failed ? "✗" : "✓";
+        icon.style.color = failed ? "var(--danger)" : "var(--ok)";
+        sp.replaceWith(icon);
       }
       const firstSpan = chip.querySelector("span:nth-child(2)");
       if (firstSpan) {
-        if (firstSpan.textContent === "Sucht im Web:") firstSpan.textContent = "Gesucht:";
-        if (firstSpan.textContent === "Liest Seite:") firstSpan.textContent = "Gelesen:";
+        if (firstSpan.textContent === "Sucht im Web:") {
+          firstSpan.textContent = failed ? "Suche fehlgeschlagen:" : "Gesucht:";
+        }
+        if (firstSpan.textContent === "Liest Seite:") {
+          firstSpan.textContent = failed ? "Nicht gelesen:" : "Gelesen:";
+        }
       }
     }
 
@@ -861,7 +870,7 @@
         } else if (evName === "tool_call") {
           currentToolChip = asst.addToolEvent(data.name, data.arguments || {}, true);
         } else if (evName === "tool_result") {
-          asst.markLastToolDone(currentToolChip);
+          asst.markLastToolDone(currentToolChip, data.ok !== false);
           currentToolChip = null;
           if (Array.isArray(data.sources)) {
             asst.setSources(data.sources);

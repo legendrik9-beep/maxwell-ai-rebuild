@@ -14,8 +14,8 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-MAX_SEARCH_CHARS = 2500
-MAX_FETCH_CHARS = 3200
+MAX_SEARCH_CHARS = 1600
+MAX_FETCH_CHARS = 2200
 MAX_FETCH_BYTES = 512 * 1024
 HTTP_TIMEOUT_S = 8.0
 MAX_REDIRECTS = 3
@@ -86,10 +86,32 @@ def _truncate(text: str, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
+def _strip_short_axis_runs(lines: list[str], max_len: int = 5, min_run: int = 4) -> list[str]:
+    """Drop contiguous runs of >= min_run ultra-short lines (e.g. chart axes like -10°, -5°, 0°, 5°)."""
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if len(lines[i]) <= max_len:
+            j = i + 1
+            while j < n and len(lines[j]) <= max_len:
+                j += 1
+            if (j - i) >= min_run:
+                i = j
+                continue
+            out.extend(lines[i:j])
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    return out
+
+
 def _clean_whitespace(text: str) -> str:
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
     non_empty = [ln for ln in lines if ln]
-    return "\n".join(non_empty)
+    cleaned = _strip_short_axis_runs(non_empty)
+    return "\n".join(cleaned)
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
@@ -291,7 +313,7 @@ async def _search_ddg_lite(query: str, max_results: int) -> list[dict[str, str]]
 
 
 async def web_search(query: str, max_results: int = 3) -> dict[str, Any]:
-    """Run web search and return structured sources plus a K620-friendly text block (<= 2500 chars)."""
+    """Run web search and return structured sources plus a K620-friendly text block (<= 1600 chars)."""
     clean_query = (query or "").strip()
     if not clean_query:
         return {
@@ -388,7 +410,29 @@ def _extract_readable_text(html: str) -> tuple[str, str]:
     if soup.title and soup.title.string:
         title = re.sub(r"\s+", " ", soup.title.string).strip()
 
-    for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "svg", "iframe", "aside"]):
+    for tag in soup(
+        [
+            "script",
+            "style",
+            "nav",
+            "footer",
+            "header",
+            "noscript",
+            "svg",
+            "iframe",
+            "aside",
+            "select",
+            "option",
+            "optgroup",
+            "datalist",
+            "form",
+            "button",
+            "input",
+            "label",
+            "menu",
+            "dialog",
+        ]
+    ):
         tag.decompose()
 
     root = soup.find("main") or soup.find("article") or soup.body or soup
@@ -436,7 +480,7 @@ def _blocked_page_result(url: str, title: str = "") -> dict[str, Any]:
 
 
 async def fetch_page(url: str) -> dict[str, Any]:
-    """Fetch a public web page safely (SSRF-checked, <= 512 KiB download, <= 3200 chars text)."""
+    """Fetch a public web page safely (SSRF-checked, <= 512 KiB download, <= 2200 chars text)."""
     current_url = await validate_public_url(url)
     final_url = current_url
     content_bytes = bytearray()

@@ -361,6 +361,7 @@ class MxwWorker:
         *,
         think: bool = True,
         max_tokens: int = 1024,
+        think_budget: int = 0,
         temp: float = 0.2,
         top_k: int = 20,
         top_p: float = 0.95,
@@ -382,6 +383,8 @@ class MxwWorker:
             "presence_penalty": float(presence_penalty),
             "repetition_penalty": float(repetition_penalty),
         }
+        if think_budget > 0:
+            payload["think_budget"] = int(think_budget)
         if seed is not None:
             payload["seed"] = int(seed)
 

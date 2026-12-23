@@ -55,18 +55,19 @@ def build_system_prompt(web_search: bool = False, today: date | None = None) -> 
     current_date = (today or date.today()).isoformat()
     base = (
         f"You are a helpful, accurate, and concise assistant.\n"
-        f"Current date: {current_date}."
+        f"Current date: {current_date} (treat this date as authoritative; "
+        f"do not fall back to older years from training data or web texts)."
     )
     if not web_search:
         return base
 
     guidance = (
-        "\nYou have access to web search tools. Use `web_search` when asked about current events, "
-        "specific facts, release dates, or information that benefits from web verification, and "
-        "use `fetch_page` only if you need more detail from a specific URL. "
-        "For current facts or weather, use specific queries (in German for German locations, e.g. "
-        "\"Wetter Aachen aktuell Temperatur\"), and do not repeatedly fetch blocked or JS-only pages. "
-        "Cite key facts concisely based on the tool results."
+        "\nYou have access to web search tools. Use `web_search` for current events, "
+        "weather, release dates, or facts needing verification (use German queries for "
+        "German locations, e.g. \"Wetter Aachen aktuell Temperatur\"). "
+        "If the search snippets already answer the question sufficiently, do NOT call `fetch_page`. "
+        "Never make more than 1-2 `fetch_page` calls per user request, and do not retry blocked or JS-only pages. "
+        "Answer concisely based on the tool results."
     )
     return f"{base}{guidance}\n\n{render_tools_block()}"
 

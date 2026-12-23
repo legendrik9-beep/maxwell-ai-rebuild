@@ -1302,6 +1302,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                          const std::string& content,
                          bool think_enabled,
                          uint32_t max_tokens,
+                         uint32_t think_budget,
                          const mxw::SamplingParams& sampling,
                          ReplState& state) {
     const MxwHeader& hdr = engine.model_config();
@@ -1417,18 +1418,49 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     bool aborted = false;
     uint32_t pending_tok = 0;
     bool has_pending = false;
+    uint32_t think_tokens = 0;
+    uint32_t visible_tokens = 0;
+    bool think_forced = false;
+    constexpr uint32_t kDefaultThinkSafetyLimit = 1024u;
+    const uint32_t effective_think_limit = (think_budget > 0) ? think_budget : kDefaultThinkSafetyLimit;
     std::vector<uint32_t> generated_ids;
     if (think_enabled) {
-        generated_ids.reserve(max_tokens);
+        const size_t reserve_n = static_cast<size_t>(max_tokens) +
+                                 static_cast<size_t>(think_budget > 0 ? think_budget : 256u) + 2u;
+        generated_ids.reserve(reserve_n);
     }
 
-    for (uint32_t step = 0; step < max_tokens; ++step) {
+    while (true) {
+        if (!in_think && visible_tokens >= max_tokens) break;
+        if (st.generated_tokens >= static_cast<size_t>(max_tokens) + static_cast<size_t>(effective_think_limit) + 2u) {
+            break;
+        }
         if (g_stdio_abort != 0) {
             aborted = true;
             break;
         }
+        const bool force_think_end = (in_think && think_tokens >= effective_think_limit);
         uint32_t next_tok = mxw::kInvalidToken;
-        if (!has_pending) {
+        if (force_think_end) {
+            if (has_pending) {
+                if (state.current_pos >= base_opts.max_seq - 1) {
+                    hit_ctx_limit = true;
+                    break;
+                }
+                const auto t0 = Clock::now();
+                if (!engine.forward_token(pending_tok, state.current_pos, false, &err)) {
+                    emitter.flush_all();
+                    emit_json_error("decode failed: " + err);
+                    return;
+                }
+                ++state.current_pos;
+                const auto t1 = Clock::now();
+                st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++st.decode_steps;
+            }
+            next_tok = sid.think_end;
+            think_forced = true;
+        } else if (!has_pending) {
             next_tok = engine.sample_next_token(sampling);
         } else {
             if (state.current_pos >= base_opts.max_seq - 1) {
@@ -1484,10 +1516,12 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             if (!tool_call_raw.empty()) tool_call_raw += "\n\n";
             tool_call_raw += piece;
             emitter.push(piece);
+            ++visible_tokens;
         } else if (in_tool_call) {
             const std::string piece = tok.decode_token(next_tok);
             tool_call_raw += piece;
             emitter.push(piece);
+            ++visible_tokens;
             if (sid.tool_call_end != mxw::kInvalidToken && next_tok == sid.tool_call_end) {
                 emitter.flush_all();
                 in_tool_call = false;
@@ -1497,6 +1531,11 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
         } else {
             emitter.set_channel(in_think ? "think" : "content");
             emitter.push(tok.decode_token(next_tok));
+            if (in_think) {
+                ++think_tokens;
+            } else {
+                ++visible_tokens;
+            }
         }
 
         ++st.generated_tokens;
@@ -1584,13 +1623,14 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                                   ? (static_cast<double>(st.decode_steps) * 1000.0 / st.decode_ms)
                                   : 0.0;
 
-    char tail[256];
+    char tail[320];
     std::snprintf(tail, sizeof(tail),
                   "\",\"ctx\":%u,\"max_seq\":%u,\"prefill_tok\":%zu,\"prefill_tps\":%.2f,"
-                  "\"decode_tok\":%zu,\"decode_tps\":%.2f}",
+                  "\"decode_tok\":%zu,\"decode_tps\":%.2f,\"think_tok\":%u,\"think_forced\":%s}",
                   state.current_pos, base_opts.max_seq,
                   st.prefill_tokens, std::isfinite(prefill_tps) ? prefill_tps : 0.0,
-                  st.generated_tokens, std::isfinite(decode_tps) ? decode_tps : 0.0);
+                  st.generated_tokens, std::isfinite(decode_tps) ? decode_tps : 0.0,
+                  think_tokens, think_forced ? "true" : "false");
 
     std::string done_line;
     done_line.reserve(tool_call_raw.size() + 320);
@@ -1668,51 +1708,53 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
                     continue;
                 }
             }
+            std::vector<HistoryMessage> replay_history;
             auto hist_it = obj.find("history");
             if (hist_it != obj.end() && hist_it->second.kind != JsonVal::Kind::Null) {
                 if (hist_it->second.kind != JsonVal::Kind::HistoryArray) {
                     emit_json_error("'history' must be an array of {role, content} objects");
                     continue;
                 }
-                if (!hist_it->second.history.empty()) {
-                    std::vector<uint32_t> replay_tokens;
-                    std::string hist_err;
-                    if (!build_history_replay_tokens(sid, tok, active_system_prompt,
-                                                     hist_it->second.history, is_lfm3,
-                                                     replay_tokens, hist_err)) {
-                        emit_json_error(hist_err);
-                        continue;
-                    }
-                    if (replay_tokens.size() >= opts.max_seq - 1) {
-                        char buf[160];
-                        std::snprintf(buf, sizeof(buf),
-                                      "history exceeds max_seq: need=%zu, max_seq=%u",
-                                      replay_tokens.size(), opts.max_seq);
-                        emit_json_error(buf);
-                        continue;
-                    }
-                    std::string prefill_err;
-                    const auto t0 = Clock::now();
-                    if (!engine.prefill(replay_tokens.data(), replay_tokens.size(), 0, &prefill_err)) {
-                        emit_json_error("history prefill failed: " + prefill_err);
-                        continue;
-                    }
-                    const auto t1 = Clock::now();
-                    const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    const double prefill_tps = (prefill_ms > 0.0)
-                                                   ? (static_cast<double>(replay_tokens.size()) * 1000.0 / prefill_ms)
-                                                   : 0.0;
-                    state.current_pos = static_cast<uint32_t>(replay_tokens.size());
-                    state.bos_sent = is_lfm3;
-                    state.has_assistant_turn = false;
-                    char ok_buf[192];
-                    std::snprintf(ok_buf, sizeof(ok_buf),
-                                  "{\"type\":\"reset_ok\",\"ctx\":%u,\"prefill_tok\":%zu,\"prefill_tps\":%.2f}",
-                                  state.current_pos, replay_tokens.size(),
-                                  std::isfinite(prefill_tps) ? prefill_tps : 0.0);
-                    emit_json_line(ok_buf);
+                replay_history = hist_it->second.history;
+            }
+            if (!replay_history.empty() || !active_system_prompt.empty()) {
+                std::vector<uint32_t> replay_tokens;
+                std::string hist_err;
+                if (!build_history_replay_tokens(sid, tok, active_system_prompt,
+                                                 replay_history, is_lfm3,
+                                                 replay_tokens, hist_err)) {
+                    emit_json_error(hist_err);
                     continue;
                 }
+                if (replay_tokens.size() >= opts.max_seq - 1) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "history exceeds max_seq: need=%zu, max_seq=%u",
+                                  replay_tokens.size(), opts.max_seq);
+                    emit_json_error(buf);
+                    continue;
+                }
+                std::string prefill_err;
+                const auto t0 = Clock::now();
+                if (!engine.prefill(replay_tokens.data(), replay_tokens.size(), 0, &prefill_err)) {
+                    emit_json_error("history prefill failed: " + prefill_err);
+                    continue;
+                }
+                const auto t1 = Clock::now();
+                const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                const double prefill_tps = (prefill_ms > 0.0)
+                                               ? (static_cast<double>(replay_tokens.size()) * 1000.0 / prefill_ms)
+                                               : 0.0;
+                state.current_pos = static_cast<uint32_t>(replay_tokens.size());
+                state.bos_sent = is_lfm3;
+                state.has_assistant_turn = false;
+                char ok_buf[192];
+                std::snprintf(ok_buf, sizeof(ok_buf),
+                              "{\"type\":\"reset_ok\",\"ctx\":%u,\"prefill_tok\":%zu,\"prefill_tps\":%.2f}",
+                              state.current_pos, replay_tokens.size(),
+                              std::isfinite(prefill_tps) ? prefill_tps : 0.0);
+                emit_json_line(ok_buf);
+                continue;
             }
             emit_json_line("{\"type\":\"reset_ok\",\"ctx\":0}");
             continue;
@@ -1733,6 +1775,11 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
             auto mt_it = obj.find("max_tokens");
             if (mt_it != obj.end() && mt_it->second.kind == JsonVal::Kind::Number && mt_it->second.num >= 1.0) {
                 max_tokens = static_cast<uint32_t>(mt_it->second.num);
+            }
+            uint32_t think_budget = 0;
+            auto tb_it = obj.find("think_budget");
+            if (tb_it != obj.end() && tb_it->second.kind == JsonVal::Kind::Number && tb_it->second.num >= 0.0) {
+                think_budget = static_cast<uint32_t>(tb_it->second.num);
             }
 
             mxw::SamplingParams sampling;
@@ -1772,7 +1819,7 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
 
             run_stdio_json_turn(engine, tok, opts, sid, active_system_prompt,
                                 /*is_tool_response=*/(cmd == "tool_response"),
-                                content_it->second.str, think_enabled, max_tokens, sampling, state);
+                                content_it->second.str, think_enabled, max_tokens, think_budget, sampling, state);
             continue;
         }
 
