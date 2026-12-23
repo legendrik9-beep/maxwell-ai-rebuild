@@ -54,9 +54,33 @@ public:
         if (!f) { set_err(err, "cannot open " + path); return false; }
         struct Closer { FILE* f; ~Closer() { if (f) std::fclose(f); } } closer{f};
 
+        if (fseeko(f, 0, SEEK_END) != 0) { set_err(err, "cannot seek .mxw file"); return false; }
+        const off_t fsize_off = ftello(f);
+        if (fsize_off < (off_t)sizeof(MxwHeader) || fseeko(f, 0, SEEK_SET) != 0) {
+            set_err(err, "invalid .mxw file size"); return false;
+        }
+        const uint64_t file_size = (uint64_t)fsize_off;
+
         if (std::fread(&hdr_, sizeof(hdr_), 1, f) != 1 || hdr_.magic != MXW_MAGIC || hdr_.version != MXW_FORMAT_VERSION ||
-            hdr_.arch_id != MXW_ARCH_QWEN3) {
+            hdr_.arch_id != MXW_ARCH_QWEN3 || hdr_.header_size != sizeof(MxwHeader)) {
             set_err(err, "bad .mxw header"); return false;
+        }
+        if (hdr_.total_file_size != file_size) {
+            set_err(err, "file size mismatch against header.total_file_size"); return false;
+        }
+        if ((hdr_.data_offset % MXW_ALIGNMENT) != 0 ||
+            hdr_.data_offset < sizeof(MxwHeader) ||
+            hdr_.data_offset > file_size) {
+            set_err(err, "header.data_offset invalid or not 256-byte aligned"); return false;
+        }
+        if (hdr_.tensor_table_offset < sizeof(MxwHeader) ||
+            hdr_.tensor_table_offset > hdr_.data_offset) {
+            set_err(err, "header.tensor_table_offset out of bounds"); return false;
+        }
+        const uint64_t avail_table = hdr_.data_offset - hdr_.tensor_table_offset;
+        if (hdr_.num_tensors == 0 ||
+            (uint64_t)hdr_.num_tensors > avail_table / sizeof(MxwTensorDesc)) {
+            set_err(err, "corrupted num_tensors or tensor table size"); return false;
         }
         std::vector<MxwTensorDesc> td(hdr_.num_tensors);
         if (fseeko(f, (off_t)hdr_.tensor_table_offset, SEEK_SET) != 0 ||
@@ -74,18 +98,76 @@ public:
             set_err(err, "unsupported model shape / max_seq_len for CUDA engine"); return false;
         }
 
+        // ---- validate every tensor descriptor before mapping or GPU allocation ----
+        auto validate_desc = [&](const MxwTensorDesc& d) -> bool {
+            if ((d.data_offset % MXW_ALIGNMENT) != 0 || (d.data_bytes % MXW_ALIGNMENT) != 0) {
+                set_err(err, "tensor descriptor not 256-byte aligned"); return false;
+            }
+            if (d.data_offset < hdr_.data_offset || d.data_offset > file_size ||
+                d.data_bytes > file_size - d.data_offset) {
+                set_err(err, "tensor payload exceeds file bounds"); return false;
+            }
+            if ((d.scales_offset % MXW_ALIGNMENT) != 0 || d.scales_offset > d.data_bytes) {
+                set_err(err, "tensor scales_offset invalid or misaligned"); return false;
+            }
+            if (d.rows == 0 || d.cols == 0) {
+                set_err(err, "tensor has zero dimension"); return false;
+            }
+            const uint64_t elems = (uint64_t)d.rows * (uint64_t)d.cols;
+            if (d.dtype == MXW_DTYPE_FP32) {
+                if (d.scales_offset != 0 || d.num_blocks != 0 || d.data_bytes < mxw_fp32_total_bytes(elems)) {
+                    set_err(err, "invalid FP32 tensor metadata"); return false;
+                }
+            } else if (d.dtype == MXW_DTYPE_Q4_S) {
+                if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
+                    set_err(err, "Q4_S tensor cols not divisible by 32"); return false;
+                }
+                const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
+                const uint64_t qs_b = mxw_q4s_qs_bytes(nb);
+                const uint64_t sc_b = mxw_q4s_scales_bytes(nb);
+                if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
+                    set_err(err, "invalid Q4_S tensor metadata"); return false;
+                }
+            } else if (d.dtype == MXW_DTYPE_Q8_S) {
+                if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
+                    set_err(err, "Q8_S tensor cols not divisible by 32"); return false;
+                }
+                const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
+                const uint64_t qs_b = mxw_q8s_qs_bytes(nb);
+                const uint64_t sc_b = mxw_q8s_scales_bytes(nb);
+                if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
+                    set_err(err, "invalid Q8_S tensor metadata"); return false;
+                }
+            } else {
+                set_err(err, "unsupported tensor dtype in .mxw file"); return false;
+            }
+            return true;
+        };
+        for (const auto& d : td) {
+            if (!validate_desc(d)) return false;
+        }
+
         // ---- map tensors ----
         std::vector<LayerW> lw(L_);
         const MxwTensorDesc *embed = nullptr, *lm_head = nullptr, *fnorm = nullptr;
         std::vector<std::vector<const MxwTensorDesc*>> lt(L_, std::vector<const MxwTensorDesc*>(11, nullptr));
         for (const auto& d : td) {
-            if (d.layer_idx < 0) {
-                if (d.role == MXW_TENSOR_EMBED_TOKENS) embed = &d;
-                else if (d.role == MXW_TENSOR_LM_HEAD) lm_head = &d;
-                else if (d.role == MXW_TENSOR_FINAL_NORM) fnorm = &d;
+            if (d.layer_idx == -1) {
+                if (d.role == MXW_TENSOR_EMBED_TOKENS) {
+                    if (embed) { set_err(err, "duplicate embed_tokens tensor"); return false; }
+                    embed = &d;
+                } else if (d.role == MXW_TENSOR_LM_HEAD) {
+                    if (lm_head) { set_err(err, "duplicate lm_head tensor"); return false; }
+                    lm_head = &d;
+                } else if (d.role == MXW_TENSOR_FINAL_NORM) {
+                    if (fnorm) { set_err(err, "duplicate final_norm tensor"); return false; }
+                    fnorm = &d;
+                } else {
+                    set_err(err, "unknown global tensor role"); return false;
+                }
                 continue;
             }
-            if (d.layer_idx >= L_) { set_err(err, "layer index out of range"); return false; }
+            if (d.layer_idx < 0 || d.layer_idx >= L_) { set_err(err, "layer index out of range"); return false; }
             int s = -1;
             switch (d.role) {
                 case MXW_TENSOR_Q_PROJ: s = 0; break;  case MXW_TENSOR_K_PROJ: s = 1; break;
@@ -94,16 +176,45 @@ public:
                 case MXW_TENSOR_DOWN_PROJ: s = 6; break;
                 case MXW_TENSOR_INPUT_NORM: s = 7; break; case MXW_TENSOR_POST_ATTN_NORM: s = 8; break;
                 case MXW_TENSOR_Q_NORM: s = 9; break;   case MXW_TENSOR_K_NORM: s = 10; break;
-                default: break;
+                default: set_err(err, "unknown layer tensor role"); return false;
             }
-            if (s >= 0) lt[d.layer_idx][s] = &d;
+            if (lt[d.layer_idx][s]) { set_err(err, "duplicate layer tensor"); return false; }
+            lt[d.layer_idx][s] = &d;
         }
         if (!lm_head) lm_head = embed;   // tied
         if (!embed || !fnorm || !lm_head) { set_err(err, "missing global tensors"); return false; }
+
+        auto check_shape = [&](const MxwTensorDesc* d, uint32_t exp_r, uint32_t exp_c, const char* name) -> bool {
+            if (d->rows != exp_r || d->cols != exp_c) {
+                set_err(err, std::string("shape mismatch for tensor: ") + name); return false;
+            }
+            return true;
+        };
+        if (!check_shape(embed, (uint32_t)V_, (uint32_t)H_, "embed_tokens") ||
+            !check_shape(lm_head, (uint32_t)V_, (uint32_t)H_, "lm_head") ||
+            !check_shape(fnorm, 1u, (uint32_t)H_, "final_norm")) {
+            return false;
+        }
+
+        const uint32_t exp_r[11] = {
+            (uint32_t)(nH_ * D_), (uint32_t)(nKV_ * D_), (uint32_t)(nKV_ * D_), (uint32_t)H_,
+            (uint32_t)I_, (uint32_t)I_, (uint32_t)H_,
+            1u, 1u, 1u, 1u
+        };
+        const uint32_t exp_c[11] = {
+            (uint32_t)H_, (uint32_t)H_, (uint32_t)H_, (uint32_t)(nH_ * D_),
+            (uint32_t)H_, (uint32_t)H_, (uint32_t)I_,
+            (uint32_t)H_, (uint32_t)H_, (uint32_t)D_, (uint32_t)D_
+        };
+        const char* slot_names[11] = {
+            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+            "input_norm", "post_attn_norm", "q_norm", "k_norm"
+        };
         for (int l = 0; l < L_; ++l)
             for (int s = 0; s < 11; ++s) {
                 const MxwTensorDesc* d = lt[l][s];
                 if (!d) { set_err(err, "missing layer tensor"); return false; }
+                if (!check_shape(d, exp_r[s], exp_c[s], slot_names[s])) return false;
                 if (s < 7 && d->dtype != MXW_DTYPE_Q4_S) { set_err(err, "CUDA engine: layer linears must be Q4_S"); return false; }
                 if (s >= 7 && d->dtype != MXW_DTYPE_FP32) { set_err(err, "CUDA engine: norms must be FP32"); return false; }
             }

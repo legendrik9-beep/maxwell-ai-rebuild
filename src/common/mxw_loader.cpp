@@ -111,26 +111,42 @@ bool MxwFile::open(const std::string& path, std::string* err) {
         close();
         return false;
     }
-    if ((header_->data_offset % MXW_ALIGNMENT) != 0) {
-        set_err(err, "header.data_offset is not 256-byte aligned");
+    if ((header_->data_offset % MXW_ALIGNMENT) != 0 ||
+        header_->data_offset < sizeof(MxwHeader) ||
+        header_->data_offset > file_size_) {
+        set_err(err, "header.data_offset invalid or not 256-byte aligned");
+        close();
+        return false;
+    }
+    if (header_->tensor_table_offset < sizeof(MxwHeader) ||
+        header_->tensor_table_offset > header_->data_offset) {
+        set_err(err, "header.tensor_table_offset out of bounds");
         close();
         return false;
     }
 
-    const uint64_t table_bytes = static_cast<uint64_t>(header_->num_tensors) * sizeof(MxwTensorDesc);
-    if (header_->tensor_table_offset + table_bytes > header_->data_offset ||
-        header_->data_offset > file_size_) {
-        set_err(err, "Corrupted tensor table or data offset");
+    const uint64_t avail_table = header_->data_offset - header_->tensor_table_offset;
+    if (static_cast<uint64_t>(header_->num_tensors) > avail_table / sizeof(MxwTensorDesc)) {
+        set_err(err, "Corrupted tensor table size or num_tensors");
         close();
         return false;
     }
+    const uint64_t table_bytes = static_cast<uint64_t>(header_->num_tensors) * sizeof(MxwTensorDesc);
 
     tensors_.resize(header_->num_tensors);
-    std::memcpy(tensors_.data(), mapped_ + header_->tensor_table_offset, static_cast<size_t>(table_bytes));
+    if (table_bytes > 0) {
+        std::memcpy(tensors_.data(), mapped_ + header_->tensor_table_offset, static_cast<size_t>(table_bytes));
+    }
 
     for (const auto& t : tensors_) {
         if ((t.data_offset % MXW_ALIGNMENT) != 0 || (t.data_bytes % MXW_ALIGNMENT) != 0) {
             set_err(err, "Tensor descriptor not 256-byte aligned");
+            close();
+            return false;
+        }
+        if (t.data_offset < header_->data_offset || t.data_offset > file_size_ ||
+            t.data_bytes > file_size_ - t.data_offset) {
+            set_err(err, "Tensor payload exceeds file bounds");
             close();
             return false;
         }
@@ -139,8 +155,52 @@ bool MxwFile::open(const std::string& path, std::string* err) {
             close();
             return false;
         }
-        if (t.data_offset + t.data_bytes > file_size_) {
-            set_err(err, "Tensor payload exceeds file size");
+        if (t.rows == 0 || t.cols == 0) {
+            set_err(err, "Tensor has zero dimension");
+            close();
+            return false;
+        }
+        const uint64_t elems = static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols);
+        if (t.dtype == MXW_DTYPE_FP32) {
+            if (t.scales_offset != 0 || t.num_blocks != 0 || t.data_bytes < mxw_fp32_total_bytes(elems)) {
+                set_err(err, "Invalid FP32 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_Q4_S) {
+            if ((t.cols % MXW_Q4_BLOCK_SIZE) != 0) {
+                set_err(err, "Q4_S tensor cols not divisible by 32");
+                close();
+                return false;
+            }
+            const uint64_t expected_blocks = elems / MXW_Q4_BLOCK_SIZE;
+            const uint64_t expected_qs = mxw_q4s_qs_bytes(expected_blocks);
+            const uint64_t expected_sc = mxw_q4s_scales_bytes(expected_blocks);
+            if (t.num_blocks != expected_blocks ||
+                t.scales_offset != expected_qs ||
+                t.data_bytes != expected_qs + expected_sc) {
+                set_err(err, "Invalid Q4_S tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_Q8_S) {
+            if ((t.cols % MXW_Q4_BLOCK_SIZE) != 0) {
+                set_err(err, "Q8_S tensor cols not divisible by 32");
+                close();
+                return false;
+            }
+            const uint64_t expected_blocks = elems / MXW_Q4_BLOCK_SIZE;
+            const uint64_t expected_qs = mxw_q8s_qs_bytes(expected_blocks);
+            const uint64_t expected_sc = mxw_q8s_scales_bytes(expected_blocks);
+            if (t.num_blocks != expected_blocks ||
+                t.scales_offset != expected_qs ||
+                t.data_bytes != expected_qs + expected_sc) {
+                set_err(err, "Invalid Q8_S tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else {
+            set_err(err, "Unsupported tensor dtype in .mxw file");
             close();
             return false;
         }

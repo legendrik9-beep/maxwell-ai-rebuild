@@ -61,3 +61,10 @@ target_link_libraries(mxw_chat PRIVATE mxw_cpu mxw_common)
 if(CMAKE_CUDA_COMPILER)
     target_link_libraries(mxw_chat PRIVATE mxw_cuda_engine CUDA::cudart)
 endif()
+
+# ---- v1.1: reproducible Perplexity Harness
+add_executable(eval_ppl tests/eval_ppl.cpp)
+target_link_libraries(eval_ppl PRIVATE mxw_cpu mxw_common)
+if(CMAKE_CUDA_COMPILER)
+    target_link_libraries(eval_ppl PRIVATE mxw_cuda_engine CUDA::cudart)
+endif()
