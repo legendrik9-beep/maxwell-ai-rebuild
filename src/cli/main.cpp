@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,8 @@ struct CliOptions {
     float temperature = 0.6f;
     uint32_t top_k = 20;
     float top_p = 0.95f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
     uint64_t seed = 42;
     bool show_stats = false;
 };
@@ -193,6 +196,8 @@ void print_usage(const char* prog) {
                  "  --temp <f>             Sampling temperature, 0 = greedy (default: 0.6)\n"
                  "  --top-k <N>            Top-k sampling, 0 = disabled (default: 20)\n"
                  "  --top-p <f>            Top-p nucleus sampling (default: 0.95)\n"
+                 "  --presence-penalty <f> Presence penalty for seen tokens (default: 0.0; Qwen3 --no-think: 1.5)\n"
+                 "  --rep-penalty <f>      Repetition penalty, > 0 (default: 1.0 = disabled)\n"
                  "  --seed <u64>           RNG seed (default: 42)\n"
                  "  --stats                Print timing, context, and memory stats after each reply\n"
                  "  -h, --help             Show this help message\n"
@@ -303,6 +308,19 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             const char* v = need_val("--top-p");
             if (!v || !parse_f32(v, opts.top_p) || opts.top_p <= 0.0f || opts.top_p > 1.0f) {
                 std::fprintf(stderr, "Error: invalid --top-p value (must be in (0, 1])\n");
+                return false;
+            }
+        } else if (arg == "--presence-penalty") {
+            const char* v = need_val("--presence-penalty");
+            if (!v || !parse_f32(v, opts.presence_penalty) || !std::isfinite(opts.presence_penalty)) {
+                std::fprintf(stderr, "Error: invalid --presence-penalty value\n");
+                return false;
+            }
+        } else if (arg == "--rep-penalty") {
+            const char* v = need_val("--rep-penalty");
+            if (!v || !parse_f32(v, opts.repetition_penalty) || !std::isfinite(opts.repetition_penalty) ||
+                opts.repetition_penalty <= 0.0f) {
+                std::fprintf(stderr, "Error: invalid --rep-penalty value (must be > 0)\n");
                 return false;
             }
         } else if (arg == "--seed") {
@@ -469,6 +487,8 @@ bool run_turn(mxw::InferenceEngine& engine,
     sampling.temperature = opts.temperature;
     sampling.top_k = opts.top_k;
     sampling.top_p = opts.top_p;
+    sampling.presence_penalty = opts.presence_penalty;
+    sampling.repetition_penalty = opts.repetition_penalty;
     sampling.seed = opts.seed;
 
     Utf8StreamPrinter printer;

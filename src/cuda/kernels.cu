@@ -842,8 +842,95 @@ cudaError_t argmax_final(const float* blk_val, const int* blk_idx, int n, int* o
     return cudaGetLastError();
 }
 
-// ---- GPU sampling: temperature + top-k + top-p, single block of 1024 threads ----
-// top-k / top-p thresholds are found by bisection on the logit value (no sort, no scratch memory).
+// ---- In-place presence & repetition penalties on deduplicated token IDs ----
+__global__ void k_apply_penalties(float* __restrict__ logits, int V,
+                                  const uint32_t* __restrict__ unique_tokens, int n_tokens,
+                                  float presence_penalty, float repetition_penalty) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_tokens) return;
+    const uint32_t tok = unique_tokens[i];
+    if (tok >= (uint32_t)V) return;
+    float l = logits[tok];
+    if (repetition_penalty != 1.0f) {
+        l = (l > 0.0f) ? (l / repetition_penalty) : (l * repetition_penalty);
+    }
+    if (presence_penalty != 0.0f) {
+        l -= presence_penalty;
+    }
+    logits[tok] = l;
+}
+
+cudaError_t apply_penalties(float* logits, int V, const uint32_t* unique_tokens, int n_tokens,
+                            float presence_penalty, float repetition_penalty, cudaStream_t st) {
+    if (V <= 0 || !logits || !(repetition_penalty > 0.0f)) return cudaErrorInvalidValue;
+    if (n_tokens <= 0 || (presence_penalty == 0.0f && repetition_penalty == 1.0f)) return cudaSuccess;
+    if (!unique_tokens) return cudaErrorInvalidValue;
+    constexpr int threads = 256;
+    const int blocks = (n_tokens + threads - 1) / threads;
+    k_apply_penalties<<<blocks, threads, 0, st>>>(logits, V, unique_tokens, n_tokens, presence_penalty, repetition_penalty);
+    return cudaGetLastError();
+}
+
+// ---- Direct argmax over logits[0..V) (recomputes greedy token after penalties) ----
+__global__ void __launch_bounds__(1024, 1)
+k_argmax_logits(const float* __restrict__ logits, int V, int* __restrict__ out) {
+    __shared__ float sv[32];
+    __shared__ int   si[32];
+    const int tid = threadIdx.x;
+    float best = -INFINITY;
+    int idx = 0x7fffffff;
+
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0);
+    if (vec4_ok) {
+        const int v4 = V >> 2;
+        const float4* l4 = reinterpret_cast<const float4*>(logits);
+        for (int i = tid; i < v4; i += 1024) {
+            const float4 v = __ldg(&l4[i]);
+            const int base = i << 2;
+            if (v.x > best || (v.x == best && base     < idx)) { best = v.x; idx = base; }
+            if (v.y > best || (v.y == best && base + 1 < idx)) { best = v.y; idx = base + 1; }
+            if (v.z > best || (v.z == best && base + 2 < idx)) { best = v.z; idx = base + 2; }
+            if (v.w > best || (v.w == best && base + 3 < idx)) { best = v.w; idx = base + 3; }
+        }
+        const int tail = (v4 << 2) + tid;
+        if (tail < V) {
+            const float v = logits[tail];
+            if (v > best || (v == best && tail < idx)) { best = v; idx = tail; }
+        }
+    } else {
+        for (int i = tid; i < V; i += 1024) {
+            const float v = logits[i];
+            if (v > best || (v == best && i < idx)) { best = v; idx = i; }
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v = __shfl_xor_sync(0xffffffffu, best, o);
+        const int   j = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (v > best || (v == best && j < idx)) { best = v; idx = j; }
+    }
+    if ((tid & 31) == 0) { sv[tid >> 5] = best; si[tid >> 5] = idx; }
+    __syncthreads();
+    if (tid == 0) {
+        best = sv[0]; idx = si[0];
+        for (int w = 1; w < 32; ++w) {
+            if (sv[w] > best || (sv[w] == best && si[w] < idx)) { best = sv[w]; idx = si[w]; }
+        }
+        out[0] = (idx < V) ? idx : 0;
+    }
+}
+
+cudaError_t argmax_logits(const float* logits, int V, int* out_idx, cudaStream_t st) {
+    if (V <= 0 || !logits || !out_idx) return cudaErrorInvalidValue;
+    k_argmax_logits<<<1, 1024, 0, st>>>(logits, V, out_idx);
+    return cudaGetLastError();
+}
+
+// ---- GPU sampling: temperature + fast top-k + top-p, single block of 1024 threads ----
+// Fast path (0 < top_k <= kSampleMaxCands): 8-way threshold narrowing until <= kSampleMaxCands candidates,
+// gather into shared memory, bitonic sort, exact softmax + top-p nucleus + inverse-CDF draw in smem.
+// Fallback (top_k == 0, top_k > kSampleMaxCands, or > kSampleMaxCands ties at cutoff): full-vocab bisection.
 __device__ __forceinline__ float block_red(float v, int op, float* sm) {   // op 0 = sum, 1 = max, 2 = min
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
 #pragma unroll
@@ -864,16 +951,255 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t z) {
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     return z ^ (z >> 31);
 }
+__device__ __forceinline__ bool cand_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
 __global__ void __launch_bounds__(1024, 1)
 k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float top_p,
          uint64_t seed, uint64_t counter, int* out) {
+    constexpr int kMaxCands = 1024;
     __shared__ float sm[32];
     __shared__ float scan[1024];
-    __shared__ int res;
+    __shared__ float cand_val[kMaxCands];
+    __shared__ int   cand_idx[kMaxCands];
+    __shared__ int   sm_cnt[7][32];
+    __shared__ int   n_cand;
+    __shared__ int   res;
+
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0);
+    const int v4 = V >> 2;
+    const float4* l4 = vec4_ok ? reinterpret_cast<const float4*>(logits) : nullptr;
+
+    // Pass 1: find global max and min logit
     float mx = -INFINITY, mn = INFINITY;
-    for (int i = tid; i < V; i += 1024) { const float l = logits[i]; mx = fmaxf(mx, l); mn = fminf(mn, l); }
-    mx = block_red(mx, 1, sm); mn = block_red(mn, 2, sm);
+    if (vec4_ok) {
+        for (int i = tid; i < v4; i += 1024) {
+            const float4 v = __ldg(&l4[i]);
+            mx = fmaxf(mx, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+            mn = fminf(mn, fminf(fminf(v.x, v.y), fminf(v.z, v.w)));
+        }
+        const int tail = (v4 << 2) + tid;
+        if (tail < V) { const float l = logits[tail]; mx = fmaxf(mx, l); mn = fminf(mn, l); }
+    } else {
+        for (int i = tid; i < V; i += 1024) { const float l = logits[i]; mx = fmaxf(mx, l); mn = fminf(mn, l); }
+    }
+    mx = block_red(mx, 1, sm);
+    mn = block_red(mn, 2, sm);
+
+    // ---- Fast Top-K + Top-P path (shared-memory candidate list) ----
+    if (top_k > 0 && top_k <= kMaxCands) {
+        const int eff_k = min(top_k, V);
+        float lo = mn, hi = mx;
+        int c_ge_lo = V;
+
+        // Narrow [lo, hi] via 8-way threshold search until count(logits >= lo) <= kMaxCands (typically 2-3 scans)
+        for (int it = 0; it < 16 && c_ge_lo > kMaxCands && hi > lo; ++it) {
+            const float span = hi - lo;
+            const float step = span * 0.125f;
+            if (!(step > 0.0f) || lo + step == lo) {
+                const float mid = 0.5f * (lo + hi);
+                if (mid == lo || mid == hi) break;
+                int c = 0;
+                if (vec4_ok) {
+                    for (int i = tid; i < v4; i += 1024) {
+                        const float4 v = __ldg(&l4[i]);
+                        c += (v.x >= mid) + (v.y >= mid) + (v.z >= mid) + (v.w >= mid);
+                    }
+                    const int tail = (v4 << 2) + tid;
+                    if (tail < V) c += (logits[tail] >= mid);
+                } else {
+                    for (int i = tid; i < V; i += 1024) c += (logits[i] >= mid);
+                }
+                for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+                if (lane == 0) sm_cnt[0][warp] = c;
+                __syncthreads();
+                int tot = 0;
+                for (int w = 0; w < 32; ++w) tot += sm_cnt[0][w];
+                __syncthreads();
+                if (tot >= eff_k) { lo = mid; c_ge_lo = tot; } else { hi = mid; }
+                if (c_ge_lo == eff_k || c_ge_lo <= kMaxCands) break;
+                continue;
+            }
+
+            const float t1 = lo + step;
+            const float t2 = lo + 2.0f * step;
+            const float t3 = lo + 3.0f * step;
+            const float t4 = lo + 4.0f * step;
+            const float t5 = lo + 5.0f * step;
+            const float t6 = lo + 6.0f * step;
+            const float t7 = lo + 7.0f * step;
+            int c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0;
+
+            auto accum = [&](float l) {
+                if (l >= t1) {
+                    ++c0;
+                    if (l >= t2) {
+                        ++c1;
+                        if (l >= t3) {
+                            ++c2;
+                            if (l >= t4) {
+                                ++c3;
+                                if (l >= t5) {
+                                    ++c4;
+                                    if (l >= t6) {
+                                        ++c5;
+                                        if (l >= t7) ++c6;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            if (vec4_ok) {
+                for (int i = tid; i < v4; i += 1024) {
+                    const float4 v = __ldg(&l4[i]);
+                    accum(v.x); accum(v.y); accum(v.z); accum(v.w);
+                }
+                const int tail = (v4 << 2) + tid;
+                if (tail < V) accum(logits[tail]);
+            } else {
+                for (int i = tid; i < V; i += 1024) accum(logits[i]);
+            }
+
+            int cnts[7] = {c0, c1, c2, c3, c4, c5, c6};
+#pragma unroll
+            for (int k = 0; k < 7; ++k) {
+                int v = cnts[k];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0) sm_cnt[k][warp] = v;
+            }
+            __syncthreads();
+            int tot[7];
+#pragma unroll
+            for (int k = 0; k < 7; ++k) {
+                int s = 0;
+                for (int w = 0; w < 32; ++w) s += sm_cnt[k][w];
+                tot[k] = s;
+            }
+            __syncthreads();
+
+            const float ts[9] = {lo, t1, t2, t3, t4, t5, t6, t7, hi};
+            int best_k = -1;
+            for (int k = 6; k >= 0; --k) {
+                if (tot[k] >= eff_k) { best_k = k; break; }
+            }
+            if (best_k >= 0) {
+                lo = ts[best_k + 1];
+                hi = ts[best_k + 2];
+                c_ge_lo = tot[best_k];
+            } else {
+                hi = t1;
+            }
+            if (c_ge_lo == eff_k || c_ge_lo <= kMaxCands) break;
+        }
+
+        if (c_ge_lo <= kMaxCands) {
+            if (tid == 0) n_cand = 0;
+            __syncthreads();
+            auto push_cand = [&](float l, int idx) {
+                if (l >= lo) {
+                    const int pos = atomicAdd(&n_cand, 1);
+                    if (pos < kMaxCands) {
+                        cand_val[pos] = l;
+                        cand_idx[pos] = idx;
+                    }
+                }
+            };
+            if (vec4_ok) {
+                for (int i = tid; i < v4; i += 1024) {
+                    const float4 v = __ldg(&l4[i]);
+                    const int base = i << 2;
+                    push_cand(v.x, base);
+                    push_cand(v.y, base + 1);
+                    push_cand(v.z, base + 2);
+                    push_cand(v.w, base + 3);
+                }
+                const int tail = (v4 << 2) + tid;
+                if (tail < V) push_cand(logits[tail], tail);
+            } else {
+                for (int i = tid; i < V; i += 1024) push_cand(logits[i], i);
+            }
+            __syncthreads();
+
+            const int nc = min(n_cand, kMaxCands);
+            if (nc > 0) {
+                int P = 1;
+                while (P < nc) P <<= 1;
+                if (tid >= nc) {
+                    cand_val[tid] = -INFINITY;
+                    cand_idx[tid] = 0x7fffffff;
+                }
+                __syncthreads();
+
+                // Bitonic sort in shared memory: descending by cand_val, ascending by cand_idx on ties
+                for (int k = 2; k <= P; k <<= 1) {
+                    for (int j = k >> 1; j > 0; j >>= 1) {
+                        const int ixj = tid ^ j;
+                        if (ixj > tid && ixj < P) {
+                            const bool dir = ((tid & k) == 0);
+                            const float va = cand_val[tid], vb = cand_val[ixj];
+                            const int   ia = cand_idx[tid], ib = cand_idx[ixj];
+                            const bool a_better = cand_better(va, ia, vb, ib);
+                            if (dir ? !a_better : a_better) {
+                                cand_val[tid] = vb; cand_idx[tid] = ib;
+                                cand_val[ixj] = va; cand_idx[ixj] = ia;
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+
+                // Softmax + inclusive prefix sum over top k_eff candidates
+                const int k_eff = min(eff_k, nc);
+                int P_k = 1;
+                while (P_k < k_eff) P_k <<= 1;
+                scan[tid] = (tid < k_eff) ? expf((cand_val[tid] - mx) * inv_t) : 0.0f;
+                __syncthreads();
+                for (int off = 1; off < P_k; off <<= 1) {
+                    const float add = (tid >= off && tid < P_k) ? scan[tid - off] : 0.0f;
+                    __syncthreads();
+                    if (tid < P_k) scan[tid] += add;
+                    __syncthreads();
+                }
+
+                // Top-P nucleus cutoff + inverse-CDF draw on the compact sorted candidate list
+                if (tid == 0) {
+                    const float Z = scan[k_eff - 1];
+                    int m = k_eff;
+                    if (top_p < 1.0f && Z > 0.0f) {
+                        const float target = top_p * Z;
+                        int l = 0, r = k_eff - 1;
+                        while (l < r) {
+                            const int mid = (l + r) >> 1;
+                            if (scan[mid] >= target) r = mid;
+                            else l = mid + 1;
+                        }
+                        m = l + 1;
+                    }
+                    const float Z_eff = scan[m - 1];
+                    const float u01 = (float)(splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) * (1.0f / 16777216.0f);
+                    const float u = u01 * Z_eff;
+                    int l = 0, r = m - 1;
+                    while (l < r) {
+                        const int mid = (l + r) >> 1;
+                        if (scan[mid] > u) r = mid;
+                        else l = mid + 1;
+                    }
+                    const int picked = cand_idx[l];
+                    out[0] = (picked >= 0 && picked < V) ? picked : 0;
+                }
+                return;
+            }
+        }
+    }
+
+    // ---- General fallback path (top_k == 0, top_k > kMaxCands, or > kMaxCands ties at boundary) ----
     float thr = mn;
     if (top_k > 0 && top_k < V) {
         float lo = mn, hi = mx;
@@ -882,6 +1208,7 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
             float c = 0.f;
             for (int i = tid; i < V; i += 1024) c += (logits[i] >= mid) ? 1.f : 0.f;
             c = block_red(c, 0, sm);
+            if (c == (float)top_k) { lo = mid; break; }
             if (c >= (float)top_k) lo = mid; else hi = mid;
         }
         thr = lo;
@@ -942,7 +1269,7 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
 }
 cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
                           uint64_t seed, uint64_t counter, int* out, cudaStream_t st) {
-    if (temperature <= 0.f || V <= 0) return cudaErrorInvalidValue;
+    if (temperature <= 0.f || V <= 0 || !logits || !out) return cudaErrorInvalidValue;
     k_sample<<<1, 1024, 0, st>>>(logits, V, 1.0f / temperature, top_k, top_p, seed, counter, out);
     return cudaGetLastError();
 }

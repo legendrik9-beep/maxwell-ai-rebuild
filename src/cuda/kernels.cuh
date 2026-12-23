@@ -55,6 +55,11 @@ int         lmhead_num_blocks(int M);
 cudaError_t lmhead_fused(int dtype, const void* qs, const float* scales, const float* xn,
                          float* logits, float* blk_val, int* blk_idx, int M, int K, cudaStream_t st);
 cudaError_t argmax_final(const float* blk_val, const int* blk_idx, int n, int* out_idx, cudaStream_t st);
+// In-place presence & repetition penalties on deduplicated token IDs.
+cudaError_t apply_penalties(float* logits, int V, const uint32_t* unique_tokens, int n_tokens,
+                            float presence_penalty, float repetition_penalty, cudaStream_t st);
+// Direct argmax over logits[0..V) (used for greedy decode when penalties invalidate F6 argmax).
+cudaError_t argmax_logits(const float* logits, int V, int* out_idx, cudaStream_t st);
 // GPU sampling (temperature / top-k / top-p), single block; result token written to out[0].
 cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
                           uint64_t seed, uint64_t counter, int* out, cudaStream_t st);
