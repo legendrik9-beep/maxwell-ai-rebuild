@@ -1191,6 +1191,271 @@ static int run_lfm3_attn_gate_mul_tests() {
     return local_fails;
 }
 
+// ===========================================================================================
+// v2.2 Part 2: Planar Q8_SP_F16 Embedding + 2-Stage lm_head Unit Tests (0-spill + exact Top-K)
+// ===========================================================================================
+static uint16_t f32_to_f16_bits(float f) {
+    uint32_t b = 0;
+    std::memcpy(&b, &f, sizeof(b));
+    const uint32_t sign = (b >> 16) & 0x8000u;
+    const int32_t  exp  = (int32_t)((b >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = (b >> 13) & 0x03FFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | mant);
+}
+
+static void pack_q8_planar_host(const std::vector<int8_t>& q_i8, size_t num_blocks,
+                                std::vector<uint8_t>& out_planar) {
+    const size_t plane_bytes = num_blocks * 16;
+    out_planar.assign(plane_bytes * 2, 0u);
+    uint32_t* hi_w = reinterpret_cast<uint32_t*>(out_planar.data());
+    uint32_t* lo_w = reinterpret_cast<uint32_t*>(out_planar.data() + plane_bytes);
+    const size_t n_words = num_blocks * 4;
+    for (size_t w = 0; w < n_words; ++w) {
+        uint32_t hw = 0u, lw = 0u;
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t u = (uint8_t)((int)q_i8[w * 8 + k] + 128);
+            hw |= ((uint32_t)(u >> 4) & 0xFu) << (k * 4);
+            lw |= ((uint32_t)(u & 0xFu)) << (k * 4);
+        }
+        hi_w[w] = hw;
+        lo_w[w] = lw;
+    }
+}
+
+static int run_q8_planar_lmhead_tests() {
+    printf("\n=== v2.2 Part 2: Q8_SP_F16 Planar Embedding + 2-Stage lm_head ===\n");
+    mxw_cuda::fused_print_attrs();
+    int local_fails = 0;
+
+    const int max_spill = mxw_cuda::planar_lmhead_max_spill_bytes();
+    const bool spill_ok = (max_spill == 0);
+    printf("  %-30s | max_spill=%d B | %s\n", "Q8_SP_F16 0-spill check", max_spill, spill_ok ? "OK" : "FAIL");
+    if (!spill_ok) ++local_fails;
+
+    // 1) Small odd-row shape (M=777 < K_CAND=2048 -> 100% of rows refined to exact Q8!) + Embedding lookup
+    {
+        const int M = 777, K = 128, nb_row = K / 32;
+        const size_t nb = (size_t)M * nb_row;
+        std::vector<int8_t> hq((size_t)M * K);
+        std::vector<uint16_t> hs(nb);
+        std::vector<float> hx(K);
+        for (size_t i = 0; i < hq.size(); ++i) hq[i] = (int8_t)((int)(rnd() & 0xFFu) - 128); // full [-128, 127] incl. -128!
+        hq[0] = -128; hq[1] = 127; hq[31] = -128;
+        for (size_t i = 0; i < nb; ++i) hs[i] = f32_to_f16_bits(0.002f + 0.01f * (float)(rnd() & 0xFFFFu) / 65536.0f);
+        for (int i = 0; i < K; ++i) hx[i] = rndf();
+
+        std::vector<uint8_t> h_planar;
+        pack_q8_planar_host(hq, nb, h_planar);
+
+        int8_t* dq8 = nullptr;
+        uint8_t* dqp = nullptr;
+        uint16_t* dsc = nullptr;
+        float *dx = nullptr, *dlog_ref = nullptr, *dlog_p2 = nullptr, *dbval = nullptr;
+        float *demb_ref = nullptr, *demb_p2 = nullptr;
+        int *dbidx = nullptr, *darg_ref = nullptr, *darg_p2 = nullptr;
+        uint32_t* dtoks = nullptr;
+        const int C = 13;
+        const int scratch_n = mxw_cuda::lmhead_scratch_elems(M);
+
+        CK(cudaMalloc(&dq8, hq.size()));
+        CK(cudaMalloc(&dqp, h_planar.size()));
+        CK(cudaMalloc(&dsc, nb * sizeof(uint16_t)));
+        CK(cudaMalloc(&dx, K * sizeof(float)));
+        CK(cudaMalloc(&dlog_ref, M * sizeof(float)));
+        CK(cudaMalloc(&dlog_p2,  M * sizeof(float)));
+        CK(cudaMalloc(&dbval, scratch_n * sizeof(float)));
+        CK(cudaMalloc(&dbidx, scratch_n * sizeof(int)));
+        CK(cudaMalloc(&darg_ref, sizeof(int)));
+        CK(cudaMalloc(&darg_p2,  sizeof(int)));
+        CK(cudaMalloc(&demb_ref, (size_t)C * K * sizeof(float)));
+        CK(cudaMalloc(&demb_p2,  (size_t)C * K * sizeof(float)));
+        CK(cudaMalloc(&dtoks, C * sizeof(uint32_t)));
+
+        CK(cudaMemcpy(dq8, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dqp, h_planar.data(), h_planar.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dsc, hs.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dx,  hx.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Single-token & batched embed_lookup exactness
+        std::vector<uint32_t> htoks(C);
+        for (int c = 0; c < C; ++c) htoks[c] = (uint32_t)((c * 59) % M);
+        CK(cudaMemcpy(dtoks, htoks.data(), C * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+        CK(mxw_cuda::embed_lookup(MXW_DTYPE_Q8_S_F16,  dq8, dsc, 0, demb_ref, K, 0));
+        CK(mxw_cuda::embed_lookup(MXW_DTYPE_Q8_SP_F16, dqp, dsc, 0, demb_p2,  K, 0, M));
+        CK(cudaDeviceSynchronize());
+        std::vector<float> er(K), ep(K);
+        CK(cudaMemcpy(er.data(), demb_ref, K * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ep.data(), demb_p2,  K * sizeof(float), cudaMemcpyDeviceToHost));
+        double emb1_err = 0.0;
+        for (int i = 0; i < K; ++i) emb1_err = std::max(emb1_err, std::fabs((double)er[i] - (double)ep[i]));
+
+        CK(mxw_cuda::embed_lookup_batched(MXW_DTYPE_Q8_S_F16,  dq8, dsc, dtoks, demb_ref, C, K, 0));
+        CK(mxw_cuda::embed_lookup_batched(MXW_DTYPE_Q8_SP_F16, dqp, dsc, dtoks, demb_p2,  C, K, 0, M));
+        CK(cudaDeviceSynchronize());
+        er.resize((size_t)C * K); ep.resize((size_t)C * K);
+        CK(cudaMemcpy(er.data(), demb_ref, er.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ep.data(), demb_p2,  ep.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double embb_err = 0.0;
+        for (size_t i = 0; i < er.size(); ++i) embb_err = std::max(embb_err, std::fabs((double)er[i] - (double)ep[i]));
+
+        const bool emb_ok = (emb1_err == 0.0) && (embb_err == 0.0);
+        printf("  %-30s | single_err=%.1e batched_err=%.1e | %s\n",
+               "embed_lookup Q8_SP_F16", emb1_err, embb_err, emb_ok ? "OK" : "FAIL");
+        if (!emb_ok) ++local_fails;
+
+        // Small-M lmhead_fused (all 777 rows refined)
+        CK(cudaMemset(dbidx, 0xFF, scratch_n * sizeof(int))); // poison done_cnt to verify Stage-1 reset!
+        CK(mxw_cuda::lmhead_fused(MXW_DTYPE_Q8_S_F16,  dq8, dsc, dx, dlog_ref, dbval, dbidx, M, K, 0, darg_ref));
+        CK(mxw_cuda::lmhead_fused(MXW_DTYPE_Q8_SP_F16, dqp, dsc, dx, dlog_p2,  dbval, dbidx, M, K, 0, darg_p2));
+        CK(cudaDeviceSynchronize());
+        std::vector<float> lr(M), lp(M);
+        int ar = -1, ap = -2;
+        CK(cudaMemcpy(lr.data(), dlog_ref, M * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(lp.data(), dlog_p2,  M * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&ar, darg_ref, sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&ap, darg_p2,  sizeof(int), cudaMemcpyDeviceToHost));
+        double max_abs = 0.0, max_ref = 1.0;
+        for (int i = 0; i < M; ++i) {
+            max_abs = std::max(max_abs, std::fabs((double)lp[i] - (double)lr[i]));
+            max_ref = std::max(max_ref, std::fabs((double)lr[i]));
+        }
+        const bool sm_ok = (ar == ap) && (max_abs / max_ref < 1e-5);
+        printf("  %-30s | max_rel=%.3e argmax=%d/%d | %s\n",
+               "lmhead M=777 K=128 (all ref)", max_abs / max_ref, ap, ar, sm_ok ? "OK" : "FAIL");
+        if (!sm_ok) ++local_fails;
+
+        cudaFree(dq8); cudaFree(dqp); cudaFree(dsc); cudaFree(dx);
+        cudaFree(dlog_ref); cudaFree(dlog_p2); cudaFree(dbval); cudaFree(dbidx);
+        cudaFree(darg_ref); cudaFree(darg_p2); cudaFree(demb_ref); cudaFree(demb_p2); cudaFree(dtoks);
+    }
+
+    // 2) Full LFM3-1.7B shape (M=128000, K=2048): Top-K exactness, sampler cleanliness & latency speedup
+    {
+        const int M = 128000, K = 2048, nb_row = K / 32;
+        const size_t nb = (size_t)M * nb_row;
+        std::vector<int8_t> hq((size_t)M * K);
+        std::vector<uint16_t> hs(nb);
+        std::vector<float> hx(K);
+        for (int i = 0; i < K; ++i) hx[i] = rndf();
+        for (size_t i = 0; i < hq.size(); i += 4) {
+            uint32_t v = rnd() ^ (rnd() << 16);
+            std::memcpy(&hq[i], &v, 4);
+        }
+        for (size_t i = 0; i < nb; ++i) hs[i] = f32_to_f16_bits(0.003f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f);
+        // Inject realistic LLM sharp/peaked top-64 vocabulary rows aligned with hx so top logits sit at +12..+24
+        for (int k = 0; k < 64; ++k) {
+            const int row = (k * 1999 + 37) % M;
+            const float gain = 0.018f - 0.00018f * (float)k;
+            const uint16_t sc_bits = f32_to_f16_bits(gain);
+            for (int b = 0; b < nb_row; ++b) hs[(size_t)row * nb_row + b] = sc_bits;
+            for (int j = 0; j < K; ++j) {
+                int qv = (int)std::lrint(hx[j] * 90.0f) + (((k * 17 + j) & 7) - 4);
+                hq[(size_t)row * K + j] = (int8_t)std::max(-128, std::min(127, qv));
+            }
+        }
+
+        std::vector<uint8_t> h_planar;
+        pack_q8_planar_host(hq, nb, h_planar);
+
+        void* dw = nullptr;
+        uint16_t* dsc = nullptr;
+        float *dx = nullptr, *dlog_ref = nullptr, *dlog_p2 = nullptr, *dbval = nullptr;
+        int *dbidx = nullptr, *darg_ref = nullptr, *darg_p2 = nullptr, *dsamp = nullptr;
+        const int scratch_n = mxw_cuda::lmhead_scratch_elems(M);
+
+        CK(cudaMalloc(&dw, hq.size()));
+        CK(cudaMalloc(&dsc, nb * sizeof(uint16_t)));
+        CK(cudaMalloc(&dx, K * sizeof(float)));
+        CK(cudaMalloc(&dlog_ref, M * sizeof(float)));
+        CK(cudaMalloc(&dlog_p2,  M * sizeof(float)));
+        CK(cudaMalloc(&dbval, scratch_n * sizeof(float)));
+        CK(cudaMalloc(&dbidx, scratch_n * sizeof(int)));
+        CK(cudaMalloc(&darg_ref, sizeof(int)));
+        CK(cudaMalloc(&darg_p2,  sizeof(int)));
+        CK(cudaMalloc(&dsamp, sizeof(int)));
+
+        CK(cudaMemcpy(dsc, hs.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dx,  hx.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        const int WARM = 10, ITERS = 40;
+
+        CK(cudaMemcpy(dw, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        for (int i = 0; i < WARM; ++i)
+            CK(mxw_cuda::lmhead_fused(MXW_DTYPE_Q8_S_F16, dw, dsc, dx, dlog_ref, dbval, dbidx, M, K, 0, darg_ref));
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        for (int i = 0; i < ITERS; ++i)
+            CK(mxw_cuda::lmhead_fused(MXW_DTYPE_Q8_S_F16, dw, dsc, dx, dlog_ref, dbval, dbidx, M, K, 0, darg_ref));
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float ms_q8 = 0.f; CK(cudaEventElapsedTime(&ms_q8, e0, e1)); ms_q8 /= ITERS;
+
+        CK(cudaMemcpy(dw, h_planar.data(), h_planar.size(), cudaMemcpyHostToDevice));
+        for (int i = 0; i < WARM; ++i)
+            CK(mxw_cuda::lmhead_fused(MXW_DTYPE_Q8_SP_F16, dw, dsc, dx, dlog_p2, dbval, dbidx, M, K, 0, darg_p2));
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        for (int i = 0; i < ITERS; ++i)
+            CK(mxw_cuda::lmhead_fused(MXW_DTYPE_Q8_SP_F16, dw, dsc, dx, dlog_p2, dbval, dbidx, M, K, 0, darg_p2));
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float ms_p2 = 0.f; CK(cudaEventElapsedTime(&ms_p2, e0, e1)); ms_p2 /= ITERS;
+
+        std::vector<float> lr(M), lp(M);
+        int ar = -1, ap = -2;
+        CK(cudaMemcpy(lr.data(), dlog_ref, M * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(lp.data(), dlog_p2,  M * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&ar, darg_ref, sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&ap, darg_p2,  sizeof(int), cudaMemcpyDeviceToHost));
+
+        std::vector<int> ord(M);
+        for (int i = 0; i < M; ++i) ord[i] = i;
+        std::partial_sort(ord.begin(), ord.begin() + 256, ord.end(),
+                          [&](int a, int b) { return lr[a] > lr[b]; });
+        double top64_abs = 0.0, max_ref = std::max(1.0, std::fabs((double)lr[ord[0]]));
+        for (int k = 0; k < 64; ++k) {
+            top64_abs = std::max(top64_abs, std::fabs((double)lp[ord[k]] - (double)lr[ord[k]]));
+        }
+        const float top64_cutoff = lr[ord[63]];
+        std::unordered_set<int> top64_set(ord.begin(), ord.begin() + 64);
+        int false_peaks = 0;
+        for (int i = 0; i < M; ++i) {
+            if (top64_set.find(i) == top64_set.end() && lp[i] >= top64_cutoff) ++false_peaks;
+        }
+
+        // Verify GPU sampling (T=0.6, top_k=20, top_p=0.9 & top_k=0, top_p=0.9) matches exact Q8 draws
+        int samp_mismatch = 0;
+        for (int tk : {20, 0}) {
+            for (int c = 0; c < 32; ++c) {
+                int tr = -1, tp = -2;
+                CK(mxw_cuda::sample_logits(dlog_ref, M, 0.6f, tk, 0.9f, 42ull, (uint64_t)c, dsamp, 0));
+                CK(cudaMemcpy(&tr, dsamp, sizeof(int), cudaMemcpyDeviceToHost));
+                CK(mxw_cuda::sample_logits(dlog_p2,  M, 0.6f, tk, 0.9f, 42ull, (uint64_t)c, dsamp, 0));
+                CK(cudaMemcpy(&tp, dsamp, sizeof(int), cudaMemcpyDeviceToHost));
+                if (tr != tp) ++samp_mismatch;
+            }
+        }
+
+        const bool big_ok = (ar == ap) && (top64_abs / max_ref < 1e-5) && (false_peaks == 0) &&
+                            (samp_mismatch == 0) && (ms_p2 < ms_q8);
+        printf("  %-30s | top64_rel=%.3e argmax=%d/%d false_peaks=%d samp_diff=%d/64 | %s\n",
+               "lmhead 128000x2048 exactness", top64_abs / max_ref, ap, ar, false_peaks, samp_mismatch,
+               big_ok ? "OK" : "FAIL");
+        printf("  %-30s | Q8_S_F16=%.3f ms -> Q8_SP_F16=%.3f ms (%.2fx)\n",
+               "lmhead 128000x2048 timing", ms_q8, ms_p2, ms_q8 / ms_p2);
+        if (!big_ok) ++local_fails;
+
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dlog_ref); cudaFree(dlog_p2);
+        cudaFree(dbval); cudaFree(dbidx); cudaFree(darg_ref); cudaFree(darg_p2); cudaFree(dsamp);
+    }
+
+    return local_fails;
+}
+
 int main(int argc, char** argv) {
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
     printf("Device: %s sm_%d%d, %d SMM, %.0f MiB\n", p.name, p.major, p.minor, p.multiProcessorCount, p.totalGlobalMem / 1048576.0);
@@ -1279,6 +1544,7 @@ int main(int argc, char** argv) {
     fails += run_lfm3_qk_norm_rope_tests();
     fails += run_lfm3_gqa4_swa_attention_tests();
     fails += run_lfm3_attn_gate_mul_tests();
+    fails += run_q8_planar_lmhead_tests();
 
     printf("\nTolerance: max|d| / max(1, max|ref|) < 1e-4 ; gate >= %.1f GB/s (%.0f%% of %.1f)\n", GATE_GBS, 100 * GATE_GBS / BASELINE_GBS, BASELINE_GBS);
     printf("RESULT: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);

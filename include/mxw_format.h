@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,9 +43,12 @@ typedef enum MxwLayerType {
 
 /* Tensor storage data types (stored as uint32_t) */
 typedef enum MxwDtype {
-    MXW_DTYPE_FP32 = 0, /* IEEE-754 float32, row-major */
-    MXW_DTYPE_Q4_S = 1, /* Symmetric 4-bit, block size 32, split-stream (SoA): uint32 qs[4] + FP32 scale */
-    MXW_DTYPE_Q8_S = 2  /* Reserved: symmetric 8-bit, block size 32, split-stream (SoA): int8 qs[32] + FP32 scale */
+    MXW_DTYPE_FP32      = 0, /* IEEE-754 float32, row-major */
+    MXW_DTYPE_Q4_S      = 1, /* Symmetric 4-bit, block size 32, split-stream (SoA): uint32 qs[4] + FP32 scale */
+    MXW_DTYPE_Q8_S      = 2, /* Symmetric 8-bit, block size 32, split-stream (SoA): int8 qs[32] + FP32 scale */
+    MXW_DTYPE_Q4_S_F16  = 3, /* Symmetric 4-bit, block size 32, split-stream (SoA): uint32 qs[4] + IEEE-754 FP16 scale (18 B / 32) */
+    MXW_DTYPE_Q8_S_F16  = 4, /* Symmetric 8-bit, block size 32, split-stream (SoA): int8 qs[32] + IEEE-754 FP16 scale (34 B / 32) */
+    MXW_DTYPE_Q8_SP_F16 = 5  /* Planar 8-bit bit-plane split, block size 32: uint32 hi[4] + uint32 lo[4] + IEEE-754 FP16 scale (34 B / 32) */
 } MxwDtype;
 
 /* Canonical tensor roles (stored as uint32_t) */
@@ -193,6 +197,77 @@ static inline uint64_t mxw_q8s_total_bytes(uint64_t rows, uint64_t cols) {
     return mxw_q8s_qs_bytes(num_blocks) + mxw_q8s_scales_bytes(num_blocks);
 }
 
+static inline uint64_t mxw_q4s_f16_scales_bytes(uint64_t num_blocks) {
+    return mxw_align256(num_blocks * sizeof(uint16_t));
+}
+
+static inline uint64_t mxw_q4s_f16_total_bytes(uint64_t rows, uint64_t cols) {
+    uint64_t num_blocks = rows * (cols / MXW_Q4_BLOCK_SIZE);
+    return mxw_q4s_qs_bytes(num_blocks) + mxw_q4s_f16_scales_bytes(num_blocks);
+}
+
+static inline uint64_t mxw_q8s_f16_scales_bytes(uint64_t num_blocks) {
+    return mxw_align256(num_blocks * sizeof(uint16_t));
+}
+
+static inline uint64_t mxw_q8s_f16_total_bytes(uint64_t rows, uint64_t cols) {
+    uint64_t num_blocks = rows * (cols / MXW_Q4_BLOCK_SIZE);
+    return mxw_q8s_qs_bytes(num_blocks) + mxw_q8s_f16_scales_bytes(num_blocks);
+}
+
+/* Planar Q8_SP_F16 helpers:
+ *   - hi_nibbles: [num_blocks * 16 B] at offset 0 (16-byte aligned)
+ *   - lo_nibbles: [num_blocks * 16 B] at offset num_blocks * 16 (16-byte aligned)
+ *   - fp16_scales: [align256(num_blocks * 2 B)] at scales_offset = mxw_q8s_qs_bytes(num_blocks)
+ * Exact total byte size == mxw_q8s_f16_total_bytes(rows, cols) (34 B / 32 weights, 0 B extra VRAM). */
+static inline uint64_t mxw_q8sp_plane_bytes(uint64_t num_blocks) {
+    return num_blocks * (uint64_t)(MXW_Q4_WORDS_PER_BLOCK * sizeof(uint32_t));
+}
+
+static inline uint64_t mxw_q8sp_f16_total_bytes(uint64_t rows, uint64_t cols) {
+    return mxw_q8s_f16_total_bytes(rows, cols);
+}
+
+static inline int mxw_dtype_is_q4(uint32_t dtype) {
+    return dtype == MXW_DTYPE_Q4_S || dtype == MXW_DTYPE_Q4_S_F16;
+}
+
+static inline int mxw_dtype_is_q8(uint32_t dtype) {
+    return dtype == MXW_DTYPE_Q8_S || dtype == MXW_DTYPE_Q8_S_F16 || dtype == MXW_DTYPE_Q8_SP_F16;
+}
+
+static inline int mxw_dtype_has_f16_scales(uint32_t dtype) {
+    return dtype == MXW_DTYPE_Q4_S_F16 || dtype == MXW_DTYPE_Q8_S_F16 || dtype == MXW_DTYPE_Q8_SP_F16;
+}
+
+/* Exact IEEE-754 binary16 -> binary32 conversion (for CPU reference & host tools). */
+static inline float mxw_fp16_to_fp32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (uint32_t)(h >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)(h & 0x03FFu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 /* Dequantize a single weight index i in [0, 31] from a packed Q4_S block.
  * Packing: nibble i is stored at bits [4*(i%8) .. 4*(i%8)+3] of qs[i/8].
  * Value mapping: symmetric unsigned nibble q in [0..15] -> (float(q) - 8.0f) * scale. */
@@ -201,6 +276,17 @@ static inline float mxw_q4s_dequant_elem(const uint32_t qs[MXW_Q4_WORDS_PER_BLOC
                                          uint32_t i) {
     uint32_t q = (qs[i >> 3] >> ((i & 7u) << 2)) & 0xFu;
     return ((float)((int32_t)q - 8)) * scale;
+}
+
+/* Reconstruct exact signed int8 weight q in [-128, 127] at index i in [0, 31] from planar Q8_SP_F16 blocks.
+ * Encoding: u = (uint8_t)(q + 128), hi = u >> 4, lo = u & 0xF (each Q4_S-packed); q = ((hi << 4) | lo) - 128. */
+static inline int32_t mxw_q8sp_reconstruct_q(const uint32_t hi_qs[MXW_Q4_WORDS_PER_BLOCK],
+                                             const uint32_t lo_qs[MXW_Q4_WORDS_PER_BLOCK],
+                                             uint32_t i) {
+    uint32_t shift = (i & 7u) << 2;
+    uint32_t hi = (hi_qs[i >> 3] >> shift) & 0xFu;
+    uint32_t lo = (lo_qs[i >> 3] >> shift) & 0xFu;
+    return (int32_t)((hi << 4) | lo) - 128;
 }
 
 #ifdef __cplusplus

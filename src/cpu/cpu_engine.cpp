@@ -28,15 +28,23 @@ inline void rms_norm(float* out, const float* x, const float* w, uint32_t n, flo
     }
 }
 
+inline float read_scale_cpu(const float* scales, uint32_t b) {
+    return scales[b];
+}
+inline float read_scale_cpu(const uint16_t* scales, uint32_t b) {
+    return mxw_fp16_to_fp32(scales[b]);
+}
+
+template <typename ScaleT>
 inline float dot_q4s_row(const uint32_t* qs,
-                         const float* scales,
+                         const ScaleT* scales,
                          const float* x,
                          uint32_t cols) {
     const uint32_t nb = cols / MXW_Q4_BLOCK_SIZE;
     float sum = 0.0f;
     for (uint32_t b = 0; b < nb; ++b) {
         const uint32_t* qb = qs + static_cast<size_t>(b) * MXW_Q4_WORDS_PER_BLOCK;
-        const float sc = scales[b];
+        const float sc = read_scale_cpu(scales, b);
         const float* xb = x + static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE;
         float bsum = 0.0f;
         for (uint32_t w = 0; w < MXW_Q4_WORDS_PER_BLOCK; ++w) {
@@ -53,19 +61,49 @@ inline float dot_q4s_row(const uint32_t* qs,
     return sum;
 }
 
+template <typename ScaleT>
 inline float dot_q8s_row(const int8_t* qs,
-                         const float* scales,
+                         const ScaleT* scales,
                          const float* x,
                          uint32_t cols) {
     const uint32_t nb = cols / MXW_Q4_BLOCK_SIZE;
     float sum = 0.0f;
     for (uint32_t b = 0; b < nb; ++b) {
         const int8_t* qb = qs + static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE;
-        const float sc = scales[b];
+        const float sc = read_scale_cpu(scales, b);
         const float* xb = x + static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE;
         float bsum = 0.0f;
         for (uint32_t k = 0; k < MXW_Q4_BLOCK_SIZE; ++k) {
             bsum += static_cast<float>(qb[k]) * xb[k];
+        }
+        sum += bsum * sc;
+    }
+    return sum;
+}
+
+inline float dot_q8sp_f16_row(const uint32_t* hi_qs,
+                              const uint32_t* lo_qs,
+                              const uint16_t* scales,
+                              const float* x,
+                              uint32_t cols) {
+    const uint32_t nb = cols / MXW_Q4_BLOCK_SIZE;
+    float sum = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint32_t* hb = hi_qs + static_cast<size_t>(b) * MXW_Q4_WORDS_PER_BLOCK;
+        const uint32_t* lb = lo_qs + static_cast<size_t>(b) * MXW_Q4_WORDS_PER_BLOCK;
+        const float sc = mxw_fp16_to_fp32(scales[b]);
+        const float* xb = x + static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE;
+        float bsum = 0.0f;
+        for (uint32_t w = 0; w < MXW_Q4_WORDS_PER_BLOCK; ++w) {
+            uint32_t hw = hb[w];
+            uint32_t lw = lb[w];
+            const uint32_t base = w * 8u;
+            for (uint32_t k = 0; k < 8u; ++k) {
+                const int32_t q = static_cast<int32_t>(((hw & 0xFu) << 4) | (lw & 0xFu)) - 128;
+                bsum += static_cast<float>(q) * xb[base + k];
+                hw >>= 4;
+                lw >>= 4;
+            }
         }
         sum += bsum * sc;
     }
@@ -100,6 +138,17 @@ inline void matvec(float* out,
                 x,
                 cols);
         }
+    } else if (w.dtype == MXW_DTYPE_Q4_S_F16) {
+        const uint32_t* qs = reinterpret_cast<const uint32_t*>(file.tensor_qs(w));
+        const uint16_t* scales = file.tensor_scales_f16(w);
+        const uint32_t nb_row = cols / MXW_Q4_BLOCK_SIZE;
+        for (uint32_t r = 0; r < rows; ++r) {
+            out[r] = dot_q4s_row(
+                qs + static_cast<size_t>(r) * nb_row * MXW_Q4_WORDS_PER_BLOCK,
+                scales + static_cast<size_t>(r) * nb_row,
+                x,
+                cols);
+        }
     } else if (w.dtype == MXW_DTYPE_Q8_S) {
         const int8_t* qs = reinterpret_cast<const int8_t*>(file.tensor_qs(w));
         const float* scales = file.tensor_scales(w);
@@ -107,6 +156,31 @@ inline void matvec(float* out,
         for (uint32_t r = 0; r < rows; ++r) {
             out[r] = dot_q8s_row(
                 qs + static_cast<size_t>(r) * nb_row * MXW_Q4_BLOCK_SIZE,
+                scales + static_cast<size_t>(r) * nb_row,
+                x,
+                cols);
+        }
+    } else if (w.dtype == MXW_DTYPE_Q8_S_F16) {
+        const int8_t* qs = reinterpret_cast<const int8_t*>(file.tensor_qs(w));
+        const uint16_t* scales = file.tensor_scales_f16(w);
+        const uint32_t nb_row = cols / MXW_Q4_BLOCK_SIZE;
+        for (uint32_t r = 0; r < rows; ++r) {
+            out[r] = dot_q8s_row(
+                qs + static_cast<size_t>(r) * nb_row * MXW_Q4_BLOCK_SIZE,
+                scales + static_cast<size_t>(r) * nb_row,
+                x,
+                cols);
+        }
+    } else if (w.dtype == MXW_DTYPE_Q8_SP_F16) {
+        const uint32_t* hi_qs = file.tensor_qs_hi(w);
+        const uint32_t* lo_qs = file.tensor_qs_lo(w);
+        const uint16_t* scales = file.tensor_scales_f16(w);
+        const uint32_t nb_row = cols / MXW_Q4_BLOCK_SIZE;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const size_t w_off = static_cast<size_t>(r) * nb_row * MXW_Q4_WORDS_PER_BLOCK;
+            out[r] = dot_q8sp_f16_row(
+                hi_qs + w_off,
+                lo_qs + w_off,
                 scales + static_cast<size_t>(r) * nb_row,
                 x,
                 cols);
@@ -122,29 +196,48 @@ inline void dequant_row(float* out,
     if (w.dtype == MXW_DTYPE_FP32) {
         const float* wf = static_cast<const float*>(file.tensor_data(w));
         std::memcpy(out, wf + static_cast<size_t>(row) * cols, cols * sizeof(float));
-    } else if (w.dtype == MXW_DTYPE_Q4_S) {
+    } else if (w.dtype == MXW_DTYPE_Q4_S || w.dtype == MXW_DTYPE_Q4_S_F16) {
         const uint32_t nb_row = cols / MXW_Q4_BLOCK_SIZE;
         const uint32_t* qs = reinterpret_cast<const uint32_t*>(file.tensor_qs(w)) +
                              static_cast<size_t>(row) * nb_row * MXW_Q4_WORDS_PER_BLOCK;
-        const float* scales = file.tensor_scales(w) + static_cast<size_t>(row) * nb_row;
+        const bool is_f16 = (w.dtype == MXW_DTYPE_Q4_S_F16);
+        const float* scales_f32 = is_f16 ? nullptr : (file.tensor_scales(w) + static_cast<size_t>(row) * nb_row);
+        const uint16_t* scales_f16 = is_f16 ? (file.tensor_scales_f16(w) + static_cast<size_t>(row) * nb_row) : nullptr;
         for (uint32_t b = 0; b < nb_row; ++b) {
             const uint32_t* qb = qs + static_cast<size_t>(b) * MXW_Q4_WORDS_PER_BLOCK;
-            const float sc = scales[b];
+            const float sc = is_f16 ? mxw_fp16_to_fp32(scales_f16[b]) : scales_f32[b];
             for (uint32_t i = 0; i < MXW_Q4_BLOCK_SIZE; ++i) {
                 out[static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE + i] =
                     mxw_q4s_dequant_elem(qb, sc, i);
             }
         }
-    } else if (w.dtype == MXW_DTYPE_Q8_S) {
+    } else if (w.dtype == MXW_DTYPE_Q8_S || w.dtype == MXW_DTYPE_Q8_S_F16) {
         const uint32_t nb_row = cols / MXW_Q4_BLOCK_SIZE;
         const int8_t* qs = reinterpret_cast<const int8_t*>(file.tensor_qs(w)) +
                            static_cast<size_t>(row) * nb_row * MXW_Q4_BLOCK_SIZE;
-        const float* scales = file.tensor_scales(w) + static_cast<size_t>(row) * nb_row;
+        const bool is_f16 = (w.dtype == MXW_DTYPE_Q8_S_F16);
+        const float* scales_f32 = is_f16 ? nullptr : (file.tensor_scales(w) + static_cast<size_t>(row) * nb_row);
+        const uint16_t* scales_f16 = is_f16 ? (file.tensor_scales_f16(w) + static_cast<size_t>(row) * nb_row) : nullptr;
         for (uint32_t b = 0; b < nb_row; ++b) {
-            const float sc = scales[b];
+            const float sc = is_f16 ? mxw_fp16_to_fp32(scales_f16[b]) : scales_f32[b];
             for (uint32_t i = 0; i < MXW_Q4_BLOCK_SIZE; ++i) {
                 out[static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE + i] =
                     static_cast<float>(qs[static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE + i]) * sc;
+            }
+        }
+    } else if (w.dtype == MXW_DTYPE_Q8_SP_F16) {
+        const uint32_t nb_row = cols / MXW_Q4_BLOCK_SIZE;
+        const size_t w_off = static_cast<size_t>(row) * nb_row * MXW_Q4_WORDS_PER_BLOCK;
+        const uint32_t* hi_qs = file.tensor_qs_hi(w) + w_off;
+        const uint32_t* lo_qs = file.tensor_qs_lo(w) + w_off;
+        const uint16_t* scales_f16 = file.tensor_scales_f16(w) + static_cast<size_t>(row) * nb_row;
+        for (uint32_t b = 0; b < nb_row; ++b) {
+            const uint32_t* hb = hi_qs + static_cast<size_t>(b) * MXW_Q4_WORDS_PER_BLOCK;
+            const uint32_t* lb = lo_qs + static_cast<size_t>(b) * MXW_Q4_WORDS_PER_BLOCK;
+            const float sc = mxw_fp16_to_fp32(scales_f16[b]);
+            for (uint32_t i = 0; i < MXW_Q4_BLOCK_SIZE; ++i) {
+                const int32_t q = mxw_q8sp_reconstruct_q(hb, lb, i);
+                out[static_cast<size_t>(b) * MXW_Q4_BLOCK_SIZE + i] = static_cast<float>(q) * sc;
             }
         }
     }

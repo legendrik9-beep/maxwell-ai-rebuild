@@ -36,7 +36,7 @@ class MxwWorker:
     ) -> None:
         self.binary = binary or os.environ.get("MXW_BIN", str(REPO_ROOT / "build" / "mxw_chat"))
         self.model_path = model_path or os.environ.get(
-            "MXW_MODEL", str(REPO_ROOT / "artifacts" / "lfm3-1.7b-qad.mxw")
+            "MXW_MODEL", str(REPO_ROOT / "artifacts" / "lfm3-1.7b-qad-f16s-p2.mxw")
         )
         self.tokenizer_dir = tokenizer_dir or os.environ.get(
             "MXW_TOKENIZER", str(REPO_ROOT / "artifacts" / "lfm3-1.7b")

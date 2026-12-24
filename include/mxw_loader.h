@@ -44,9 +44,25 @@ public:
         return reinterpret_cast<const float*>(mapped_ + desc.data_offset + desc.scales_offset);
     }
 
-    /* Pointer to packed quantized weights (uint32_t* for Q4_S, int8_t* for Q8_S). */
+    /* Pointer to FP16 (uint16_t) scales array for Q4_S_F16 / Q8_S_F16 / Q8_SP_F16 tensors (nullptr for FP32). */
+    const uint16_t* tensor_scales_f16(const MxwTensorDesc& desc) const {
+        if (!mxw_dtype_has_f16_scales(desc.dtype)) return nullptr;
+        return reinterpret_cast<const uint16_t*>(mapped_ + desc.data_offset + desc.scales_offset);
+    }
+
+    /* Pointer to packed quantized weights (uint32_t* for Q4_S / Q8_SP_F16 hi-plane, int8_t* for Q8_S). */
     const uint8_t* tensor_qs(const MxwTensorDesc& desc) const {
         return mapped_ + desc.data_offset;
+    }
+
+    /* Planar Q8_SP_F16 high- and low-nibble bit-plane pointers (nullptr for other dtypes). */
+    const uint32_t* tensor_qs_hi(const MxwTensorDesc& desc) const {
+        if (desc.dtype != MXW_DTYPE_Q8_SP_F16) return nullptr;
+        return reinterpret_cast<const uint32_t*>(mapped_ + desc.data_offset);
+    }
+    const uint32_t* tensor_qs_lo(const MxwTensorDesc& desc) const {
+        if (desc.dtype != MXW_DTYPE_Q8_SP_F16) return nullptr;
+        return reinterpret_cast<const uint32_t*>(mapped_ + desc.data_offset + mxw_q8sp_plane_bytes(desc.num_blocks));
     }
 
 private:
