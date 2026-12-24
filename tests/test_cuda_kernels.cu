@@ -2554,6 +2554,526 @@ static int run_v23_prefill_gemm_tests() {
     return local_fails;
 }
 
+// ===========================================================================================
+// v3.0 Step 0: Isolated Speculative-Decoding Measurement Gate (B = 1 vs 2, 3, 4 on K620)
+// ===========================================================================================
+static int run_v30_specdec_gate(bool run_ab = false) {
+    printf("\n=== v3.0 Step 0: Multi-Vector SpecDec Verification Gate (B=2,3,4 vs B=1) ===\n");
+    int local_fails = 0;
+
+    // 1) Spill & Occupancy Check
+    const int max_spill = mxw_cuda::specdec_multi_max_spill_bytes();
+    const bool spill_ok = (max_spill == 0);
+    printf("  %-34s | max_spill=%d B | %s\n", "v3.0 multi-vec 0-spill check", max_spill, spill_ok ? "OK" : "FAIL");
+    if (!spill_ok) ++local_fails;
+
+    printf("\n  [attrs] kernel                B    K  | regs  static   dyn_smem  local  blk/SMM\n");
+    struct AttrSpec { int kind; int K; };
+    const AttrSpec attr_specs[] = {
+        {0, 2048},
+        {0, 7680},
+        {1, 2048},
+        {2, 2048},
+    };
+    for (const AttrSpec& sp : attr_specs) {
+        for (int B = 2; B <= 4; ++B) {
+            mxw_cuda::SpecDecKernelAttrs a{};
+            if (!mxw_cuda::specdec_multi_kernel_attrs(sp.kind, B, sp.K, &a)) {
+                printf("  [attrs] FAILED kind=%d B=%d K=%d\n", sp.kind, B, sp.K);
+                ++local_fails;
+                continue;
+            }
+            printf("  [attrs] %-20s %2d %4d  | %4d  %5zu B  %6zu B  %4zu B    %d\n",
+                   a.name, a.B, sp.K, a.num_regs, a.static_smem, a.dyn_smem, a.local_bytes, a.blocks_per_smm);
+            if (a.local_bytes != 0) ++local_fails;
+        }
+    }
+
+    auto rel_err_vec = [](const std::vector<float>& got, const std::vector<float>& ref) -> double {
+        double max_abs = 0.0, max_ref = 1.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return 1e30;
+            max_abs = std::max(max_abs, std::fabs((double)got[i] - (double)ref[i]));
+            max_ref = std::max(max_ref, std::fabs((double)ref[i]));
+        }
+        return max_abs / max_ref;
+    };
+
+    // 2) Correctness: gemv_q4_multi (FP16 + FP32)
+    printf("\n  --- Correctness: gemv_q4_multi & gateup_swiglu_multi (max_rel < 1e-5) ---\n");
+    {
+        struct GemvCase { const char* name; int M; int K; bool f16; };
+        const GemvCase cases[] = {
+            {"gemv_q4_m f16 2048x2048", 2048, 2048, true},
+            {"gemv_q4_m f16 2048x7680", 2048, 7680, true},
+            {"gemv_q4_m f16  777x2176",  777, 2176, true},
+            {"gemv_q4_m f32  777x2176",  777, 2176, false},
+        };
+        for (const GemvCase& tc : cases) {
+            const int bpr = tc.K / 32;
+            const size_t nb = (size_t)tc.M * bpr;
+            const size_t qbytes = nb * 16;
+            std::vector<uint8_t> hq(qbytes);
+            std::vector<float> hsf(nb), hx((size_t)4 * tc.K);
+            std::vector<uint16_t> hsh(nb);
+            for (size_t i = 0; i < qbytes; i += 4) {
+                uint32_t v = rnd() ^ (rnd() << 16);
+                std::memcpy(&hq[i], &v, 4);
+            }
+            for (size_t i = 0; i < nb; ++i) {
+                hsf[i] = 0.002f + 0.01f * (float)(rnd() & 0xFFFFu) / 65536.0f;
+                hsh[i] = f32_to_f16_bits(hsf[i]);
+            }
+            for (auto& v : hx) v = rndf();
+
+            uint32_t* dq = nullptr;
+            float *dsf = nullptr, *dx = nullptr, *dy_ref = nullptr, *dy_got = nullptr;
+            uint16_t* dsh = nullptr;
+            CK(cudaMalloc(&dq, qbytes));
+            CK(cudaMalloc(&dsf, nb * sizeof(float)));
+            CK(cudaMalloc(&dsh, nb * sizeof(uint16_t)));
+            CK(cudaMalloc(&dx, hx.size() * sizeof(float)));
+            CK(cudaMalloc(&dy_ref, (size_t)4 * tc.M * sizeof(float)));
+            CK(cudaMalloc(&dy_got, (size_t)4 * tc.M * sizeof(float)));
+            CK(cudaMemcpy(dq, hq.data(), qbytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dsf, hsf.data(), nb * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dsh, hsh.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            for (int B = 2; B <= 4; ++B) {
+                CK(cudaMemset(dy_ref, 0xFF, (size_t)B * tc.M * sizeof(float)));
+                CK(cudaMemset(dy_got, 0xFF, (size_t)B * tc.M * sizeof(float)));
+                for (int v = 0; v < B; ++v) {
+                    if (tc.f16)
+                        CK(mxw_cuda::gemv_q4_f32(dq, dsh, dx + (size_t)v * tc.K, dy_ref + (size_t)v * tc.M, tc.M, tc.K, 0, 2));
+                    else
+                        CK(mxw_cuda::gemv_q4_f32(dq, dsf, dx + (size_t)v * tc.K, dy_ref + (size_t)v * tc.M, tc.M, tc.K, 0, 2));
+                }
+                if (tc.f16)
+                    CK(mxw_cuda::gemv_q4_multi_f32(dq, dsh, dx, dy_got, tc.M, tc.K, B, 0));
+                else
+                    CK(mxw_cuda::gemv_q4_multi_f32(dq, dsf, dx, dy_got, tc.M, tc.K, B, 0));
+                CK(cudaDeviceSynchronize());
+
+                std::vector<float> href((size_t)B * tc.M), hgot((size_t)B * tc.M);
+                CK(cudaMemcpy(href.data(), dy_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hgot.data(), dy_got, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                const double rel = rel_err_vec(hgot, href);
+                const bool ok = (rel < 1e-5);
+                printf("  %-26s B=%d | max_rel=%.3e | %s\n", tc.name, B, rel, ok ? "OK" : "FAIL");
+                if (!ok) ++local_fails;
+            }
+            cudaFree(dq); cudaFree(dsf); cudaFree(dsh); cudaFree(dx); cudaFree(dy_ref); cudaFree(dy_got);
+        }
+    }
+
+    // 2b) Correctness: gateup_swiglu_multi (FP16 + FP32)
+    {
+        struct GuCase { const char* name; int M; int K; bool f16; };
+        const GuCase cases[] = {
+            {"gateup_m f16 7680x2048", 7680, 2048, true},
+            {"gateup_m f16  777x128",   777,  128, true},
+            {"gateup_m f32  777x128",   777,  128, false},
+        };
+        for (const GuCase& tc : cases) {
+            const int bpr = tc.K / 32;
+            const size_t nb = (size_t)tc.M * bpr;
+            const size_t qbytes = nb * 16;
+            std::vector<uint8_t> hgq(qbytes), huq(qbytes);
+            std::vector<float> hgsf(nb), husf(nb), hx((size_t)4 * tc.K);
+            std::vector<uint16_t> hgsh(nb), hush(nb);
+            for (size_t i = 0; i < qbytes; i += 4) {
+                uint32_t v0 = rnd() ^ (rnd() << 16);
+                uint32_t v1 = rnd() ^ (rnd() << 16);
+                std::memcpy(&hgq[i], &v0, 4);
+                std::memcpy(&huq[i], &v1, 4);
+            }
+            for (size_t i = 0; i < nb; ++i) {
+                hgsf[i] = 0.002f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f;
+                husf[i] = 0.002f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f;
+                hgsh[i] = f32_to_f16_bits(hgsf[i]);
+                hush[i] = f32_to_f16_bits(husf[i]);
+            }
+            for (auto& v : hx) v = rndf();
+
+            uint32_t *dgq = nullptr, *duq = nullptr;
+            float *dgsf = nullptr, *dusf = nullptr, *dx = nullptr, *do_ref = nullptr, *do_got = nullptr;
+            uint16_t *dgsh = nullptr, *dush = nullptr;
+            CK(cudaMalloc(&dgq, qbytes)); CK(cudaMalloc(&duq, qbytes));
+            CK(cudaMalloc(&dgsf, nb * sizeof(float))); CK(cudaMalloc(&dusf, nb * sizeof(float)));
+            CK(cudaMalloc(&dgsh, nb * sizeof(uint16_t))); CK(cudaMalloc(&dush, nb * sizeof(uint16_t)));
+            CK(cudaMalloc(&dx, hx.size() * sizeof(float)));
+            CK(cudaMalloc(&do_ref, (size_t)4 * tc.M * sizeof(float)));
+            CK(cudaMalloc(&do_got, (size_t)4 * tc.M * sizeof(float)));
+            CK(cudaMemcpy(dgq, hgq.data(), qbytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(duq, huq.data(), qbytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dgsf, hgsf.data(), nb * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dusf, husf.data(), nb * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dgsh, hgsh.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dush, hush.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+            for (int B = 2; B <= 4; ++B) {
+                CK(cudaMemset(do_ref, 0xFF, (size_t)B * tc.M * sizeof(float)));
+                CK(cudaMemset(do_got, 0xFF, (size_t)B * tc.M * sizeof(float)));
+                for (int v = 0; v < B; ++v) {
+                    if (tc.f16)
+                        CK(mxw_cuda::gateup_swiglu_q4(dgq, dgsh, duq, dush, dx + (size_t)v * tc.K, nullptr,
+                                                      do_ref + (size_t)v * tc.M, tc.M, tc.K, 1e-5f, 0));
+                    else
+                        CK(mxw_cuda::gateup_swiglu_q4(dgq, dgsf, duq, dusf, dx + (size_t)v * tc.K, nullptr,
+                                                      do_ref + (size_t)v * tc.M, tc.M, tc.K, 1e-5f, 0));
+                }
+                if (tc.f16)
+                    CK(mxw_cuda::gateup_swiglu_q4_multi(dgq, dgsh, duq, dush, dx, do_got, tc.M, tc.K, B, 0));
+                else
+                    CK(mxw_cuda::gateup_swiglu_q4_multi(dgq, dgsf, duq, dusf, dx, do_got, tc.M, tc.K, B, 0));
+                CK(cudaDeviceSynchronize());
+
+                std::vector<float> href((size_t)B * tc.M), hgot((size_t)B * tc.M);
+                CK(cudaMemcpy(href.data(), do_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(hgot.data(), do_got, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                const double rel = rel_err_vec(hgot, href);
+                const bool ok = (rel < 1e-5);
+                printf("  %-26s B=%d | max_rel=%.3e | %s\n", tc.name, B, rel, ok ? "OK" : "FAIL");
+                if (!ok) ++local_fails;
+            }
+            cudaFree(dgq); cudaFree(duq); cudaFree(dgsf); cudaFree(dusf);
+            cudaFree(dgsh); cudaFree(dush); cudaFree(dx); cudaFree(do_ref); cudaFree(do_got);
+        }
+    }
+
+    // 3) Benchmarks & lm_head Stage-1 correctness (LFM3-1.7B exact shapes)
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+
+    double t_gateup[5]  = {0}; // index 1..4
+    double t_down[5]    = {0};
+    double t_convin[5]  = {0};
+    double t_convout[5] = {0};
+    double t_qkv[5]     = {0};
+    double t_lmhead[5]  = {0};
+
+    auto bench_gemv_shape = [&](const char* label, int M, int K, int copies, double (&out_ms)[5]) {
+        const int bpr = K / 32;
+        const size_t nb = (size_t)M * bpr;
+        const size_t qbytes = nb * 16;
+        std::vector<uint8_t> hq(qbytes);
+        std::vector<uint16_t> hsh(nb);
+        std::vector<float> hx((size_t)4 * K);
+        for (size_t i = 0; i < qbytes; i += 4) { uint32_t v = rnd() ^ (rnd() << 16); std::memcpy(&hq[i], &v, 4); }
+        for (size_t i = 0; i < nb; ++i) hsh[i] = f32_to_f16_bits(0.002f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f);
+        for (auto& v : hx) v = rndf();
+
+        std::vector<uint32_t*> dq(copies);
+        std::vector<uint16_t*> ds(copies);
+        for (int c = 0; c < copies; ++c) {
+            CK(cudaMalloc(&dq[c], qbytes));
+            CK(cudaMalloc(&ds[c], nb * sizeof(uint16_t)));
+            CK(cudaMemcpy(dq[c], hq.data(), qbytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(ds[c], hsh.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        }
+        float *dx = nullptr, *dy = nullptr;
+        CK(cudaMalloc(&dx, hx.size() * sizeof(float)));
+        CK(cudaMalloc(&dy, (size_t)4 * M * sizeof(float)));
+        CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        const int WARM = std::max(6, copies);
+        const int ITERS = std::max(20, copies * 2);
+
+        for (int B = 1; B <= 4; ++B) {
+            auto run_one = [&](int c) {
+                if (B == 1)
+                    CK(mxw_cuda::gemv_q4_f32(dq[c], ds[c], dx, dy, M, K, 0, 2));
+                else
+                    CK(mxw_cuda::gemv_q4_multi_f32(dq[c], ds[c], dx, dy, M, K, B, 0));
+            };
+            for (int i = 0; i < WARM; ++i) run_one(i % copies);
+            CK(cudaDeviceSynchronize());
+            CK(cudaEventRecord(e0));
+            for (int i = 0; i < ITERS; ++i) run_one(i % copies);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+            out_ms[B] = (double)ms / (double)ITERS;
+        }
+
+        if (run_ab) {
+            printf("  [AB %s %dx%d] ", label, M, K);
+            const int ksegs[] = {1024, 1920, 2048};
+            for (int B = 3; B <= 4; ++B) {
+                for (int ks : ksegs) {
+                    if ((size_t)B * (size_t)ks * 4u > 32768u || ks > K) continue;
+                    auto run_ks = [&](int c) {
+                        CK(mxw_cuda::gemv_q4_multi_f32(dq[c], ds[c], dx, dy, M, K, B, 0, ks));
+                    };
+                    for (int i = 0; i < WARM; ++i) run_ks(i % copies);
+                    CK(cudaDeviceSynchronize());
+                    CK(cudaEventRecord(e0));
+                    for (int i = 0; i < ITERS; ++i) run_ks(i % copies);
+                    CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+                    float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+                    printf("B%d/k%d=%.3fms ", B, ks, ms / ITERS);
+                }
+            }
+            printf("\n");
+        }
+
+        for (int c = 0; c < copies; ++c) { cudaFree(dq[c]); cudaFree(ds[c]); }
+        cudaFree(dx); cudaFree(dy);
+    };
+
+    auto bench_gateup_shape = [&](int M, int K, int copies, double (&out_ms)[5]) {
+        const int bpr = K / 32;
+        const size_t nb = (size_t)M * bpr;
+        const size_t qbytes = nb * 16;
+        std::vector<uint8_t> hgq(qbytes), huq(qbytes);
+        std::vector<uint16_t> hgsh(nb), hush(nb);
+        std::vector<float> hx((size_t)4 * K);
+        for (size_t i = 0; i < qbytes; i += 4) {
+            uint32_t v0 = rnd() ^ (rnd() << 16);
+            uint32_t v1 = rnd() ^ (rnd() << 16);
+            std::memcpy(&hgq[i], &v0, 4);
+            std::memcpy(&huq[i], &v1, 4);
+        }
+        for (size_t i = 0; i < nb; ++i) {
+            hgsh[i] = f32_to_f16_bits(0.002f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f);
+            hush[i] = f32_to_f16_bits(0.002f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f);
+        }
+        for (auto& v : hx) v = rndf();
+
+        std::vector<uint32_t*> dgq(copies), duq(copies);
+        std::vector<uint16_t*> dgs(copies), dus(copies);
+        for (int c = 0; c < copies; ++c) {
+            CK(cudaMalloc(&dgq[c], qbytes)); CK(cudaMalloc(&duq[c], qbytes));
+            CK(cudaMalloc(&dgs[c], nb * sizeof(uint16_t))); CK(cudaMalloc(&dus[c], nb * sizeof(uint16_t)));
+            CK(cudaMemcpy(dgq[c], hgq.data(), qbytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(duq[c], huq.data(), qbytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dgs[c], hgsh.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dus[c], hush.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        }
+        float *dx = nullptr, *dout = nullptr;
+        CK(cudaMalloc(&dx, hx.size() * sizeof(float)));
+        CK(cudaMalloc(&dout, (size_t)4 * M * sizeof(float)));
+        CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        const int WARM = std::max(6, copies);
+        const int ITERS = std::max(20, copies * 2);
+        for (int B = 1; B <= 4; ++B) {
+            auto run_one = [&](int c) {
+                if (B == 1)
+                    CK(mxw_cuda::gateup_swiglu_q4(dgq[c], dgs[c], duq[c], dus[c], dx, nullptr, dout, M, K, 1e-5f, 0));
+                else
+                    CK(mxw_cuda::gateup_swiglu_q4_multi(dgq[c], dgs[c], duq[c], dus[c], dx, dout, M, K, B, 0));
+            };
+            for (int i = 0; i < WARM; ++i) run_one(i % copies);
+            CK(cudaDeviceSynchronize());
+            CK(cudaEventRecord(e0));
+            for (int i = 0; i < ITERS; ++i) run_one(i % copies);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+            out_ms[B] = (double)ms / (double)ITERS;
+        }
+        for (int c = 0; c < copies; ++c) { cudaFree(dgq[c]); cudaFree(duq[c]); cudaFree(dgs[c]); cudaFree(dus[c]); }
+        cudaFree(dx); cudaFree(dout);
+    };
+
+    printf("\n  --- Benchmarks: LFM3-1.7B Q4_S_F16 Shapes ---\n");
+    bench_gateup_shape(7680, 2048,  3, t_gateup);
+    bench_gemv_shape("down_proj", 2048, 7680,  8, t_down);
+    bench_gemv_shape("conv_in",   6144, 2048, 10, t_convin);
+    bench_gemv_shape("conv_out",  2048, 2048, 16, t_convout);
+    bench_gemv_shape("qkv",       3072, 2048, 16, t_qkv);
+
+    // lm_head Stage-1 correctness + benchmark (M=128000, K=2048)
+    printf("\n  --- Correctness & Benchmark: lmhead_planar_s1_multi (128000x2048) ---\n");
+    {
+        const int M = 128000, K = 2048, nb_row = K / 32;
+        const size_t nb = (size_t)M * nb_row;
+        const size_t plane_bytes = nb * 16;
+        std::vector<uint8_t> h_hi(plane_bytes);
+        std::vector<uint16_t> h_sc(nb);
+        std::vector<float> h_xn((size_t)4 * K);
+        for (size_t i = 0; i < plane_bytes; i += 4) {
+            uint32_t v = rnd() ^ (rnd() << 16);
+            std::memcpy(&h_hi[i], &v, 4);
+        }
+        for (size_t i = 0; i < nb; ++i) h_sc[i] = f32_to_f16_bits(0.003f + 0.008f * (float)(rnd() & 0xFFFFu) / 65536.0f);
+        for (auto& v : h_xn) v = rndf();
+
+        // Inject distinct sharp peaked top-64 vocabulary rows for each of the 4 tokens
+        for (int v = 0; v < 4; ++v) {
+            const float* xv = &h_xn[(size_t)v * K];
+            for (int k = 0; k < 64; ++k) {
+                const int row = (v * 31991 + k * 499 + 17) % M;
+                const uint16_t sc_bits = f32_to_f16_bits(0.022f - 0.0002f * (float)k);
+                for (int b = 0; b < nb_row; ++b) h_sc[(size_t)row * nb_row + b] = sc_bits;
+                uint32_t* rw = reinterpret_cast<uint32_t*>(h_hi.data() + (size_t)row * nb_row * 16);
+                for (int w = 0; w < nb_row * 4; ++w) {
+                    uint32_t hw = 0u;
+                    for (int j = 0; j < 8; ++j) {
+                        int qv = (int)std::lrint(xv[w * 8 + j] * 90.0f) + 128;
+                        qv = std::max(0, std::min(255, qv));
+                        hw |= ((uint32_t)(qv >> 4) & 0xFu) << (j * 4);
+                    }
+                    rw[w] = hw;
+                }
+            }
+        }
+
+        const int scratch_s1 = mxw_cuda::lmhead_scratch_elems(M);
+        const int cand_n = mxw_cuda::kLmHeadPlanarCands;
+        uint8_t* d_hi = nullptr;
+        uint16_t* d_sc = nullptr;
+        float *d_xn = nullptr, *d_log_ref = nullptr, *d_log_got = nullptr;
+        float *d_cv_ref = nullptr, *d_cv_got = nullptr;
+        int *d_ci_ref = nullptr, *d_ci_got = nullptr;
+        CK(cudaMalloc(&d_hi, plane_bytes));
+        CK(cudaMalloc(&d_sc, nb * sizeof(uint16_t)));
+        CK(cudaMalloc(&d_xn, h_xn.size() * sizeof(float)));
+        CK(cudaMalloc(&d_log_ref, (size_t)4 * M * sizeof(float)));
+        CK(cudaMalloc(&d_log_got, (size_t)4 * M * sizeof(float)));
+        CK(cudaMalloc(&d_cv_ref, (size_t)4 * scratch_s1 * sizeof(float)));
+        CK(cudaMalloc(&d_ci_ref, (size_t)4 * scratch_s1 * sizeof(int)));
+        CK(cudaMalloc(&d_cv_got, (size_t)4 * cand_n * sizeof(float)));
+        CK(cudaMalloc(&d_ci_got, (size_t)4 * cand_n * sizeof(int)));
+        CK(cudaMemcpy(d_hi, h_hi.data(), plane_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_sc, h_sc.data(), nb * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_xn, h_xn.data(), h_xn.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Reference B=1 outputs for all 4 tokens
+        std::vector<float> ref_log((size_t)4 * M);
+        std::vector<int> ref_ci((size_t)4 * scratch_s1);
+        for (int v = 0; v < 4; ++v) {
+            CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn + (size_t)v * K,
+                                                d_log_ref + (size_t)v * M,
+                                                d_cv_ref + (size_t)v * scratch_s1,
+                                                d_ci_ref + (size_t)v * scratch_s1, M, K, 1, 0));
+        }
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(ref_log.data(), d_log_ref, ref_log.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ref_ci.data(), d_ci_ref, ref_ci.size() * sizeof(int), cudaMemcpyDeviceToHost));
+
+        // Precompute global top-16 rows per token from reference logits
+        std::vector<std::vector<int>> ref_top16(4, std::vector<int>(16));
+        for (int v = 0; v < 4; ++v) {
+            const float* lv = ref_log.data() + (size_t)v * M;
+            std::vector<int> ord(M);
+            for (int i = 0; i < M; ++i) ord[i] = i;
+            std::partial_sort(ord.begin(), ord.begin() + 16, ord.end(),
+                              [&](int a, int b) { return lv[a] > lv[b]; });
+            for (int k = 0; k < 16; ++k) ref_top16[v][k] = ord[k];
+        }
+
+        // Verify B=2,3,4
+        for (int B = 2; B <= 4; ++B) {
+            CK(cudaMemset(d_log_got, 0xFF, (size_t)B * M * sizeof(float)));
+            CK(cudaMemset(d_ci_got, 0xFF, (size_t)B * cand_n * sizeof(int)));
+            CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, d_log_got, d_cv_got, d_ci_got, M, K, B, 0));
+            CK(cudaDeviceSynchronize());
+
+            std::vector<float> got_log((size_t)B * M);
+            std::vector<int> got_ci((size_t)B * cand_n);
+            CK(cudaMemcpy(got_log.data(), d_log_got, got_log.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(got_ci.data(), d_ci_got, got_ci.size() * sizeof(int), cudaMemcpyDeviceToHost));
+
+            double max_rel = 0.0;
+            int global_hits = 0, global_total = B * 16;
+            size_t blk_hits = 0, blk_total = (size_t)B * cand_n;
+            for (int v = 0; v < B; ++v) {
+                double mabs = 0.0, mref = 1.0;
+                const float* rl = ref_log.data() + (size_t)v * M;
+                const float* gl = got_log.data() + (size_t)v * M;
+                for (int i = 0; i < M; ++i) {
+                    mabs = std::max(mabs, std::fabs((double)gl[i] - (double)rl[i]));
+                    mref = std::max(mref, std::fabs((double)rl[i]));
+                }
+                max_rel = std::max(max_rel, mabs / mref);
+
+                std::unordered_set<int> cand_set(got_ci.data() + (size_t)v * cand_n,
+                                                 got_ci.data() + (size_t)(v + 1) * cand_n);
+                for (int r : ref_top16[v]) if (cand_set.count(r)) ++global_hits;
+
+                for (int blk = 0; blk < mxw_cuda::kLmHeadPlanarBlocks; ++blk) {
+                    std::unordered_set<int> bs;
+                    const int* rbi = ref_ci.data() + (size_t)v * scratch_s1 + blk * mxw_cuda::kLmHeadPlanarTopM;
+                    const int* gbi = got_ci.data() + (size_t)v * cand_n     + blk * mxw_cuda::kLmHeadPlanarTopM;
+                    for (int k = 0; k < mxw_cuda::kLmHeadPlanarTopM; ++k) bs.insert(rbi[k]);
+                    for (int k = 0; k < mxw_cuda::kLmHeadPlanarTopM; ++k) if (bs.count(gbi[k])) ++blk_hits;
+                }
+            }
+            const double blk_ovlp = 100.0 * (double)blk_hits / (double)blk_total;
+            const bool ok = (max_rel < 1e-2) && (global_hits == global_total);
+            printf("  lmhead_s1_multi B=%d | max_rel=%.3e | top16_recall=%d/%d | blk_ovlp=%.2f%% | %s\n",
+                   B, max_rel, global_hits, global_total, blk_ovlp, ok ? "OK" : "FAIL");
+            if (!ok) ++local_fails;
+        }
+
+        // Timing B=1..4
+        const int WARM = 6, ITERS = 20;
+        for (int B = 1; B <= 4; ++B) {
+            for (int i = 0; i < WARM; ++i)
+                CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, d_log_got, d_cv_got,
+                                                    B == 1 ? d_ci_ref : d_ci_got, M, K, B, 0));
+            CK(cudaDeviceSynchronize());
+            CK(cudaEventRecord(e0));
+            for (int i = 0; i < ITERS; ++i)
+                CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, d_log_got, d_cv_got,
+                                                    B == 1 ? d_ci_ref : d_ci_got, M, K, B, 0));
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+            t_lmhead[B] = (double)ms / (double)ITERS;
+        }
+
+        cudaFree(d_hi); cudaFree(d_sc); cudaFree(d_xn);
+        cudaFree(d_log_ref); cudaFree(d_log_got);
+        cudaFree(d_cv_ref); cudaFree(d_ci_ref); cudaFree(d_cv_got); cudaFree(d_ci_got);
+    }
+
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+
+    // 4) Summary Table & Automatic LFM3-1.7B Projection
+    auto fmt_b4 = [](int kind, int K, char* buf, size_t n) {
+        mxw_cuda::SpecDecKernelAttrs a{};
+        if (mxw_cuda::specdec_multi_kernel_attrs(kind, 4, K, &a))
+            std::snprintf(buf, n, "%dr / %zuB / %d", a.num_regs, a.local_bytes, a.blocks_per_smm);
+        else
+            std::snprintf(buf, n, "n/a");
+    };
+    char b4_gu[32], b4_dn[32], b4_ci[32], b4_co[32], b4_qk[32], b4_lm[32];
+    fmt_b4(1, 2048, b4_gu, sizeof(b4_gu));
+    fmt_b4(0, 7680, b4_dn, sizeof(b4_dn));
+    fmt_b4(0, 2048, b4_ci, sizeof(b4_ci));
+    fmt_b4(0, 2048, b4_co, sizeof(b4_co));
+    fmt_b4(0, 2048, b4_qk, sizeof(b4_qk));
+    fmt_b4(2, 2048, b4_lm, sizeof(b4_lm));
+
+    printf("\n=== v3.0 Step 0 Summary Table (per-call ms, B=4 Regs/Spill/Blk-per-SMM) ===\n");
+    printf("  %-22s %4s | %7s | %7s | %7s | %7s | %s\n", "Shape", "xL", "B=1 ms", "B=2 ms", "B=3 ms", "B=4 ms", "B=4 regs/spill/blk");
+    printf("  %-22s %4d | %7.3f | %7.3f | %7.3f | %7.3f | %s\n", "gateup 7680x2048",  24, t_gateup[1],  t_gateup[2],  t_gateup[3],  t_gateup[4],  b4_gu);
+    printf("  %-22s %4d | %7.3f | %7.3f | %7.3f | %7.3f | %s\n", "down_proj 2048x7680", 24, t_down[1],    t_down[2],    t_down[3],    t_down[4],    b4_dn);
+    printf("  %-22s %4d | %7.3f | %7.3f | %7.3f | %7.3f | %s\n", "conv_in 6144x2048",   13, t_convin[1],  t_convin[2],  t_convin[3],  t_convin[4],  b4_ci);
+    printf("  %-22s %4d | %7.3f | %7.3f | %7.3f | %7.3f | %s\n", "conv_out/o 2048x2048",24, t_convout[1], t_convout[2], t_convout[3], t_convout[4], b4_co);
+    printf("  %-22s %4d | %7.3f | %7.3f | %7.3f | %7.3f | %s\n", "qkv 3072x2048",       11, t_qkv[1],     t_qkv[2],     t_qkv[3],     t_qkv[4],     b4_qk);
+    printf("  %-22s %4d | %7.3f | %7.3f | %7.3f | %7.3f | %s\n", "lm_head s1 128kx2048", 1, t_lmhead[1],  t_lmhead[2],  t_lmhead[3],  t_lmhead[4],  b4_lm);
+
+    printf("\n=== v3.0 Step 0 LFM3-1.7B Projection (Overhead = +2.50 ms) ===\n");
+    printf("  B | T_weights  | T_verify   | ratio  | BE PromptLookup | BE DSpark (+17ms / 39.78)\n");
+    double tv[5] = {0};
+    for (int B = 1; B <= 4; ++B) {
+        const double tw = 24.0 * t_gateup[B] + 24.0 * t_down[B] + 13.0 * t_convin[B] +
+                          24.0 * t_convout[B] + 11.0 * t_qkv[B] + 1.0 * t_lmhead[B];
+        tv[B] = tw + 2.5;
+        const double ratio = tv[B] / tv[1];
+        const double be_dspark = (tv[B] + 17.0) / 39.78;
+        printf("  %d | %7.2f ms | %7.2f ms | %.3fx | %6.2f tok/pass | %6.2f tok/pass\n",
+               B, tw, tv[B], ratio, ratio, be_dspark);
+    }
+    const bool go = (tv[4] <= 55.0) && (max_spill == 0);
+    printf("\n  GATE (T_verify(4) <= 55.0 ms && 0 B spill): T_verify(4) = %.2f ms -> %s\n",
+           tv[4], go ? "GO" : "NO-GO");
+    return local_fails;
+}
+
 int main(int argc, char** argv) {
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
     printf("Device: %s sm_%d%d, %d SMM, %.0f MiB\n", p.name, p.major, p.minor, p.multiProcessorCount, p.totalGlobalMem / 1048576.0);
@@ -2564,6 +3084,12 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 60; ++i) CK(cudaMemsetAsync(dw, i, 16u << 20));
         CK(cudaDeviceSynchronize());
         CK(cudaFree(dw));
+    }
+    if (argc > 1 && (std::strcmp(argv[1], "--v30-gate") == 0 || std::strcmp(argv[1], "--v30-ab") == 0)) {
+        const bool ab = (std::strcmp(argv[1], "--v30-ab") == 0);
+        const int fails = run_v30_specdec_gate(ab);
+        printf("RESULT: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
     }
     const Shape shapes[] = {
         {"0.6B k_proj/v_proj  Q4", 1024, 1024, false},
@@ -2647,6 +3173,7 @@ int main(int argc, char** argv) {
     fails += run_v23_gqa4_gate_fusion_tests();
     fails += run_v23_prefill_gemm_tests();
     fails += run_q8_planar_lmhead_tests();
+    fails += run_v30_specdec_gate();
 
     printf("\nTolerance: max|d| / max(1, max|ref|) < 1e-4 ; gate >= %.1f GB/s (%.0f%% of %.1f)\n", GATE_GBS, 100 * GATE_GBS / BASELINE_GBS, BASELINE_GBS);
     printf("RESULT: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
