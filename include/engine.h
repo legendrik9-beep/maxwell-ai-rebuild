@@ -27,7 +27,7 @@ enum class BackendKind : uint32_t {
 
 struct EngineConfig {
     uint32_t     max_seq_len       = 4096;
-    uint32_t     prefill_chunk_size = 128; /* Static arena reservation for chunked prefill */
+    uint32_t     prefill_chunk_size = 192; /* Static arena reservation for chunked prefill */
     KvCacheDtype kv_dtype          = KvCacheDtype::INT8;
     uint32_t     num_threads       = 0;    /* 0 = auto (CPU backend) */
     int32_t      device_id         = 0;    /* CUDA device index */

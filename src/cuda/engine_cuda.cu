@@ -409,8 +409,11 @@ public:
                           (num_swa_attn_ > 0 ? 2 : 1) * A(C * D_ * sizeof(float)) +
                           A((size_t)max_seq_ * sizeof(uint32_t));
         }
+        const size_t inv_freq_bytes = ((num_full_attn_ > 0 ? 1 : 0) + (num_swa_attn_ > 0 ? 1 : 0)) *
+                                      A((size_t)(D_ / 2) * sizeof(double));
         const size_t act = (use_sandwich_ ? 3 : 2) * A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) +
-                           A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) +
+                           (has_attn_gate_ ? A((size_t)nH_ * sizeof(float)) : 0) +
+                           A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) + inv_freq_bytes +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
                            A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) +
                            A((size_t)max_seq_ * sizeof(uint32_t)) + prefill_act;
@@ -467,9 +470,12 @@ public:
         d_op_out_ = use_sandwich_ ? arena_.alloc_n<float>(H_) : nullptr;
         d_qkv_ = arena_.alloc_n<float>(qkv_n);
         d_attn_ = arena_.alloc_n<float>((size_t)nH_ * D_);
+        d_gate_ = has_attn_gate_ ? arena_.alloc_n<float>((size_t)nH_) : nullptr;
         d_act_ = arena_.alloc_n<float>(act_n);
         d_cs_ = arena_.alloc_n<float>(D_);
         d_cs_local_ = (num_swa_attn_ > 0) ? arena_.alloc_n<float>(D_) : nullptr;
+        d_inv_freq_global_ = (num_full_attn_ > 0) ? arena_.alloc_n<double>(D_ / 2) : nullptr;
+        d_inv_freq_local_  = (num_swa_attn_ > 0)  ? arena_.alloc_n<double>(D_ / 2) : nullptr;
         d_part_o_ = arena_.alloc_n<float>(part_n * D_);
         d_part_m_ = arena_.alloc_n<float>(part_n);
         d_part_l_ = arena_.alloc_n<float>(part_n);
@@ -510,10 +516,28 @@ public:
                                 (is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_));
         const bool rec_ok = (state_snapshot_bytes_ == 0) || (d_state_region_ && d_state_snap_);
         if (!wbase || !full_kv_ok || !rec_ok || !prefill_ok || !d_x_ || !d_xn_ ||
-            (use_sandwich_ && !d_op_out_) || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
-            (num_swa_attn_ > 0 && !d_cs_local_) || !d_part_o_ || !d_part_m_ || !d_part_l_ ||
+            (use_sandwich_ && !d_op_out_) || !d_qkv_ || !d_attn_ || (has_attn_gate_ && !d_gate_) || !d_act_ || !d_cs_ ||
+            (num_swa_attn_ > 0 && !d_cs_local_) ||
+            (num_full_attn_ > 0 && !d_inv_freq_global_) ||
+            (num_swa_attn_ > 0 && !d_inv_freq_local_) ||
+            !d_part_o_ || !d_part_m_ || !d_part_l_ ||
             !d_logits_ || !d_bval_ || !d_bidx_ || !d_argmax_ || !d_sample_ || !d_pen_tokens_) {
             set_err(err, "arena overflow"); return false;
+        }
+        // Precompute FP64 RoPE inv_freq tables once on host (0 B spill in k_rope_table / k_rope_table_batched).
+        if (num_full_attn_ > 0) {
+            double inv_g[64];
+            for (int j = 0; j < D_ / 2; ++j)
+                inv_g[j] = std::pow((double)theta_global_, -2.0 * (double)j / (double)D_);
+            CK(cudaMemcpy(d_inv_freq_global_, inv_g, (size_t)(D_ / 2) * sizeof(double), cudaMemcpyHostToDevice),
+               "upload inv_freq_global");
+        }
+        if (num_swa_attn_ > 0) {
+            double inv_l[64];
+            for (int j = 0; j < D_ / 2; ++j)
+                inv_l[j] = std::pow((double)theta_local_, -2.0 * (double)j / (double)D_);
+            CK(cudaMemcpy(d_inv_freq_local_, inv_l, (size_t)(D_ / 2) * sizeof(double), cudaMemcpyHostToDevice),
+               "upload inv_freq_local");
         }
         mem_.weights_bytes = payload;
         mem_.kv_cache_bytes = 2 * (full_kv_q_per + full_kv_s_per) +
@@ -664,10 +688,13 @@ public:
         const int len = (int)pos + 1;
         CK(K::embed_lookup(embed_dt_, embed_qs_, embed_sc_, (int)token, d_x_, H_, st, V_), "embed");
         if (num_full_attn_ > 0) {
-            CK(K::rope_table((int)pos, theta_global_, D_, d_cs_, st, rotary_pairs_global_), "rope_table_global");
+            CK(K::rope_table((int)pos, d_inv_freq_global_, D_, d_cs_, st, rotary_pairs_global_), "rope_table_global");
         }
         if (num_swa_attn_ > 0) {
-            CK(K::rope_table((int)pos, theta_local_, D_, d_cs_local_, st, rotary_pairs_local_), "rope_table_local");
+            CK(K::rope_table((int)pos, d_inv_freq_local_, D_, d_cs_local_, st, rotary_pairs_local_), "rope_table_local");
+        }
+        if (use_sandwich_) {
+            CK(K::final_rms_norm(d_x_, layers_[0].in_norm, d_xn_, H_, eps_, st), "layer0_in_norm");
         }
         const size_t full_kv_layer_slots = (size_t)nKV_ * max_seq_;
         const size_t full_kv_layer       = full_kv_layer_slots * D_;
@@ -687,13 +714,19 @@ public:
         for (int l = 0; l < L_; ++l) {
             const LayerW& w = layers_[l];
             if (w.layer_type == MXW_LAYER_CONV) {
-                CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "conv_in_norm");
+                if (!use_sandwich_) {
+                    CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "conv_in_norm");
+                }
                 CK(call_gemv_q4(w.conv_in_qs, w.conv_in_sc, w.conv_in_f16, d_xn_, d_act_, 3 * H_, H_), "conv_in_proj");
                 float* cstate = d_conv_state_ + (size_t)w.conv_idx * conv_hist_ * H_;
                 CK(K::short_conv1d_decode(d_act_, w.conv_w, w.conv_bias, cstate, d_xn_, H_, st), "short_conv1d_dec");
                 if (w.post_operator_norm) {
                     CK(call_gemv_q4(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_xn_, d_op_out_, H_, H_), "conv_out_proj");
-                    CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
+                    if (use_sandwich_) {
+                        CK(K::sandwich_next_norm(d_x_, d_op_out_, w.post_operator_norm, w.post_norm, d_xn_, H_, eps_, st), "post_op_next_norm");
+                    } else {
+                        CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
+                    }
                 } else {
                     CK(call_gemv_q4_resid(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_xn_, d_x_, d_x_, H_, H_), "conv_out_proj");
                 }
@@ -705,25 +738,24 @@ public:
                 const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                 const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
-                const float* qkv_in   = d_x_;
-                const float* qkv_norm = w.in_norm;
-                if (w.attn_gate_proj) {
-                    // Compute post-operator_norm x_norm once in d_xn_ and reuse for both QKV and attn_gate_mul
-                    CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "attn_in_norm");
-                    qkv_in   = d_xn_;
-                    qkv_norm = nullptr;
-                }
+                const float* qkv_in   = use_sandwich_ ? d_xn_ : d_x_;
+                const float* qkv_norm = use_sandwich_ ? nullptr : w.in_norm;
+                const float* gate_w   = w.attn_gate_proj;
+                float*       gate_out = gate_w ? d_gate_ : nullptr;
+                const int    n_gate   = gate_w ? nH_ : 0;
                 const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
                 if (w.sc_f16[W_Q]) {
                     const uint16_t* sc3[3] = {static_cast<const uint16_t*>(w.sc[W_Q]),
                                               static_cast<const uint16_t*>(w.sc[W_K]),
                                               static_cast<const uint16_t*>(w.sc[W_V])};
-                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st,
+                                       gate_w, gate_out, n_gate), "qkv_fused");
                 } else {
                     const float* sc3[3] = {static_cast<const float*>(w.sc[W_Q]),
                                            static_cast<const float*>(w.sc[W_K]),
                                            static_cast<const float*>(w.sc[W_V])};
-                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st,
+                                       gate_w, gate_out, n_gate), "qkv_fused");
                 }
 
                 if (is_i8) {
@@ -735,7 +767,7 @@ public:
                                             (int)pos, kv_cap, nH_, nKV_, eps_, st, rot_pairs, ring_sz), "qknorm_rope_kv_i8");
                     CK(K::attention_decode_i8(d_qkv_, kc, kc_s, vc, vc_s, d_attn_,
                                               d_part_o_, d_part_m_, d_part_l_, len, kv_cap, nH_, nKV_, st,
-                                              swa_win, ring_sz), "attention_i8");
+                                              swa_win, ring_sz, gate_out), "attention_i8");
                 } else {
                     float* kc = is_swa ? (swa_kc_f32_ + w.kv_idx * swa_kv_layer) : (kc_f32_ + w.kv_idx * full_kv_layer);
                     float* vc = is_swa ? (swa_vc_f32_ + w.kv_idx * swa_kv_layer) : (vc_f32_ + w.kv_idx * full_kv_layer);
@@ -743,38 +775,48 @@ public:
                                          (int)pos, kv_cap, nH_, nKV_, eps_, st, rot_pairs, ring_sz), "qknorm_rope_kv");
                     CK(K::attention_decode(d_qkv_, kc, vc, d_attn_,
                                            d_part_o_, d_part_m_, d_part_l_, len, kv_cap, nH_, nKV_, st,
-                                           swa_win, ring_sz), "attention");
-                }
-                if (w.attn_gate_proj) {
-                    CK(K::attn_gate_mul_decode(w.attn_gate_proj, d_xn_, d_attn_, nH_, D_, H_, st), "attn_gate_dec");
+                                           swa_win, ring_sz, gate_out), "attention");
                 }
                 if (w.post_operator_norm) {
                     CK(call_gemv_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_attn_, d_op_out_, H_, nH_ * D_), "o_proj");
-                    CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
+                    if (use_sandwich_) {
+                        CK(K::sandwich_next_norm(d_x_, d_op_out_, w.post_operator_norm, w.post_norm, d_xn_, H_, eps_, st), "post_op_next_norm");
+                    } else {
+                        CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
+                    }
                 } else {
                     CK(call_gemv_q4_resid(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_), "o_proj");
                 }
             }
 
             // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
+            const float* ffn_in   = use_sandwich_ ? d_xn_ : d_x_;
+            const float* ffn_norm = use_sandwich_ ? nullptr : w.post_norm;
             if (w.sc_f16[W_GATE]) {
                 CK(K::gateup_swiglu_q4(w.qs[W_GATE], static_cast<const uint16_t*>(w.sc[W_GATE]),
                                        w.qs[W_UP], static_cast<const uint16_t*>(w.sc[W_UP]),
-                                       d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+                                       ffn_in, ffn_norm, d_act_, I_, H_, eps_, st), "gateup");
             } else {
                 CK(K::gateup_swiglu_q4(w.qs[W_GATE], static_cast<const float*>(w.sc[W_GATE]),
                                        w.qs[W_UP], static_cast<const float*>(w.sc[W_UP]),
-                                       d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+                                       ffn_in, ffn_norm, d_act_, I_, H_, eps_, st), "gateup");
             }
             if (w.post_ffn_norm) {
                 CK(call_gemv_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_act_, d_op_out_, H_, I_), "down_proj");
-                CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_ffn_norm, 1, H_, eps_, st), "post_ffn_norm");
+                const float* next_norm = (l + 1 < L_) ? layers_[l + 1].in_norm : (compute_logits ? final_norm_ : nullptr);
+                if (use_sandwich_ && next_norm) {
+                    CK(K::sandwich_next_norm(d_x_, d_op_out_, w.post_ffn_norm, next_norm, d_xn_, H_, eps_, st), "post_ffn_next_norm");
+                } else {
+                    CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_ffn_norm, 1, H_, eps_, st), "post_ffn_norm");
+                }
             } else {
                 CK(call_gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_act_, d_x_, d_x_, H_, I_), "down_proj");
             }
         }
         if (compute_logits) {
-            CK(K::final_rms_norm(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
+            if (!use_sandwich_) {
+                CK(K::final_rms_norm(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
+            }
             CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st, d_argmax_), "lm_head(F6)");
         }
         record_token(token, pos);
@@ -829,10 +871,10 @@ public:
             }
             CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_ + off, d_px_, C, H_, st, V_), "embed_batched");
             if (num_full_attn_ > 0) {
-                CK(K::rope_table_batched((int)chunk_pos, C, theta_global_, D_, d_pcs_, st, rotary_pairs_global_), "rope_batched_global");
+                CK(K::rope_table_batched((int)chunk_pos, C, d_inv_freq_global_, D_, d_pcs_, st, rotary_pairs_global_), "rope_batched_global");
             }
             if (num_swa_attn_ > 0) {
-                CK(K::rope_table_batched((int)chunk_pos, C, theta_local_, D_, d_pcs_local_, st, rotary_pairs_local_), "rope_batched_local");
+                CK(K::rope_table_batched((int)chunk_pos, C, d_inv_freq_local_, D_, d_pcs_local_, st, rotary_pairs_local_), "rope_batched_local");
             }
 
             for (int l = 0; l < L_; ++l) {
@@ -857,9 +899,25 @@ public:
                     const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                     const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
-                    CK(call_gemm_q4(w.qs[W_Q], w.sc[W_Q], w.sc_f16[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_), "q_proj");
-                    CK(call_gemm_q4(w.qs[W_K], w.sc[W_K], w.sc_f16[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_), "k_proj");
-                    CK(call_gemm_q4(w.qs[W_V], w.sc[W_V], w.sc_f16[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_), "v_proj");
+                    if (C > 32) {
+                        if (w.sc_f16[W_Q]) {
+                            CK(K::gemm_q4_qkv_f32(w.qs[W_Q], static_cast<const uint16_t*>(w.sc[W_Q]),
+                                                  w.qs[W_K], static_cast<const uint16_t*>(w.sc[W_K]),
+                                                  w.qs[W_V], static_cast<const uint16_t*>(w.sc[W_V]),
+                                                  d_pxn_, d_pq_, d_pk_, d_pv_,
+                                                  nH_ * D_, nKV_ * D_, nKV_ * D_, C, H_, st), "qkv_proj");
+                        } else {
+                            CK(K::gemm_q4_qkv_f32(w.qs[W_Q], static_cast<const float*>(w.sc[W_Q]),
+                                                  w.qs[W_K], static_cast<const float*>(w.sc[W_K]),
+                                                  w.qs[W_V], static_cast<const float*>(w.sc[W_V]),
+                                                  d_pxn_, d_pq_, d_pk_, d_pv_,
+                                                  nH_ * D_, nKV_ * D_, nKV_ * D_, C, H_, st), "qkv_proj");
+                        }
+                    } else {
+                        CK(call_gemm_q4(w.qs[W_Q], w.sc[W_Q], w.sc_f16[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_), "q_proj");
+                        CK(call_gemm_q4(w.qs[W_K], w.sc[W_K], w.sc_f16[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_), "k_proj");
+                        CK(call_gemm_q4(w.qs[W_V], w.sc[W_V], w.sc_f16[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_), "v_proj");
+                    }
                     if (is_i8) {
                         int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
                         int8_t* vc   = is_swa ? (swa_vc_i8_ + w.kv_idx * swa_kv_layer)       : (vc_i8_ + w.kv_idx * full_kv_layer);
@@ -896,9 +954,21 @@ public:
 
                 // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
                 CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
-                CK(call_gemm_q4(w.qs[W_GATE], w.sc[W_GATE], w.sc_f16[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_), "gate_proj");
-                CK(call_gemm_q4(w.qs[W_UP], w.sc[W_UP], w.sc_f16[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_), "up_proj");
-                CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
+                if (C > 32) {
+                    if (w.sc_f16[W_GATE]) {
+                        CK(K::gemm_q4_gateup_swiglu_f32(w.qs[W_GATE], static_cast<const uint16_t*>(w.sc[W_GATE]),
+                                                        w.qs[W_UP],   static_cast<const uint16_t*>(w.sc[W_UP]),
+                                                        d_pxn_, d_pgate_, I_, C, H_, st), "gateup_swiglu");
+                    } else {
+                        CK(K::gemm_q4_gateup_swiglu_f32(w.qs[W_GATE], static_cast<const float*>(w.sc[W_GATE]),
+                                                        w.qs[W_UP],   static_cast<const float*>(w.sc[W_UP]),
+                                                        d_pxn_, d_pgate_, I_, C, H_, st), "gateup_swiglu");
+                    }
+                } else {
+                    CK(call_gemm_q4(w.qs[W_GATE], w.sc[W_GATE], w.sc_f16[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_), "gate_proj");
+                    CK(call_gemm_q4(w.qs[W_UP], w.sc[W_UP], w.sc_f16[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_), "up_proj");
+                    CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
+                }
                 if (w.post_ffn_norm) {
                     CK(call_gemm_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_pgate_, d_pop_, nullptr, H_, C, I_), "down_proj");
                     CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_ffn_norm, C, H_, eps_, st), "post_ffn_norm");
@@ -1047,8 +1117,9 @@ private:
     float *swa_kc_f32_ = nullptr, *swa_vc_f32_ = nullptr, *swa_kc_sc_ = nullptr, *swa_vc_sc_ = nullptr;
     int8_t *swa_kc_i8_ = nullptr, *swa_vc_i8_ = nullptr;
     float *d_x_ = nullptr, *d_xn_ = nullptr, *d_op_out_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr,
-          *d_act_ = nullptr, *d_cs_ = nullptr, *d_cs_local_ = nullptr, *d_part_o_ = nullptr,
+          *d_gate_ = nullptr, *d_act_ = nullptr, *d_cs_ = nullptr, *d_cs_local_ = nullptr, *d_part_o_ = nullptr,
           *d_part_m_ = nullptr, *d_part_l_ = nullptr, *d_logits_ = nullptr, *d_bval_ = nullptr;
+    double *d_inv_freq_global_ = nullptr, *d_inv_freq_local_ = nullptr;
     float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pop_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr,
           *d_pv_ = nullptr, *d_pattn_ = nullptr, *d_pgate_ = nullptr, *d_pup_ = nullptr,
           *d_pbcx_ = nullptr, *d_pconvy_ = nullptr, *d_pcs_ = nullptr, *d_pcs_local_ = nullptr;
