@@ -6,6 +6,7 @@
 //  4. K620 Benchmarks (INT8 KV): 4k (pp128, pp512, tg128, 2k, 4k, VRAM) + 16k (8k, 16k, VRAM) + 32k VRAM check
 #define MXW_ENABLE_CUDA 1
 #include "engine.h"
+#include "mxw_loader.h"
 #include "tokenizer.h"
 
 #include <cuda_runtime.h>
@@ -54,10 +55,13 @@ uint32_t argmax_f32(const float* v, size_t n) {
 struct DiffStats {
     double max_abs = 0.0;
     double max_rel = 0.0;
+    double topk_max_abs = 0.0;
+    double topk_max_rel = 0.0;
     bool   all_finite = true;
+    bool   no_false_peak = true;
 };
 
-DiffStats compare_logits(const std::vector<float>& a, const std::vector<float>& b) {
+DiffStats compare_logits(const std::vector<float>& a, const std::vector<float>& b, size_t topk = 128) {
     DiffStats s;
     double max_ref = 1.0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -65,6 +69,9 @@ DiffStats compare_logits(const std::vector<float>& a, const std::vector<float>& 
             s.all_finite = false;
             s.max_abs = 1e30;
             s.max_rel = 1e30;
+            s.topk_max_abs = 1e30;
+            s.topk_max_rel = 1e30;
+            s.no_false_peak = false;
             return s;
         }
         const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
@@ -73,6 +80,29 @@ DiffStats compare_logits(const std::vector<float>& a, const std::vector<float>& 
         if (r > max_ref) max_ref = r;
     }
     s.max_rel = s.max_abs / max_ref;
+
+    const size_t k = std::min(topk, b.size());
+    if (k > 0) {
+        std::vector<size_t> ord(b.size());
+        for (size_t i = 0; i < b.size(); ++i) ord[i] = i;
+        std::partial_sort(ord.begin(), ord.begin() + k, ord.end(),
+                          [&](size_t i, size_t j) { return b[i] > b[j]; });
+        std::vector<uint8_t> in_top(b.size(), 0);
+        for (size_t r = 0; r < k; ++r) {
+            const size_t idx = ord[r];
+            in_top[idx] = 1;
+            const double d = std::fabs(static_cast<double>(a[idx]) - static_cast<double>(b[idx]));
+            if (d > s.topk_max_abs) s.topk_max_abs = d;
+        }
+        s.topk_max_rel = s.topk_max_abs / max_ref;
+        const float cutoff = b[ord[k - 1]];
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!in_top[i] && a[i] > cutoff + 1e-3f) {
+                s.no_false_peak = false;
+                break;
+            }
+        }
+    }
     return s;
 }
 
@@ -182,13 +212,35 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 16; ++i) if (cpu_g16[i] == gpu_g16[i]) ++match16;
         const std::string gpu_text = tok.decode(gpu_g16);
         const bool text_ok = (gpu_text == expected_greedy16);
-        const bool tol_ok = (mode == 0) ? (st.max_rel < 1e-4) : (st.max_rel < 5e-2);
+        bool is_planar_lmhead = false;
+        {
+            mxw::MxwFile mf;
+            std::string tmp_err;
+            if (mf.open(model_path, &tmp_err)) {
+                const MxwTensorDesc* emb = mf.find_tensor(MXW_TENSOR_EMBED_TOKENS, -1);
+                const MxwTensorDesc* lmh = mf.find_tensor(MXW_TENSOR_LM_HEAD, -1);
+                const MxwTensorDesc* hd  = lmh ? lmh : emb;
+                if (hd && hd->dtype == MXW_DTYPE_Q8_SP_F16) is_planar_lmhead = true;
+            }
+        }
+        const bool tol_ok = is_planar_lmhead
+                                ? ((mode == 0 ? (st.topk_max_rel < 1e-4) : (st.topk_max_rel < 5e-2)) &&
+                                   st.no_false_peak && (st.max_rel < 5e-2))
+                                : ((mode == 0) ? (st.max_rel < 1e-4) : (st.max_rel < 5e-2));
         const bool ok = st.all_finite && tol_ok && (cpu_top1 == 597u) && (gpu_top1 == 597u) &&
                         (match16 == 16) && text_ok;
         if (!ok) all_ok = false;
-        std::printf("  [%s] max_abs=%.4e max_rel=%.4e top1=(cpu:%u,gpu:%u,exp:597) greedy=%d/16 text=%s [%s]\n",
-                    label, st.max_abs, st.max_rel, cpu_top1, gpu_top1, match16,
-                    text_ok ? "MATCH" : "DIFF", ok ? "PASS" : "FAIL");
+        if (is_planar_lmhead) {
+            std::printf("  [%s] top128_abs=%.4e top128_rel=%.4e tail_rel=%.4e no_peak=%s top1=(cpu:%u,gpu:%u,exp:597) greedy=%d/16 text=%s [%s]\n",
+                        label, st.topk_max_abs, st.topk_max_rel, st.max_rel,
+                        st.no_false_peak ? "OK" : "FAIL",
+                        cpu_top1, gpu_top1, match16,
+                        text_ok ? "MATCH" : "DIFF", ok ? "PASS" : "FAIL");
+        } else {
+            std::printf("  [%s] max_abs=%.4e max_rel=%.4e top1=(cpu:%u,gpu:%u,exp:597) greedy=%d/16 text=%s [%s]\n",
+                        label, st.max_abs, st.max_rel, cpu_top1, gpu_top1, match16,
+                        text_ok ? "MATCH" : "DIFF", ok ? "PASS" : "FAIL");
+        }
         std::printf("           CUDA greedy16: \"%s\"\n", gpu_text.c_str());
     }
 

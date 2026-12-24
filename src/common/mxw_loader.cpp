@@ -276,7 +276,7 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 close();
                 return false;
             }
-        } else if (t.dtype == MXW_DTYPE_Q8_S || t.dtype == MXW_DTYPE_Q8_S_F16) {
+        } else if (t.dtype == MXW_DTYPE_Q8_S || t.dtype == MXW_DTYPE_Q8_S_F16 || t.dtype == MXW_DTYPE_Q8_SP_F16) {
             if ((t.cols % MXW_Q4_BLOCK_SIZE) != 0) {
                 set_err(err, "Q8_S tensor cols not divisible by 32");
                 close();
@@ -284,7 +284,7 @@ bool MxwFile::open(const std::string& path, std::string* err) {
             }
             const uint64_t expected_blocks = elems / MXW_Q4_BLOCK_SIZE;
             const uint64_t expected_qs = mxw_q8s_qs_bytes(expected_blocks);
-            const uint64_t expected_sc = (t.dtype == MXW_DTYPE_Q8_S_F16)
+            const uint64_t expected_sc = mxw_dtype_has_f16_scales(t.dtype)
                                              ? mxw_q8s_f16_scales_bytes(expected_blocks)
                                              : mxw_q8s_scales_bytes(expected_blocks);
             if (t.num_blocks != expected_blocks ||

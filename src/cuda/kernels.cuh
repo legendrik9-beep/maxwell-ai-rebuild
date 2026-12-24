@@ -22,9 +22,10 @@ size_t gemv_smem_bytes(int K);
 void   gemv_print_attrs(int rows_per_warp);  // regs / smem / occupancy via CUDA runtime
 
 // ===================== Stage B2: fused layer kernels (decode, B=1, FP32 activations) =====================
-// dtype codes: 1 = Q4_S, 2 = Q8_S, 3 = Q4_S_F16, 4 = Q8_S_F16 (== MxwDtype).
-// Embedding lookup: x[H] = dequant_row(embed, token)
-cudaError_t embed_lookup(int dtype, const void* qs, const void* scales, int token, float* x, int H, cudaStream_t st);
+// dtype codes: 1 = Q4_S, 2 = Q8_S, 3 = Q4_S_F16, 4 = Q8_S_F16, 5 = Q8_SP_F16 (== MxwDtype).
+// Embedding lookup: x[H] = dequant_row(embed, token). For dtype == 5 (planar hi/lo), pass V = total rows in embed.
+cudaError_t embed_lookup(int dtype, const void* qs, const void* scales, int token, float* x, int H, cudaStream_t st,
+                         int V = 0);
 // cs[0..D/2) = cos, cs[D/2..D) = sin of pos * theta^(-2j/D) (computed in double).
 // Zero-Tail Partial RoPE: rotary_pairs < 0 defaults to D/2 (full); j >= rotary_pairs gets cos=1, sin=0.
 cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st, int rotary_pairs = -1);
@@ -66,12 +67,19 @@ cudaError_t gateup_swiglu_q4(const uint32_t* gq, const float* gs, const uint32_t
                              const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st);
 cudaError_t gateup_swiglu_q4(const uint32_t* gq, const uint16_t* gs, const uint32_t* uq, const uint16_t* us,
                              const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st);
-// F6: final RMSNorm (1 block, xn -> scratch, K <= 4096) then LM head (Q4_S/Q8_S/Q4_S_F16/Q8_S_F16) reading xn
-//     + logit write + per-block argmax partials.
+// F6: final RMSNorm (1 block, xn -> scratch, K <= 4096) then LM head (Q4_S/Q8_S/Q4_S_F16/Q8_S_F16/Q8_SP_F16)
+//     reading xn + logit write + per-block argmax partials (or direct out_argmax[0] in Stage 2 for Q8_SP_F16).
+static constexpr int kLmHeadPlanarBlocks = 128;
+static constexpr int kLmHeadPlanarTopM   = 16;
+static constexpr int kLmHeadPlanarCands  = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2048
+static constexpr int kLmHeadStage2Blocks = 32;
+
 cudaError_t final_rms_norm(const float* x, const float* norm_w, float* xn, int K, float eps, cudaStream_t st);
 int         lmhead_num_blocks(int M);
+int         lmhead_scratch_elems(int M);
 cudaError_t lmhead_fused(int dtype, const void* qs, const void* scales, const float* xn,
-                         float* logits, float* blk_val, int* blk_idx, int M, int K, cudaStream_t st);
+                         float* logits, float* blk_val, int* blk_idx, int M, int K, cudaStream_t st,
+                         int* out_argmax = nullptr);
 cudaError_t argmax_final(const float* blk_val, const int* blk_idx, int n, int* out_idx, cudaStream_t st);
 // In-place presence & repetition penalties on deduplicated token IDs.
 cudaError_t apply_penalties(float* logits, int V, const uint32_t* unique_tokens, int n_tokens,
@@ -82,6 +90,7 @@ cudaError_t argmax_logits(const float* logits, int V, int* out_idx, cudaStream_t
 cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
                           uint64_t seed, uint64_t counter, int* out, cudaStream_t st);
 void fused_print_attrs();
+int  planar_lmhead_max_spill_bytes();
 
 // ===================== Phase 5C: Chunked Prefill (Q4_S GEMM + batched helpers) =====================
 // C[N, M] = X[N, K] * W[M, K]^T   (or += resid[N, M] when resid != nullptr; resid may alias C).
@@ -94,8 +103,9 @@ cudaError_t gemm_q4_f32(const uint32_t* qs, const uint16_t* scales, const float*
 void gemm_print_attrs();
 
 // Batched embedding lookup: x[c, 0..H) = dequant_row(embed, tokens[c]) for c in 0..C-1.
+// For dtype == 5 (planar Q8_SP_F16), pass V = total rows in embed.
 cudaError_t embed_lookup_batched(int dtype, const void* qs, const void* scales,
-                                 const uint32_t* tokens, float* x, int C, int H, cudaStream_t st);
+                                 const uint32_t* tokens, float* x, int C, int H, cudaStream_t st, int V = 0);
 // Batched RoPE cos/sin table for positions start_pos .. start_pos+C-1 (computed in double).
 // cs layout: [C, D] where [c, 0..D/2) = cos, [c, D/2..D) = sin. rotary_pairs < 0 defaults to D/2.
 cudaError_t rope_table_batched(int start_pos, int C, float theta, int D, float* cs, cudaStream_t st,

@@ -172,13 +172,13 @@ public:
                 if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
                     set_err(err, "invalid Q4_S tensor metadata"); return false;
                 }
-            } else if (d.dtype == MXW_DTYPE_Q8_S || d.dtype == MXW_DTYPE_Q8_S_F16) {
+            } else if (d.dtype == MXW_DTYPE_Q8_S || d.dtype == MXW_DTYPE_Q8_S_F16 || d.dtype == MXW_DTYPE_Q8_SP_F16) {
                 if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
                     set_err(err, "Q8_S tensor cols not divisible by 32"); return false;
                 }
                 const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
                 const uint64_t qs_b = mxw_q8s_qs_bytes(nb);
-                const uint64_t sc_b = (d.dtype == MXW_DTYPE_Q8_S_F16)
+                const uint64_t sc_b = mxw_dtype_has_f16_scales(d.dtype)
                                           ? mxw_q8s_f16_scales_bytes(nb)
                                           : mxw_q8s_scales_bytes(nb);
                 if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
@@ -387,7 +387,8 @@ public:
 
         const size_t qkv_n  = (size_t)(nH_ + 2 * nKV_) * D_;
         const size_t act_n  = std::max<size_t>((size_t)I_, (num_conv_ > 0) ? (size_t)(3 * H_) : 0);
-        const int    nblk   = mxw_cuda::lmhead_num_blocks(V_);
+        const int    nblk   = (head_dt_ == MXW_DTYPE_Q8_SP_F16) ? mxw_cuda::lmhead_scratch_elems(V_)
+                                                                : mxw_cuda::lmhead_num_blocks(V_);
         const size_t part_n = (size_t)nH_ * mxw_cuda::kAttnMaxSplits;
         size_t prefill_act = 0;
         size_t p_attn_q = 0, p_attn_k = 0, p_attn_v = 0, p_attn_o = 0, p_mlp_g = 0;
@@ -661,7 +662,7 @@ public:
         namespace K = mxw_cuda;
         cudaStream_t st = stream_;
         const int len = (int)pos + 1;
-        CK(K::embed_lookup(embed_dt_, embed_qs_, embed_sc_, (int)token, d_x_, H_, st), "embed");
+        CK(K::embed_lookup(embed_dt_, embed_qs_, embed_sc_, (int)token, d_x_, H_, st, V_), "embed");
         if (num_full_attn_ > 0) {
             CK(K::rope_table((int)pos, theta_global_, D_, d_cs_, st, rotary_pairs_global_), "rope_table_global");
         }
@@ -774,8 +775,7 @@ public:
         }
         if (compute_logits) {
             CK(K::final_rms_norm(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
-            CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st), "lm_head(F6)");
-            CK(K::argmax_final(d_bval_, d_bidx_, K::lmhead_num_blocks(V_), d_argmax_, st), "argmax");
+            CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st, d_argmax_), "lm_head(F6)");
         }
         record_token(token, pos);
         return true;
@@ -827,7 +827,7 @@ public:
                 off += (size_t)C;
                 continue;
             }
-            CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_ + off, d_px_, C, H_, st), "embed_batched");
+            CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_ + off, d_px_, C, H_, st, V_), "embed_batched");
             if (num_full_attn_ > 0) {
                 CK(K::rope_table_batched((int)chunk_pos, C, theta_global_, D_, d_pcs_, st, rotary_pairs_global_), "rope_batched_global");
             }
@@ -909,8 +909,7 @@ public:
             if (is_last) {
                 const float* last_x = d_px_ + (size_t)(C - 1) * H_;
                 CK(K::final_rms_norm(last_x, final_norm_, d_xn_, H_, eps_, st), "final_rms_norm");
-                CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st), "lm_head(F6)");
-                CK(K::argmax_final(d_bval_, d_bidx_, K::lmhead_num_blocks(V_), d_argmax_, st), "argmax");
+                CK(K::lmhead_fused(head_dt_, head_qs_, head_sc_, d_xn_, d_logits_, d_bval_, d_bidx_, V_, H_, st, d_argmax_), "lm_head(F6)");
             }
             off += (size_t)C;
         }
