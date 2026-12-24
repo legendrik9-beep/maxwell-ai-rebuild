@@ -110,6 +110,46 @@ public:
     /* Verification hook: copy the current logits vector (length == vocab_size) to host memory.
      * Must NOT be called on the decode hot path. */
     virtual bool copy_logits(float* out_logits, size_t vocab_size) const = 0;
+
+    /* Speculative decoding multi-token verification (B in {2, 3, 4}, lossless).
+     * Default fallbacks return false so backends/models without verify support continue working. */
+    virtual bool supports_verify_batch() const { return false; }
+
+    /* Verify B tokens at positions pos..pos+B-1 (tokens[0] is the accepted token at pos,
+     * tokens[1..B-1] are B-1 draft tokens) and sample out_sampled[0..B-1] using sp.
+     * Does NOT commit ShortConv state until commit_verify(n_commit) is called. */
+    virtual bool forward_verify_sample(const uint32_t* tokens,
+                                       int B,
+                                       int pos,
+                                       const SamplingParams& sp,
+                                       const uint32_t* rep_history,
+                                       int rep_len,
+                                       uint32_t* out_sampled,
+                                       std::string* err = nullptr) {
+        (void)tokens; (void)B; (void)pos; (void)sp; (void)rep_history; (void)rep_len; (void)out_sampled;
+        if (err) *err = "forward_verify_sample not supported";
+        return false;
+    }
+
+    /* Commit the first n_commit (1 <= n_commit <= B) tokens from the preceding verify batch
+     * into persistent ShortConv state and token history. */
+    virtual bool commit_verify(int n_commit, std::string* err = nullptr) {
+        (void)n_commit;
+        if (err) *err = "commit_verify not supported";
+        return false;
+    }
+
+    /* Verification/test hook: run forward_verify_batch for B tokens and copy all B*vocab_size
+     * FP32 logits to host_logits_out. Does NOT commit ShortConv state. */
+    virtual bool forward_verify_logits(const uint32_t* tokens,
+                                       int B,
+                                       int pos,
+                                       float* host_logits_out,
+                                       std::string* err = nullptr) {
+        (void)tokens; (void)B; (void)pos; (void)host_logits_out;
+        if (err) *err = "forward_verify_logits not supported";
+        return false;
+    }
 };
 
 /* Backend factory functions. */

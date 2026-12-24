@@ -217,6 +217,29 @@ cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, co
                                    float* logits, float* cand_val, int* cand_idx,
                                    int M, int K, int B, cudaStream_t st = 0);
 
+// Planar Q8_SP_F16 Stage-2 exact FP32 refinement for a single slot (2112 candidates + optional argmax):
+cudaError_t lmhead_planar_s2(const void* qs, const uint16_t* scales, const float* xn,
+                             const float* cand_val, const int* cand_idx,
+                             float* logits, float* s2_bval, int* s2_bidx,
+                             int* done_cnt, int* out_argmax,
+                             int M, int K, cudaStream_t st = 0);
+
+// SpecDec ShortConv verify (non-mutating on conv_state; writes [conv_hist + B, D] to conv_ring):
+cudaError_t shortconv_verify(const float* bcx, const float* conv_w, const float* conv_bias,
+                             const float* conv_state, float* conv_ring, float* out,
+                             int B, int D, cudaStream_t st = 0);
+
+// SpecDec ShortConv commit (single launch over all num_conv_layers):
+// Copies rows [n_commit .. n_commit + conv_hist - 1] from conv_ring[layer] to conv_state[layer].
+cudaError_t shortconv_commit(const float* conv_ring, float* conv_state,
+                             int num_conv_layers, int conv_hist, int ring_rows,
+                             int n_commit, int D, cudaStream_t st = 0);
+
+// Batched Sandwich-Norm + Residual + Next-RMSNorm (grid.x = B, 256 threads/block, H <= 4096):
+cudaError_t sandwich_next_norm_batched(float* x, const float* op_out, const float* post_norm,
+                                       const float* next_norm, float* xn,
+                                       int B, int H, float eps, cudaStream_t st = 0);
+
 struct SpecDecKernelAttrs {
     const char* name;
     int B;

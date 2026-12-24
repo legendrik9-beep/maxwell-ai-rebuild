@@ -135,12 +135,14 @@ int main(int argc, char** argv) {
     std::string model_dir  = "artifacts/lfm3-1.7b";
     bool skip_bench = false;
     bool skip_cpu_snap = false;
+    bool verify_only = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--skip-bench") skip_bench = true;
         else if (a == "--skip-cpu-snap") skip_cpu_snap = true;
+        else if (a == "--verify-only") verify_only = true;
     }
 
     mxw::Tokenizer tok;
@@ -159,6 +161,300 @@ int main(int argc, char** argv) {
 
     std::printf("Model: %s (Prompt B: %zu tokens)\n", model_path.c_str(), prompt_ids.size());
     bool all_ok = true;
+
+    if (verify_only) {
+        std::printf("\n=== SpecDec Verify-Only Suite (INT8 KV, B=2..4 Equivalence, Rollback k=0..3 @ pos=25 & 270, Timing) ===\n");
+        auto gpu = mxw::create_cuda_engine();
+        mxw::EngineConfig cfg;
+        cfg.max_seq_len = 512;
+        cfg.prefill_chunk_size = 192;
+        cfg.kv_dtype = mxw::KvCacheDtype::INT8;
+        if (!gpu->load(model_path, cfg, &err)) {
+            std::fprintf(stderr, "FAIL: CUDA load (verify-only): %s\n", err.c_str());
+            return 1;
+        }
+        const auto m = gpu->memory_usage();
+        std::printf("[VRAM max_seq=512] arena=%.2f MiB (weights=%.2f + kv+conv+snap=%.2f + act=%.2f) supports_verify_batch=%s\n",
+                    m.total_bytes() / 1048576.0, m.weights_bytes / 1048576.0,
+                    m.kv_cache_bytes / 1048576.0, m.activations_bytes / 1048576.0,
+                    gpu->supports_verify_batch() ? "true" : "false");
+        if (!gpu->supports_verify_batch()) {
+            std::fprintf(stderr, "FAIL: supports_verify_batch() returned false\n");
+            return 1;
+        }
+        const size_t V = gpu->model_config().vocab_size;
+
+        // 1. Exact Logit & Greedy Equivalence (B = 2, 3, 4) after Prompt B (pos = 25)
+        std::printf("\n--- 1. Logit & Greedy Equivalence (B = 2, 3, 4 @ pos = %zu) ---\n", prompt_ids.size());
+        gpu->reset_kv_cache();
+        if (!gpu->prefill(prompt_ids.data(), prompt_ids.size(), 0, &err)) {
+            std::fprintf(stderr, "FAIL: prefill: %s\n", err.c_str());
+            return 1;
+        }
+        // Build 4 sequential reference tokens + logits starting at pos = prompt_ids.size()
+        const uint32_t base_pos = static_cast<uint32_t>(prompt_ids.size());
+        mxw::SamplingParams sp_greedy;
+        sp_greedy.temperature = 0.0f;
+        uint32_t seq_in[4] = {};
+        uint32_t seq_out[4] = {};
+        std::vector<std::vector<float>> seq_logits(4, std::vector<float>(V));
+        seq_in[0] = gpu->sample_next_token(sp_greedy);
+        for (int b = 0; b < 4; ++b) {
+            if (!gpu->forward_token(seq_in[b], base_pos + static_cast<uint32_t>(b), true, &err)) {
+                std::fprintf(stderr, "FAIL: seq forward_token b=%d: %s\n", b, err.c_str());
+                return 1;
+            }
+            if (!gpu->copy_logits(seq_logits[b].data(), V)) {
+                std::fprintf(stderr, "FAIL: copy_logits b=%d\n", b);
+                return 1;
+            }
+            seq_out[b] = gpu->sample_next_token(sp_greedy);
+            if (b + 1 < 4) seq_in[b + 1] = seq_out[b];
+        }
+
+        // Also reference greedy with repetition_penalty + presence_penalty
+        mxw::SamplingParams sp_pen;
+        sp_pen.temperature = 0.0f;
+        sp_pen.repetition_penalty = 1.15f;
+        sp_pen.presence_penalty = 0.25f;
+        uint32_t seq_pen_out[4] = {};
+        gpu->reset_kv_cache();
+        if (!gpu->prefill(prompt_ids.data(), prompt_ids.size(), 0, &err)) {
+            std::fprintf(stderr, "FAIL: prefill pen: %s\n", err.c_str());
+            return 1;
+        }
+        for (int b = 0; b < 4; ++b) {
+            if (!gpu->forward_token(seq_in[b], base_pos + static_cast<uint32_t>(b), true, &err)) {
+                std::fprintf(stderr, "FAIL: seq pen forward_token b=%d: %s\n", b, err.c_str());
+                return 1;
+            }
+            seq_pen_out[b] = gpu->sample_next_token(sp_pen);
+        }
+
+        for (int B = 2; B <= 4; ++B) {
+            gpu->reset_kv_cache();
+            if (!gpu->prefill(prompt_ids.data(), prompt_ids.size(), 0, &err)) {
+                std::fprintf(stderr, "FAIL: prefill B=%d: %s\n", B, err.c_str());
+                return 1;
+            }
+            std::vector<float> vlogits(static_cast<size_t>(B) * V);
+            if (!gpu->forward_verify_logits(seq_in, B, static_cast<int>(base_pos), vlogits.data(), &err)) {
+                std::fprintf(stderr, "FAIL: forward_verify_logits B=%d: %s\n", B, err.c_str());
+                return 1;
+            }
+            uint32_t sampled[4] = {};
+            if (!gpu->forward_verify_sample(seq_in, B, static_cast<int>(base_pos), sp_greedy,
+                                            nullptr, 0, sampled, &err)) {
+                std::fprintf(stderr, "FAIL: forward_verify_sample B=%d: %s\n", B, err.c_str());
+                return 1;
+            }
+            uint32_t sampled_pen[4] = {};
+            if (!gpu->forward_verify_sample(seq_in, B, static_cast<int>(base_pos), sp_pen,
+                                            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                                            sampled_pen, &err)) {
+                std::fprintf(stderr, "FAIL: forward_verify_sample(pen) B=%d: %s\n", B, err.c_str());
+                return 1;
+            }
+
+            double worst_top128_rel = 0.0;
+            bool top1_match = true;
+            bool pen_match = true;
+            bool finite_ok = true;
+            for (int b = 0; b < B; ++b) {
+                std::vector<float> vb(vlogits.begin() + static_cast<size_t>(b) * V,
+                                      vlogits.begin() + static_cast<size_t>(b + 1) * V);
+                const DiffStats ds = compare_logits(vb, seq_logits[b], 128);
+                if (!ds.all_finite) finite_ok = false;
+                if (ds.topk_max_rel > worst_top128_rel) worst_top128_rel = ds.topk_max_rel;
+                const uint32_t v_top1 = argmax_f32(vb.data(), V);
+                if (v_top1 != seq_out[b] || sampled[b] != seq_out[b]) top1_match = false;
+                if (sampled_pen[b] != seq_pen_out[b]) pen_match = false;
+            }
+            // INT8 KV allows ±1 LSB quantization boundary flips (~1.6e-3); strict < 1e-4 is verified on FP32 KV below.
+            const bool ok = finite_ok && top1_match && pen_match && (worst_top128_rel < 5e-3);
+            if (!ok) all_ok = false;
+            std::printf("  B=%d | top1=%s pen_top1=%s worst_top128_rel=%.4e [%s]\n",
+                        B, top1_match ? "MATCH" : "DIFF", pen_match ? "MATCH" : "DIFF",
+                        worst_top128_rel, ok ? "PASS" : "FAIL");
+        }
+
+        // 2. Rollback Test for ALL acceptance counts k = 0, 1, 2, 3 (n_commit = 1..4) at pos=25 AND pos=270 (SWA wrap)
+        std::printf("\n--- 2. ShortConv + SWA Rollback Test (n_commit=1..4 @ pos=25 and pos=270) ---\n");
+        std::vector<uint32_t> long_prompt(270);
+        for (size_t i = 0; i < long_prompt.size(); ++i) long_prompt[i] = prompt_ids[i % prompt_ids.size()];
+
+        const int test_positions[2] = {static_cast<int>(prompt_ids.size()), 270};
+        for (int p_idx = 0; p_idx < 2; ++p_idx) {
+            const int p_len = test_positions[p_idx];
+            const std::vector<uint32_t>& pre = (p_idx == 0) ? prompt_ids : long_prompt;
+
+            // Compute ground-truth 4 accepted tokens at p_len
+            gpu->reset_kv_cache();
+            if (!gpu->prefill(pre.data(), pre.size(), 0, &err)) {
+                std::fprintf(stderr, "FAIL: rollback prefill pos=%d: %s\n", p_len, err.c_str());
+                return 1;
+            }
+            uint32_t true_toks[4] = {};
+            true_toks[0] = gpu->sample_next_token(sp_greedy);
+            for (int i = 0; i < 3; ++i) {
+                if (!gpu->forward_token(true_toks[i], static_cast<uint32_t>(p_len + i), true, &err)) {
+                    std::fprintf(stderr, "FAIL: rollback truth forward: %s\n", err.c_str());
+                    return 1;
+                }
+                true_toks[i + 1] = gpu->sample_next_token(sp_greedy);
+            }
+
+            for (int k = 0; k < 4; ++k) {
+                const int n_commit = k + 1;
+                // Reference run: prefill(pre) -> forward_token(true_toks[0..k]) -> 16 greedy tokens
+                gpu->reset_kv_cache();
+                if (!gpu->prefill(pre.data(), pre.size(), 0, &err)) {
+                    std::fprintf(stderr, "FAIL: ref prefill: %s\n", err.c_str());
+                    return 1;
+                }
+                for (int i = 0; i < n_commit; ++i) {
+                    if (!gpu->forward_token(true_toks[i], static_cast<uint32_t>(p_len + i), i + 1 == n_commit, &err)) {
+                        std::fprintf(stderr, "FAIL: ref forward: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                std::vector<uint32_t> ref_g16;
+                if (!generate_greedy(*gpu, static_cast<uint32_t>(p_len + n_commit), 16, ref_g16, &err)) {
+                    std::fprintf(stderr, "FAIL: ref greedy16: %s\n", err.c_str());
+                    return 1;
+                }
+
+                // SpecDec verify + rollback run:
+                // tokens[0..k] = true_toks[0..k], tokens[k+1..3] = deliberately wrong draft tokens
+                uint32_t batch_toks[4] = {};
+                for (int i = 0; i < 4; ++i) {
+                    batch_toks[i] = (i <= k) ? true_toks[i] : ((true_toks[i] + 1337u + static_cast<uint32_t>(i)) % static_cast<uint32_t>(V));
+                }
+                gpu->reset_kv_cache();
+                if (!gpu->prefill(pre.data(), pre.size(), 0, &err)) {
+                    std::fprintf(stderr, "FAIL: spec prefill: %s\n", err.c_str());
+                    return 1;
+                }
+                uint32_t sampled[4] = {};
+                if (!gpu->forward_verify_sample(batch_toks, 4, p_len, sp_greedy, nullptr, 0, sampled, &err)) {
+                    std::fprintf(stderr, "FAIL: spec verify: %s\n", err.c_str());
+                    return 1;
+                }
+                if (!gpu->commit_verify(n_commit, &err)) {
+                    std::fprintf(stderr, "FAIL: spec commit: %s\n", err.c_str());
+                    return 1;
+                }
+                // Generate 16 tokens starting with sampled[k] (prediction for pos = p_len + n_commit)
+                std::vector<uint32_t> spec_g16;
+                spec_g16.reserve(16);
+                uint32_t nxt = sampled[k];
+                uint32_t cur_pos = static_cast<uint32_t>(p_len + n_commit);
+                for (int i = 0; i < 16; ++i) {
+                    spec_g16.push_back(nxt);
+                    if (i + 1 < 16) {
+                        if (!gpu->forward_token(nxt, cur_pos++, true, &err)) {
+                            std::fprintf(stderr, "FAIL: post-commit forward_token: %s\n", err.c_str());
+                            return 1;
+                        }
+                        nxt = gpu->sample_next_token(sp_greedy);
+                    }
+                }
+                int match16 = 0;
+                for (int i = 0; i < 16; ++i) if (spec_g16[i] == ref_g16[i]) ++match16;
+                const bool ok = (match16 == 16);
+                if (!ok) all_ok = false;
+                std::printf("  pos=%3d k=%d (n_commit=%d/4) | post-commit greedy=%d/16 [%s]\n",
+                            p_len, k, n_commit, match16, ok ? "PASS" : "FAIL");
+            }
+        }
+
+        // 3. Real End-to-End Verify Timing (32 rounds each @ pos = 25)
+        std::printf("\n--- 3. Real End-to-End Verify Timing (32 rounds @ pos = %zu) ---\n", prompt_ids.size());
+        gpu->reset_kv_cache();
+        if (!gpu->prefill(prompt_ids.data(), prompt_ids.size(), 0, &err)) {
+            std::fprintf(stderr, "FAIL: timing prefill: %s\n", err.c_str());
+            return 1;
+        }
+        double ms_b[5] = {};
+        constexpr int kWarmup = 4;
+        constexpr int kRounds = 32;
+        // B = 1 baseline: forward_token + sample_next_token @ pos=25
+        for (int r = 0; r < kWarmup; ++r) {
+            gpu->forward_token(seq_in[0], base_pos, true, &err);
+            (void)gpu->sample_next_token(sp_greedy);
+        }
+        {
+            auto t0 = Clock::now();
+            for (int r = 0; r < kRounds; ++r) {
+                if (!gpu->forward_token(seq_in[0], base_pos, true, &err)) {
+                    std::fprintf(stderr, "FAIL: timing B=1: %s\n", err.c_str());
+                    return 1;
+                }
+                (void)gpu->sample_next_token(sp_greedy);
+            }
+            ms_b[1] = (elapsed_sec(t0) / kRounds) * 1000.0;
+        }
+        std::printf("  B=1 (forward_token + sample)       : %6.2f ms/round (1.00x)\n", ms_b[1]);
+
+        for (int B = 2; B <= 4; ++B) {
+            uint32_t sampled[4] = {};
+            for (int r = 0; r < kWarmup; ++r) {
+                gpu->forward_verify_sample(seq_in, B, static_cast<int>(base_pos), sp_greedy, nullptr, 0, sampled, &err);
+                gpu->commit_verify(1, &err);
+            }
+            auto t0 = Clock::now();
+            for (int r = 0; r < kRounds; ++r) {
+                if (!gpu->forward_verify_sample(seq_in, B, static_cast<int>(base_pos), sp_greedy, nullptr, 0, sampled, &err) ||
+                    !gpu->commit_verify(1, &err)) {
+                    std::fprintf(stderr, "FAIL: timing B=%d: %s\n", B, err.c_str());
+                    return 1;
+                }
+            }
+            ms_b[B] = (elapsed_sec(t0) / kRounds) * 1000.0;
+            std::printf("  B=%d (forward_verify_sample+commit) : %6.2f ms/round (%.2fx)\n",
+                        B, ms_b[B], ms_b[B] / ms_b[1]);
+        }
+
+        // 4. Release INT8 engine and verify FP32 KV B=4 exact equivalence (< 1e-4)
+        gpu.reset();
+        {
+            auto gpu_f32 = mxw::create_cuda_engine();
+            mxw::EngineConfig cfg_f32 = cfg;
+            cfg_f32.kv_dtype = mxw::KvCacheDtype::FP32;
+            if (!gpu_f32->load(model_path, cfg_f32, &err)) {
+                std::fprintf(stderr, "FAIL: CUDA FP32 load: %s\n", err.c_str());
+                return 1;
+            }
+            gpu_f32->reset_kv_cache();
+            gpu_f32->prefill(prompt_ids.data(), prompt_ids.size(), 0, &err);
+            std::vector<std::vector<float>> f32_seq(4, std::vector<float>(V));
+            for (int b = 0; b < 4; ++b) {
+                gpu_f32->forward_token(seq_in[b], base_pos + static_cast<uint32_t>(b), true, &err);
+                gpu_f32->copy_logits(f32_seq[b].data(), V);
+            }
+            gpu_f32->reset_kv_cache();
+            gpu_f32->prefill(prompt_ids.data(), prompt_ids.size(), 0, &err);
+            std::vector<float> f32_vlog(4 * V);
+            gpu_f32->forward_verify_logits(seq_in, 4, static_cast<int>(base_pos), f32_vlog.data(), &err);
+            double w_rel = 0.0;
+            bool t1_ok = true;
+            for (int b = 0; b < 4; ++b) {
+                std::vector<float> vb(f32_vlog.begin() + static_cast<size_t>(b) * V,
+                                      f32_vlog.begin() + static_cast<size_t>(b + 1) * V);
+                const DiffStats ds = compare_logits(vb, f32_seq[b], 128);
+                if (ds.topk_max_rel > w_rel) w_rel = ds.topk_max_rel;
+                if (argmax_f32(vb.data(), V) != argmax_f32(f32_seq[b].data(), V)) t1_ok = false;
+            }
+            const bool f32_ok = t1_ok && (w_rel < 1e-4);
+            if (!f32_ok) all_ok = false;
+            std::printf("\n--- 4. FP32 KV Exact Check (B = 4 @ pos = %zu) ---\n", prompt_ids.size());
+            std::printf("  B=4 (FP32 KV) | top1=%s worst_top128_rel=%.4e [%s]\n",
+                        t1_ok ? "MATCH" : "DIFF", w_rel, f32_ok ? "PASS" : "FAIL");
+        }
+
+        std::printf("\nRESULT: %s\n", all_ok ? "PASS" : "FAIL");
+        return all_ok ? 0 : 1;
+    }
 
     // =========================================================================
     // 1. CUDA vs CPU Reference (Prompt B, FP32 KV & INT8 KV)
