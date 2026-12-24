@@ -412,6 +412,7 @@ public:
         const size_t inv_freq_bytes = ((num_full_attn_ > 0 ? 1 : 0) + (num_swa_attn_ > 0 ? 1 : 0)) *
                                       A((size_t)(D_ / 2) * sizeof(double));
         const size_t act = (use_sandwich_ ? 3 : 2) * A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) +
+                           (has_attn_gate_ ? A((size_t)nH_ * sizeof(float)) : 0) +
                            A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) + inv_freq_bytes +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
                            A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) +
@@ -469,6 +470,7 @@ public:
         d_op_out_ = use_sandwich_ ? arena_.alloc_n<float>(H_) : nullptr;
         d_qkv_ = arena_.alloc_n<float>(qkv_n);
         d_attn_ = arena_.alloc_n<float>((size_t)nH_ * D_);
+        d_gate_ = has_attn_gate_ ? arena_.alloc_n<float>((size_t)nH_) : nullptr;
         d_act_ = arena_.alloc_n<float>(act_n);
         d_cs_ = arena_.alloc_n<float>(D_);
         d_cs_local_ = (num_swa_attn_ > 0) ? arena_.alloc_n<float>(D_) : nullptr;
@@ -514,7 +516,7 @@ public:
                                 (is_i8 ? (kc_i8_ && vc_i8_ && kc_sc_ && vc_sc_) : (kc_f32_ && vc_f32_));
         const bool rec_ok = (state_snapshot_bytes_ == 0) || (d_state_region_ && d_state_snap_);
         if (!wbase || !full_kv_ok || !rec_ok || !prefill_ok || !d_x_ || !d_xn_ ||
-            (use_sandwich_ && !d_op_out_) || !d_qkv_ || !d_attn_ || !d_act_ || !d_cs_ ||
+            (use_sandwich_ && !d_op_out_) || !d_qkv_ || !d_attn_ || (has_attn_gate_ && !d_gate_) || !d_act_ || !d_cs_ ||
             (num_swa_attn_ > 0 && !d_cs_local_) ||
             (num_full_attn_ > 0 && !d_inv_freq_global_) ||
             (num_swa_attn_ > 0 && !d_inv_freq_local_) ||
@@ -736,29 +738,24 @@ public:
                 const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                 const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
-                const float* qkv_in   = d_x_;
-                const float* qkv_norm = w.in_norm;
-                if (use_sandwich_) {
-                    // d_xn_ already holds rmsnorm(d_x_, w.in_norm) from previous sandwich_next_norm (or layer0_in_norm).
-                    qkv_in   = d_xn_;
-                    qkv_norm = nullptr;
-                } else if (w.attn_gate_proj) {
-                    // Compute post-operator_norm x_norm once in d_xn_ and reuse for both QKV and attn_gate_mul
-                    CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "attn_in_norm");
-                    qkv_in   = d_xn_;
-                    qkv_norm = nullptr;
-                }
+                const float* qkv_in   = use_sandwich_ ? d_xn_ : d_x_;
+                const float* qkv_norm = use_sandwich_ ? nullptr : w.in_norm;
+                const float* gate_w   = w.attn_gate_proj;
+                float*       gate_out = gate_w ? d_gate_ : nullptr;
+                const int    n_gate   = gate_w ? nH_ : 0;
                 const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
                 if (w.sc_f16[W_Q]) {
                     const uint16_t* sc3[3] = {static_cast<const uint16_t*>(w.sc[W_Q]),
                                               static_cast<const uint16_t*>(w.sc[W_K]),
                                               static_cast<const uint16_t*>(w.sc[W_V])};
-                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st,
+                                       gate_w, gate_out, n_gate), "qkv_fused");
                 } else {
                     const float* sc3[3] = {static_cast<const float*>(w.sc[W_Q]),
                                            static_cast<const float*>(w.sc[W_K]),
                                            static_cast<const float*>(w.sc[W_V])};
-                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st,
+                                       gate_w, gate_out, n_gate), "qkv_fused");
                 }
 
                 if (is_i8) {
@@ -770,7 +767,7 @@ public:
                                             (int)pos, kv_cap, nH_, nKV_, eps_, st, rot_pairs, ring_sz), "qknorm_rope_kv_i8");
                     CK(K::attention_decode_i8(d_qkv_, kc, kc_s, vc, vc_s, d_attn_,
                                               d_part_o_, d_part_m_, d_part_l_, len, kv_cap, nH_, nKV_, st,
-                                              swa_win, ring_sz), "attention_i8");
+                                              swa_win, ring_sz, gate_out), "attention_i8");
                 } else {
                     float* kc = is_swa ? (swa_kc_f32_ + w.kv_idx * swa_kv_layer) : (kc_f32_ + w.kv_idx * full_kv_layer);
                     float* vc = is_swa ? (swa_vc_f32_ + w.kv_idx * swa_kv_layer) : (vc_f32_ + w.kv_idx * full_kv_layer);
@@ -778,10 +775,7 @@ public:
                                          (int)pos, kv_cap, nH_, nKV_, eps_, st, rot_pairs, ring_sz), "qknorm_rope_kv");
                     CK(K::attention_decode(d_qkv_, kc, vc, d_attn_,
                                            d_part_o_, d_part_m_, d_part_l_, len, kv_cap, nH_, nKV_, st,
-                                           swa_win, ring_sz), "attention");
-                }
-                if (w.attn_gate_proj) {
-                    CK(K::attn_gate_mul_decode(w.attn_gate_proj, d_xn_, d_attn_, nH_, D_, H_, st), "attn_gate_dec");
+                                           swa_win, ring_sz, gate_out), "attention");
                 }
                 if (w.post_operator_norm) {
                     CK(call_gemv_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_attn_, d_op_out_, H_, nH_ * D_), "o_proj");
@@ -1095,7 +1089,7 @@ private:
     float *swa_kc_f32_ = nullptr, *swa_vc_f32_ = nullptr, *swa_kc_sc_ = nullptr, *swa_vc_sc_ = nullptr;
     int8_t *swa_kc_i8_ = nullptr, *swa_vc_i8_ = nullptr;
     float *d_x_ = nullptr, *d_xn_ = nullptr, *d_op_out_ = nullptr, *d_qkv_ = nullptr, *d_attn_ = nullptr,
-          *d_act_ = nullptr, *d_cs_ = nullptr, *d_cs_local_ = nullptr, *d_part_o_ = nullptr,
+          *d_gate_ = nullptr, *d_act_ = nullptr, *d_cs_ = nullptr, *d_cs_local_ = nullptr, *d_part_o_ = nullptr,
           *d_part_m_ = nullptr, *d_part_l_ = nullptr, *d_logits_ = nullptr, *d_bval_ = nullptr;
     double *d_inv_freq_global_ = nullptr, *d_inv_freq_local_ = nullptr;
     float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pop_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr,
