@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
         auto gpu = mxw::create_cuda_engine();
         mxw::EngineConfig cfg;
         cfg.max_seq_len = 128;
-        cfg.prefill_chunk_size = 128;
+        cfg.prefill_chunk_size = 192;
         cfg.kv_dtype = kv_dt;
         if (!cpu->load(model_path, cfg, &err)) {
             std::fprintf(stderr, "FAIL: CPU load (%s): %s\n", label, err.c_str());
@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
         auto gpu = mxw::create_cuda_engine();
         mxw::EngineConfig cfg;
         cfg.max_seq_len = 512;
-        cfg.prefill_chunk_size = 128;
+        cfg.prefill_chunk_size = 192;
         cfg.kv_dtype = kv_dt;
         if (!gpu->load(model_path, cfg, &err)) {
             std::fprintf(stderr, "FAIL: CUDA load (%s): %s\n", label, err.c_str());
@@ -340,7 +340,7 @@ int main(int argc, char** argv) {
         auto run_snapshot_test = [&](const char* label, std::unique_ptr<mxw::InferenceEngine> eng, mxw::KvCacheDtype kv_dt) {
             mxw::EngineConfig cfg;
             cfg.max_seq_len = 512;
-            cfg.prefill_chunk_size = 128;
+            cfg.prefill_chunk_size = 192;
             cfg.kv_dtype = kv_dt;
             if (!eng->load(model_path, cfg, &err)) {
                 std::fprintf(stderr, "FAIL: snapshot load (%s): %s\n", label, err.c_str());
@@ -449,7 +449,7 @@ int main(int argc, char** argv) {
             auto gpu = mxw::create_cuda_engine();
             mxw::EngineConfig cfg;
             cfg.max_seq_len = 4096;
-            cfg.prefill_chunk_size = 128;
+            cfg.prefill_chunk_size = 192;
             cfg.kv_dtype = mxw::KvCacheDtype::INT8;
             if (!gpu->load(model_path, cfg, &err)) {
                 std::fprintf(stderr, "FAIL: 4k load: %s\n", err.c_str());
@@ -564,7 +564,7 @@ int main(int argc, char** argv) {
             auto gpu = mxw::create_cuda_engine();
             mxw::EngineConfig cfg;
             cfg.max_seq_len = 16384;
-            cfg.prefill_chunk_size = 128;
+            cfg.prefill_chunk_size = 192;
             cfg.kv_dtype = mxw::KvCacheDtype::INT8;
             if (!gpu->load(model_path, cfg, &err)) {
                 std::fprintf(stderr, "FAIL: 16k load: %s\n", err.c_str());
@@ -634,7 +634,7 @@ int main(int argc, char** argv) {
             auto gpu = mxw::create_cuda_engine();
             mxw::EngineConfig cfg;
             cfg.max_seq_len = 32768;
-            cfg.prefill_chunk_size = 128;
+            cfg.prefill_chunk_size = 192;
             cfg.kv_dtype = mxw::KvCacheDtype::INT8;
             if (!gpu->load(model_path, cfg, &err)) {
                 std::fprintf(stderr, "FAIL: 32k load: %s\n", err.c_str());
