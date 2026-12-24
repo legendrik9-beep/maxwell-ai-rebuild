@@ -107,6 +107,33 @@ cudaError_t gemm_q4_f32(const uint32_t* qs, const uint16_t* scales, const float*
                         const float* resid, int M, int N, int K, cudaStream_t st = 0);
 void gemm_print_attrs();
 
+// Fused 64(gate) + 64(up) SwiGLU-GEMM for prefill (N > 32):
+// out[N, M] = silu(X[N, K] * W_gate[M, K]^T) * (X[N, K] * W_up[M, K]^T).
+cudaError_t gemm_q4_gateup_swiglu_f32(const uint32_t* gate_qs, const float* gate_sc,
+                                      const uint32_t* up_qs, const float* up_sc,
+                                      const float* x, float* out,
+                                      int M, int N, int K, cudaStream_t st = 0);
+cudaError_t gemm_q4_gateup_swiglu_f32(const uint32_t* gate_qs, const uint16_t* gate_sc,
+                                      const uint32_t* up_qs, const uint16_t* up_sc,
+                                      const float* x, float* out,
+                                      int M, int N, int K, cudaStream_t st = 0);
+
+// Fused Q/K/V GEMM for prefill (N > 32), eliminating K/V wave tails:
+// y_q[N, Mq] = X[N, K] * W_q[Mq, K]^T, y_k[N, Mk] = X * W_k^T, y_v[N, Mv] = X * W_v^T.
+cudaError_t gemm_q4_qkv_f32(const uint32_t* q_qs, const float* q_sc,
+                            const uint32_t* k_qs, const float* k_sc,
+                            const uint32_t* v_qs, const float* v_sc,
+                            const float* x, float* y_q, float* y_k, float* y_v,
+                            int Mq, int Mk, int Mv, int N, int K, cudaStream_t st = 0);
+cudaError_t gemm_q4_qkv_f32(const uint32_t* q_qs, const uint16_t* q_sc,
+                            const uint32_t* k_qs, const uint16_t* k_sc,
+                            const uint32_t* v_qs, const uint16_t* v_sc,
+                            const float* x, float* y_q, float* y_k, float* y_v,
+                            int Mq, int Mk, int Mv, int N, int K, cudaStream_t st = 0);
+
+int gemm_prefill_max_spill_bytes();
+int gemm_prefill_min_blocks_per_smm();
+
 // Batched embedding lookup: x[c, 0..H) = dequant_row(embed, tokens[c]) for c in 0..C-1.
 // For dtype == 5 (planar Q8_SP_F16), pass V = total rows in embed.
 cudaError_t embed_lookup_batched(int dtype, const void* qs, const void* scales,

@@ -899,9 +899,25 @@ public:
                     const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                     const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
-                    CK(call_gemm_q4(w.qs[W_Q], w.sc[W_Q], w.sc_f16[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_), "q_proj");
-                    CK(call_gemm_q4(w.qs[W_K], w.sc[W_K], w.sc_f16[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_), "k_proj");
-                    CK(call_gemm_q4(w.qs[W_V], w.sc[W_V], w.sc_f16[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_), "v_proj");
+                    if (C > 32) {
+                        if (w.sc_f16[W_Q]) {
+                            CK(K::gemm_q4_qkv_f32(w.qs[W_Q], static_cast<const uint16_t*>(w.sc[W_Q]),
+                                                  w.qs[W_K], static_cast<const uint16_t*>(w.sc[W_K]),
+                                                  w.qs[W_V], static_cast<const uint16_t*>(w.sc[W_V]),
+                                                  d_pxn_, d_pq_, d_pk_, d_pv_,
+                                                  nH_ * D_, nKV_ * D_, nKV_ * D_, C, H_, st), "qkv_proj");
+                        } else {
+                            CK(K::gemm_q4_qkv_f32(w.qs[W_Q], static_cast<const float*>(w.sc[W_Q]),
+                                                  w.qs[W_K], static_cast<const float*>(w.sc[W_K]),
+                                                  w.qs[W_V], static_cast<const float*>(w.sc[W_V]),
+                                                  d_pxn_, d_pq_, d_pk_, d_pv_,
+                                                  nH_ * D_, nKV_ * D_, nKV_ * D_, C, H_, st), "qkv_proj");
+                        }
+                    } else {
+                        CK(call_gemm_q4(w.qs[W_Q], w.sc[W_Q], w.sc_f16[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_), "q_proj");
+                        CK(call_gemm_q4(w.qs[W_K], w.sc[W_K], w.sc_f16[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_), "k_proj");
+                        CK(call_gemm_q4(w.qs[W_V], w.sc[W_V], w.sc_f16[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_), "v_proj");
+                    }
                     if (is_i8) {
                         int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
                         int8_t* vc   = is_swa ? (swa_vc_i8_ + w.kv_idx * swa_kv_layer)       : (vc_i8_ + w.kv_idx * full_kv_layer);
@@ -938,9 +954,21 @@ public:
 
                 // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
                 CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
-                CK(call_gemm_q4(w.qs[W_GATE], w.sc[W_GATE], w.sc_f16[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_), "gate_proj");
-                CK(call_gemm_q4(w.qs[W_UP], w.sc[W_UP], w.sc_f16[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_), "up_proj");
-                CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
+                if (C > 32) {
+                    if (w.sc_f16[W_GATE]) {
+                        CK(K::gemm_q4_gateup_swiglu_f32(w.qs[W_GATE], static_cast<const uint16_t*>(w.sc[W_GATE]),
+                                                        w.qs[W_UP],   static_cast<const uint16_t*>(w.sc[W_UP]),
+                                                        d_pxn_, d_pgate_, I_, C, H_, st), "gateup_swiglu");
+                    } else {
+                        CK(K::gemm_q4_gateup_swiglu_f32(w.qs[W_GATE], static_cast<const float*>(w.sc[W_GATE]),
+                                                        w.qs[W_UP],   static_cast<const float*>(w.sc[W_UP]),
+                                                        d_pxn_, d_pgate_, I_, C, H_, st), "gateup_swiglu");
+                    }
+                } else {
+                    CK(call_gemm_q4(w.qs[W_GATE], w.sc[W_GATE], w.sc_f16[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_), "gate_proj");
+                    CK(call_gemm_q4(w.qs[W_UP], w.sc[W_UP], w.sc_f16[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_), "up_proj");
+                    CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
+                }
                 if (w.post_ffn_norm) {
                     CK(call_gemm_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_pgate_, d_pop_, nullptr, H_, C, I_), "down_proj");
                     CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_ffn_norm, C, H_, eps_, st), "post_ffn_norm");
