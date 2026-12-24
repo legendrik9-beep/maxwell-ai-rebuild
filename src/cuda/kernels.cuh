@@ -196,4 +196,38 @@ cudaError_t attn_gate_mul_prefill(const float* gate_proj, const float* x_normed,
 void lfm3_print_attrs();
 int  attn_qkv_max_spill_bytes();
 
+// ===================== v3.0 Step 0: Multi-Vector SpecDec Verification Gate (B = 2, 3, 4) =====================
+// X layout: [B, K] row-major FP32 (16B-aligned); Y/out layout: [B, M] row-major FP32.
+// k_seg_override == 0 selects the tuned default K-segment size; non-zero overrides (multiple of 32) for A/B testing.
+cudaError_t gemv_q4_multi_f32(const uint32_t* qs, const float* scales, const float* x, float* y,
+                              int M, int K, int B, cudaStream_t st = 0, int k_seg_override = 0);
+cudaError_t gemv_q4_multi_f32(const uint32_t* qs, const uint16_t* scales, const float* x, float* y,
+                              int M, int K, int B, cudaStream_t st = 0, int k_seg_override = 0);
+
+// Fused multi-vector gate/up + SwiGLU (pre-normed X[B, K], 1-segment K <= 32768/(4*B)):
+cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const float* gs, const uint32_t* uq, const float* us,
+                                   const float* x, float* out, int M, int K, int B, cudaStream_t st = 0);
+cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const uint16_t* gs, const uint32_t* uq, const uint16_t* us,
+                                   const float* x, float* out, int M, int K, int B, cudaStream_t st = 0);
+
+// Planar Q8_SP_F16 Stage-1 coarse scan:
+// B == 1 dispatches v2.3 k_lmhead_planar_s1 (cand_idx must have >= lmhead_scratch_elems(M) ints).
+// B == 2, 3, 4 dispatches k_lmhead_planar_s1_multi<B> (cand_val/cand_idx: [B, kLmHeadPlanarCands]).
+cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, const float* xn,
+                                   float* logits, float* cand_val, int* cand_idx,
+                                   int M, int K, int B, cudaStream_t st = 0);
+
+struct SpecDecKernelAttrs {
+    const char* name;
+    int B;
+    int num_regs;
+    size_t static_smem;
+    size_t dyn_smem;
+    size_t local_bytes;
+    int blocks_per_smm;
+};
+// kind: 0 = gemv_q4_multi (fp16), 1 = gateup_swiglu_multi (fp16), 2 = lmhead_planar_s1_multi
+bool specdec_multi_kernel_attrs(int kind, int B, int K, SpecDecKernelAttrs* out, int k_seg_override = 0);
+int  specdec_multi_max_spill_bytes();
+
 } // namespace mxw_cuda
