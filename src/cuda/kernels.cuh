@@ -26,9 +26,9 @@ void   gemv_print_attrs(int rows_per_warp);  // regs / smem / occupancy via CUDA
 // Embedding lookup: x[H] = dequant_row(embed, token). For dtype == 5 (planar hi/lo), pass V = total rows in embed.
 cudaError_t embed_lookup(int dtype, const void* qs, const void* scales, int token, float* x, int H, cudaStream_t st,
                          int V = 0);
-// cs[0..D/2) = cos, cs[D/2..D) = sin of pos * theta^(-2j/D) (computed in double).
+// cs[0..D/2) = cos, cs[D/2..D) = sin of pos * inv_freq[j] (computed in double; inv_freq precomputed on host via pow(theta, -2j/D)).
 // Zero-Tail Partial RoPE: rotary_pairs < 0 defaults to D/2 (full); j >= rotary_pairs gets cos=1, sin=0.
-cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st, int rotary_pairs = -1);
+cudaError_t rope_table(int pos, const double* inv_freq, int D, float* cs, cudaStream_t st, int rotary_pairs = -1);
 // F1+F2: RMSNorm prolog + fused Q/K/V projection (Q4_S or Q4_S_F16). out = [q(Mq) | k(Mk) | v(Mk)]
 cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const float* const sc[3], const float* x, const float* norm_w,
                          float* out, int Mq, int Mk, int K, float eps, cudaStream_t st);
@@ -62,17 +62,18 @@ cudaError_t gemv_q4_resid(const uint32_t* qs, const float* scales, const float* 
                           int M, int K, cudaStream_t st);
 cudaError_t gemv_q4_resid(const uint32_t* qs, const uint16_t* scales, const float* x, const float* resid, float* out,
                           int M, int K, cudaStream_t st);
-// F4: RMSNorm prolog + gate/up + SwiGLU:  out[i] = silu(gate_i . xn) * (up_i . xn)   (Q4_S / Q4_S_F16)
+// F4: Optional RMSNorm prolog (norm_w != nullptr; norm_w == nullptr reads pre-normed x) + gate/up + SwiGLU:
+//     out[i] = silu(gate_i . xn) * (up_i . xn)   (Q4_S / Q4_S_F16)
 cudaError_t gateup_swiglu_q4(const uint32_t* gq, const float* gs, const uint32_t* uq, const float* us,
                              const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st);
 cudaError_t gateup_swiglu_q4(const uint32_t* gq, const uint16_t* gs, const uint32_t* uq, const uint16_t* us,
                              const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st);
 // F6: final RMSNorm (1 block, xn -> scratch, K <= 4096) then LM head (Q4_S/Q8_S/Q4_S_F16/Q8_S_F16/Q8_SP_F16)
 //     reading xn + logit write + per-block argmax partials (or direct out_argmax[0] in Stage 2 for Q8_SP_F16).
-static constexpr int kLmHeadPlanarBlocks = 128;
+static constexpr int kLmHeadPlanarBlocks = 132;
 static constexpr int kLmHeadPlanarTopM   = 16;
-static constexpr int kLmHeadPlanarCands  = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2048
-static constexpr int kLmHeadStage2Blocks = 32;
+static constexpr int kLmHeadPlanarCands  = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2112
+static constexpr int kLmHeadStage2Blocks = 24;
 
 cudaError_t final_rms_norm(const float* x, const float* norm_w, float* xn, int K, float eps, cudaStream_t st);
 int         lmhead_num_blocks(int M);
@@ -106,9 +107,9 @@ void gemm_print_attrs();
 // For dtype == 5 (planar Q8_SP_F16), pass V = total rows in embed.
 cudaError_t embed_lookup_batched(int dtype, const void* qs, const void* scales,
                                  const uint32_t* tokens, float* x, int C, int H, cudaStream_t st, int V = 0);
-// Batched RoPE cos/sin table for positions start_pos .. start_pos+C-1 (computed in double).
+// Batched RoPE cos/sin table for positions start_pos .. start_pos+C-1 (computed in double using host-precomputed inv_freq).
 // cs layout: [C, D] where [c, 0..D/2) = cos, [c, D/2..D) = sin. rotary_pairs < 0 defaults to D/2.
-cudaError_t rope_table_batched(int start_pos, int C, float theta, int D, float* cs, cudaStream_t st,
+cudaError_t rope_table_batched(int start_pos, int C, const double* inv_freq, int D, float* cs, cudaStream_t st,
                                int rotary_pairs = -1);
 // Batched RMSNorm: out[c, :] = rms_norm(x[c, :], norm_w, eps) for c in 0..C-1.
 cudaError_t rmsnorm_batched(const float* x, const float* norm_w, float* out, int C, int H, float eps, cudaStream_t st);
@@ -148,6 +149,11 @@ cudaError_t short_conv1d_prefill(const float* bcx, const float* conv_w, const fl
 // Fused Sandwich-Norm + Residual: x[t, :] += rms_norm(op_out[t, :], norm_w, eps) for t in 0..T-1 (T=1 decode, T=C prefill).
 cudaError_t rmsnorm_add_residual(float* x, const float* op_out, const float* norm_w,
                                  int T, int H, float eps, cudaStream_t st = 0);
+
+// Fused Sandwich-Norm + Residual + Next-RMSNorm (1 block, 256 threads, H <= 4096):
+// x[:] += rms_norm(op_out[:], post_norm, eps);  xn[:] = rms_norm(x[:], next_norm, eps);
+cudaError_t sandwich_next_norm(float* x, const float* op_out, const float* post_norm,
+                               const float* next_norm, float* xn, int H, float eps, cudaStream_t st = 0);
 
 // Per-Head Sigmoid Attention Output Gate (gate_proj is [nH, H] FP32):
 // g[t, h] = sigmoid(dot(gate_proj[h, :], x_normed[t, :])); attn_out[t, h, 0..head_dim) *= g[t, h] in-place.
