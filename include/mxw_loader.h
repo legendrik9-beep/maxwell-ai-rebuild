@@ -44,6 +44,12 @@ public:
         return reinterpret_cast<const float*>(mapped_ + desc.data_offset + desc.scales_offset);
     }
 
+    /* Pointer to FP16 (uint16_t) scales array for Q4_S_F16 / Q8_S_F16 tensors (nullptr for FP32). */
+    const uint16_t* tensor_scales_f16(const MxwTensorDesc& desc) const {
+        if (desc.dtype == MXW_DTYPE_FP32) return nullptr;
+        return reinterpret_cast<const uint16_t*>(mapped_ + desc.data_offset + desc.scales_offset);
+    }
+
     /* Pointer to packed quantized weights (uint32_t* for Q4_S, int8_t* for Q8_S). */
     const uint8_t* tensor_qs(const MxwTensorDesc& desc) const {
         return mapped_ + desc.data_offset;

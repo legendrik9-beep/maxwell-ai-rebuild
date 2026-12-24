@@ -19,12 +19,15 @@ struct LayerW {
     int     kv_idx     = -1;       // index in full_kv_ (FULL) or swa_kv_ (SLIDING)
     int     conv_idx   = -1;       // index in conv_state_ (CONV)
 
-    const uint32_t* qs[7]  = {};   // q,k,v,o,gate,up,down
-    const float*    sc[7]  = {};
+    const uint32_t* qs[7]     = {};   // q,k,v,o,gate,up,down
+    const void*     sc[7]     = {};   // float* (Q4_S) or uint16_t* (Q4_S_F16)
+    bool            sc_f16[7] = {};
     const uint32_t* conv_in_qs  = nullptr;
-    const float*    conv_in_sc  = nullptr;
-    const uint32_t* conv_out_qs = nullptr;
-    const float*    conv_out_sc = nullptr;
+    const void*     conv_in_sc  = nullptr;
+    bool            conv_in_f16 = false;
+    const uint32_t* conv_out_qs  = nullptr;
+    const void*     conv_out_sc  = nullptr;
+    bool            conv_out_f16 = false;
     const float*    conv_w      = nullptr;  // [H, 7] FP32
     const float*    conv_bias   = nullptr;  // optional [H] FP32
 
@@ -157,23 +160,27 @@ public:
                 if (d.scales_offset != 0 || d.num_blocks != 0 || d.data_bytes < mxw_fp32_total_bytes(elems)) {
                     set_err(err, "invalid FP32 tensor metadata"); return false;
                 }
-            } else if (d.dtype == MXW_DTYPE_Q4_S) {
+            } else if (d.dtype == MXW_DTYPE_Q4_S || d.dtype == MXW_DTYPE_Q4_S_F16) {
                 if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
                     set_err(err, "Q4_S tensor cols not divisible by 32"); return false;
                 }
                 const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
                 const uint64_t qs_b = mxw_q4s_qs_bytes(nb);
-                const uint64_t sc_b = mxw_q4s_scales_bytes(nb);
+                const uint64_t sc_b = (d.dtype == MXW_DTYPE_Q4_S_F16)
+                                          ? mxw_q4s_f16_scales_bytes(nb)
+                                          : mxw_q4s_scales_bytes(nb);
                 if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
                     set_err(err, "invalid Q4_S tensor metadata"); return false;
                 }
-            } else if (d.dtype == MXW_DTYPE_Q8_S) {
+            } else if (d.dtype == MXW_DTYPE_Q8_S || d.dtype == MXW_DTYPE_Q8_S_F16) {
                 if ((d.cols % MXW_Q4_BLOCK_SIZE) != 0) {
                     set_err(err, "Q8_S tensor cols not divisible by 32"); return false;
                 }
                 const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
                 const uint64_t qs_b = mxw_q8s_qs_bytes(nb);
-                const uint64_t sc_b = mxw_q8s_scales_bytes(nb);
+                const uint64_t sc_b = (d.dtype == MXW_DTYPE_Q8_S_F16)
+                                          ? mxw_q8s_f16_scales_bytes(nb)
+                                          : mxw_q8s_scales_bytes(nb);
                 if (d.num_blocks != nb || d.scales_offset != qs_b || d.data_bytes != qs_b + sc_b) {
                     set_err(err, "invalid Q8_S tensor metadata"); return false;
                 }
@@ -251,6 +258,17 @@ public:
             }
             return true;
         };
+        auto check_req_q4 = [&](const MxwTensorDesc* d, uint32_t exp_r, uint32_t exp_c,
+                                const char* name) -> bool {
+            if (!d) { set_err(err, std::string("missing tensor: ") + name); return false; }
+            if (d->rows != exp_r || d->cols != exp_c) {
+                set_err(err, std::string("shape mismatch for tensor: ") + name); return false;
+            }
+            if (!mxw_dtype_is_q4(d->dtype)) {
+                set_err(err, std::string("dtype mismatch (expected Q4_S/Q4_S_F16) for tensor: ") + name); return false;
+            }
+            return true;
+        };
         if (embed->rows != (uint32_t)V_ || embed->cols != (uint32_t)H_ ||
             lm_head->rows != (uint32_t)V_ || lm_head->cols != (uint32_t)H_ ||
             !check_req(fnorm, 1u, (uint32_t)H_, MXW_DTYPE_FP32, "final_norm")) {
@@ -258,8 +276,8 @@ public:
             return false;
         }
         for (auto* d : {embed, lm_head})
-            if (d->dtype != MXW_DTYPE_Q4_S && d->dtype != MXW_DTYPE_Q8_S) {
-                set_err(err, "embed/lm_head must be Q4_S or Q8_S"); return false;
+            if (!mxw_dtype_is_q4(d->dtype) && !mxw_dtype_is_q8(d->dtype)) {
+                set_err(err, "embed/lm_head must be Q4_S/Q8_S (FP32 or FP16 scales)"); return false;
             }
         embed_dt_ = (int)embed->dtype; head_dt_ = (int)lm_head->dtype;
 
@@ -280,10 +298,13 @@ public:
             // Common tensors (norms + FFN)
             if (!check_req(lt[l][7], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "input_norm") ||
                 !check_req(lt[l][8], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "post_attn_norm") ||
-                !check_req(lt[l][4], (uint32_t)I_, (uint32_t)H_, MXW_DTYPE_Q4_S, "gate_proj") ||
-                !check_req(lt[l][5], (uint32_t)I_, (uint32_t)H_, MXW_DTYPE_Q4_S, "up_proj") ||
-                !check_req(lt[l][6], (uint32_t)H_, (uint32_t)I_, MXW_DTYPE_Q4_S, "down_proj")) {
+                !check_req_q4(lt[l][4], (uint32_t)I_, (uint32_t)H_, "gate_proj") ||
+                !check_req_q4(lt[l][5], (uint32_t)I_, (uint32_t)H_, "up_proj") ||
+                !check_req_q4(lt[l][6], (uint32_t)H_, (uint32_t)I_, "down_proj")) {
                 return false;
+            }
+            if (lt[l][4]->dtype != lt[l][5]->dtype) {
+                set_err(err, "gate_proj and up_proj must use matching scale dtype"); return false;
             }
             if (use_sandwich_) {
                 if (!check_req(lt[l][11], 1u, (uint32_t)H_, MXW_DTYPE_FP32, "post_operator_norm") ||
@@ -294,9 +315,9 @@ public:
             if (ltype == MXW_LAYER_CONV) {
                 if (conv_k_ != 7) { set_err(err, "CUDA ShortConv only supports conv_kernel == 7"); return false; }
                 lw[l].conv_idx = num_conv_++;
-                if (!check_req(lt[l][14], (uint32_t)(3 * H_), (uint32_t)H_, MXW_DTYPE_Q4_S, "conv_in_proj") ||
+                if (!check_req_q4(lt[l][14], (uint32_t)(3 * H_), (uint32_t)H_, "conv_in_proj") ||
                     !check_req(lt[l][15], (uint32_t)H_, 7u, MXW_DTYPE_FP32, "conv_weight") ||
-                    !check_req(lt[l][16], (uint32_t)H_, (uint32_t)H_, MXW_DTYPE_Q4_S, "conv_out_proj")) {
+                    !check_req_q4(lt[l][16], (uint32_t)H_, (uint32_t)H_, "conv_out_proj")) {
                     return false;
                 }
                 if (has_conv_bias_) {
@@ -306,11 +327,14 @@ public:
                 lw[l].kv_idx = (ltype == MXW_LAYER_SLIDING_ATTENTION)
                                    ? num_swa_attn_++
                                    : num_full_attn_++;
-                if (!check_req(lt[l][0], (uint32_t)(nH_ * D_), (uint32_t)H_, MXW_DTYPE_Q4_S, "q_proj") ||
-                    !check_req(lt[l][1], (uint32_t)(nKV_ * D_), (uint32_t)H_, MXW_DTYPE_Q4_S, "k_proj") ||
-                    !check_req(lt[l][2], (uint32_t)(nKV_ * D_), (uint32_t)H_, MXW_DTYPE_Q4_S, "v_proj") ||
-                    !check_req(lt[l][3], (uint32_t)H_, (uint32_t)(nH_ * D_), MXW_DTYPE_Q4_S, "o_proj")) {
+                if (!check_req_q4(lt[l][0], (uint32_t)(nH_ * D_), (uint32_t)H_, "q_proj") ||
+                    !check_req_q4(lt[l][1], (uint32_t)(nKV_ * D_), (uint32_t)H_, "k_proj") ||
+                    !check_req_q4(lt[l][2], (uint32_t)(nKV_ * D_), (uint32_t)H_, "v_proj") ||
+                    !check_req_q4(lt[l][3], (uint32_t)H_, (uint32_t)(nH_ * D_), "o_proj")) {
                     return false;
+                }
+                if (lt[l][0]->dtype != lt[l][1]->dtype || lt[l][0]->dtype != lt[l][2]->dtype) {
+                    set_err(err, "q/k/v_proj must use matching scale dtype"); return false;
                 }
                 if (has_qk_norm_) {
                     if (!check_req(lt[l][9], 1u, (uint32_t)D_, MXW_DTYPE_FP32, "q_norm") ||
@@ -382,7 +406,7 @@ public:
                                      p_conv_bcx + p_conv_y});
             prefill_act = (use_sandwich_ ? 3 : 2) * A(C * H_ * sizeof(float)) + p_slab_bytes +
                           (num_swa_attn_ > 0 ? 2 : 1) * A(C * D_ * sizeof(float)) +
-                          A(C * sizeof(uint32_t));
+                          A((size_t)max_seq_ * sizeof(uint32_t));
         }
         const size_t act = (use_sandwich_ ? 3 : 2) * A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) +
                            A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) +
@@ -466,7 +490,7 @@ public:
             char* p_slab = static_cast<char*>(arena_.alloc(p_slab_bytes));
             d_pcs_ = arena_.alloc_n<float>(C * D_);
             d_pcs_local_ = (num_swa_attn_ > 0) ? arena_.alloc_n<float>(C * D_) : nullptr;
-            d_ptok_ = arena_.alloc_n<uint32_t>(C);
+            d_ptok_ = arena_.alloc_n<uint32_t>((size_t)max_seq_);
             if (!d_px_ || !d_pxn_ || (use_sandwich_ && !d_pop_) || !p_slab ||
                 !d_pcs_ || (num_swa_attn_ > 0 && !d_pcs_local_) || !d_ptok_) {
                 prefill_ok = false;
@@ -503,7 +527,7 @@ public:
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
 
-        const size_t h_prefill_bytes = (prefill_chunk_ > 0) ? A((size_t)prefill_chunk_ * sizeof(uint32_t)) : 0;
+        const size_t h_prefill_bytes = (prefill_chunk_ > 0) ? A((size_t)max_seq_ * sizeof(uint32_t)) : 0;
         const size_t h_pen_bytes = A((size_t)max_seq_ * sizeof(uint32_t));
         const size_t h_pin_bytes = 256 + h_prefill_bytes + h_pen_bytes;
         CK(cudaMallocHost(reinterpret_cast<void**>(&h_scalar_), h_pin_bytes), "cudaMallocHost(scalar+tokens+penalty)");
@@ -547,29 +571,33 @@ public:
         }  // staging released here
 
         auto base = [&](const MxwTensorDesc* d) { return wbase + (d->data_offset - hdr_.data_offset); };
-        auto scl  = [&](const MxwTensorDesc* d) { return reinterpret_cast<const float*>(base(d) + d->scales_offset); };
+        auto scl  = [&](const MxwTensorDesc* d) -> const void* { return base(d) + d->scales_offset; };
         for (int l = 0; l < L_; ++l) {
             lw[l].in_norm   = reinterpret_cast<const float*>(base(lt[l][7]));
             lw[l].post_norm = reinterpret_cast<const float*>(base(lt[l][8]));
             for (int s = W_GATE; s <= W_DOWN; ++s) {
-                lw[l].qs[s] = reinterpret_cast<const uint32_t*>(base(lt[l][s]));
-                lw[l].sc[s] = scl(lt[l][s]);
+                lw[l].qs[s]     = reinterpret_cast<const uint32_t*>(base(lt[l][s]));
+                lw[l].sc[s]     = scl(lt[l][s]);
+                lw[l].sc_f16[s] = (mxw_dtype_has_f16_scales(lt[l][s]->dtype) != 0);
             }
             if (use_sandwich_) {
                 lw[l].post_operator_norm = reinterpret_cast<const float*>(base(lt[l][11]));
                 lw[l].post_ffn_norm      = reinterpret_cast<const float*>(base(lt[l][12]));
             }
             if (lw[l].layer_type == MXW_LAYER_CONV) {
-                lw[l].conv_in_qs  = reinterpret_cast<const uint32_t*>(base(lt[l][14]));
-                lw[l].conv_in_sc  = scl(lt[l][14]);
-                lw[l].conv_w      = reinterpret_cast<const float*>(base(lt[l][15]));
-                lw[l].conv_out_qs = reinterpret_cast<const uint32_t*>(base(lt[l][16]));
-                lw[l].conv_out_sc = scl(lt[l][16]);
+                lw[l].conv_in_qs   = reinterpret_cast<const uint32_t*>(base(lt[l][14]));
+                lw[l].conv_in_sc   = scl(lt[l][14]);
+                lw[l].conv_in_f16  = (mxw_dtype_has_f16_scales(lt[l][14]->dtype) != 0);
+                lw[l].conv_w       = reinterpret_cast<const float*>(base(lt[l][15]));
+                lw[l].conv_out_qs  = reinterpret_cast<const uint32_t*>(base(lt[l][16]));
+                lw[l].conv_out_sc  = scl(lt[l][16]);
+                lw[l].conv_out_f16 = (mxw_dtype_has_f16_scales(lt[l][16]->dtype) != 0);
                 if (lt[l][17]) lw[l].conv_bias = reinterpret_cast<const float*>(base(lt[l][17]));
             } else {
                 for (int s = W_Q; s <= W_O; ++s) {
-                    lw[l].qs[s] = reinterpret_cast<const uint32_t*>(base(lt[l][s]));
-                    lw[l].sc[s] = scl(lt[l][s]);
+                    lw[l].qs[s]     = reinterpret_cast<const uint32_t*>(base(lt[l][s]));
+                    lw[l].sc[s]     = scl(lt[l][s]);
+                    lw[l].sc_f16[s] = (mxw_dtype_has_f16_scales(lt[l][s]->dtype) != 0);
                 }
                 if (lt[l][9])  lw[l].q_norm = reinterpret_cast<const float*>(base(lt[l][9]));
                 if (lt[l][10]) lw[l].k_norm = reinterpret_cast<const float*>(base(lt[l][10]));
@@ -646,18 +674,27 @@ public:
         const size_t swa_kv_layer        = swa_kv_layer_slots * D_;
         const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
 
+        auto call_gemv_q4 = [&](const uint32_t* qs, const void* sc, bool f16, const float* x, float* y, int M, int K) {
+            return f16 ? K::gemv_q4_f32(qs, static_cast<const uint16_t*>(sc), x, y, M, K, st)
+                       : K::gemv_q4_f32(qs, static_cast<const float*>(sc), x, y, M, K, st);
+        };
+        auto call_gemv_q4_resid = [&](const uint32_t* qs, const void* sc, bool f16, const float* x, const float* resid, float* out, int M, int K) {
+            return f16 ? K::gemv_q4_resid(qs, static_cast<const uint16_t*>(sc), x, resid, out, M, K, st)
+                       : K::gemv_q4_resid(qs, static_cast<const float*>(sc), x, resid, out, M, K, st);
+        };
+
         for (int l = 0; l < L_; ++l) {
             const LayerW& w = layers_[l];
             if (w.layer_type == MXW_LAYER_CONV) {
                 CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "conv_in_norm");
-                CK(K::gemv_q4_f32(w.conv_in_qs, w.conv_in_sc, d_xn_, d_act_, 3 * H_, H_, st), "conv_in_proj");
+                CK(call_gemv_q4(w.conv_in_qs, w.conv_in_sc, w.conv_in_f16, d_xn_, d_act_, 3 * H_, H_), "conv_in_proj");
                 float* cstate = d_conv_state_ + (size_t)w.conv_idx * conv_hist_ * H_;
                 CK(K::short_conv1d_decode(d_act_, w.conv_w, w.conv_bias, cstate, d_xn_, H_, st), "short_conv1d_dec");
                 if (w.post_operator_norm) {
-                    CK(K::gemv_q4_f32(w.conv_out_qs, w.conv_out_sc, d_xn_, d_op_out_, H_, H_, st), "conv_out_proj");
+                    CK(call_gemv_q4(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_xn_, d_op_out_, H_, H_), "conv_out_proj");
                     CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
                 } else {
-                    CK(K::gemv_q4_resid(w.conv_out_qs, w.conv_out_sc, d_xn_, d_x_, d_x_, H_, H_, st), "conv_out_proj");
+                    CK(call_gemv_q4_resid(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_xn_, d_x_, d_x_, H_, H_), "conv_out_proj");
                 }
             } else {
                 const bool is_swa = (w.layer_type == MXW_LAYER_SLIDING_ATTENTION);
@@ -667,13 +704,26 @@ public:
                 const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                 const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
+                const float* qkv_in   = d_x_;
+                const float* qkv_norm = w.in_norm;
                 if (w.attn_gate_proj) {
-                    // Preserve post-operator_norm x_norm in d_xn_ for attn_gate_mul
+                    // Compute post-operator_norm x_norm once in d_xn_ and reuse for both QKV and attn_gate_mul
                     CK(K::final_rms_norm(d_x_, w.in_norm, d_xn_, H_, eps_, st), "attn_in_norm");
+                    qkv_in   = d_xn_;
+                    qkv_norm = nullptr;
                 }
                 const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
-                const float*    sc3[3] = {w.sc[W_Q], w.sc[W_K], w.sc[W_V]};
-                CK(K::qkv_fused_q4(qs3, sc3, d_x_, w.in_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                if (w.sc_f16[W_Q]) {
+                    const uint16_t* sc3[3] = {static_cast<const uint16_t*>(w.sc[W_Q]),
+                                              static_cast<const uint16_t*>(w.sc[W_K]),
+                                              static_cast<const uint16_t*>(w.sc[W_V])};
+                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                } else {
+                    const float* sc3[3] = {static_cast<const float*>(w.sc[W_Q]),
+                                           static_cast<const float*>(w.sc[W_K]),
+                                           static_cast<const float*>(w.sc[W_V])};
+                    CK(K::qkv_fused_q4(qs3, sc3, qkv_in, qkv_norm, d_qkv_, nH_ * D_, nKV_ * D_, H_, eps_, st), "qkv_fused");
+                }
 
                 if (is_i8) {
                     int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
@@ -698,21 +748,28 @@ public:
                     CK(K::attn_gate_mul_decode(w.attn_gate_proj, d_xn_, d_attn_, nH_, D_, H_, st), "attn_gate_dec");
                 }
                 if (w.post_operator_norm) {
-                    CK(K::gemv_q4_f32(w.qs[W_O], w.sc[W_O], d_attn_, d_op_out_, H_, nH_ * D_, st), "o_proj");
+                    CK(call_gemv_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_attn_, d_op_out_, H_, nH_ * D_), "o_proj");
                     CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_operator_norm, 1, H_, eps_, st), "post_op_norm");
                 } else {
-                    CK(K::gemv_q4_resid(w.qs[W_O], w.sc[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_, st), "o_proj");
+                    CK(call_gemv_q4_resid(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_attn_, d_x_, d_x_, H_, nH_ * D_), "o_proj");
                 }
             }
 
             // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
-            CK(K::gateup_swiglu_q4(w.qs[W_GATE], w.sc[W_GATE], w.qs[W_UP], w.sc[W_UP],
-                                   d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+            if (w.sc_f16[W_GATE]) {
+                CK(K::gateup_swiglu_q4(w.qs[W_GATE], static_cast<const uint16_t*>(w.sc[W_GATE]),
+                                       w.qs[W_UP], static_cast<const uint16_t*>(w.sc[W_UP]),
+                                       d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+            } else {
+                CK(K::gateup_swiglu_q4(w.qs[W_GATE], static_cast<const float*>(w.sc[W_GATE]),
+                                       w.qs[W_UP], static_cast<const float*>(w.sc[W_UP]),
+                                       d_x_, w.post_norm, d_act_, I_, H_, eps_, st), "gateup");
+            }
             if (w.post_ffn_norm) {
-                CK(K::gemv_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_op_out_, H_, I_, st), "down_proj");
+                CK(call_gemv_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_act_, d_op_out_, H_, I_), "down_proj");
                 CK(K::rmsnorm_add_residual(d_x_, d_op_out_, w.post_ffn_norm, 1, H_, eps_, st), "post_ffn_norm");
             } else {
-                CK(K::gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], d_act_, d_x_, d_x_, H_, I_, st), "down_proj");
+                CK(call_gemv_q4_resid(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_act_, d_x_, d_x_, H_, I_), "down_proj");
             }
         }
         if (compute_logits) {
@@ -748,6 +805,16 @@ public:
         const size_t swa_kv_layer        = swa_kv_layer_slots * D_;
         const bool is_i8 = (kv_dtype_ == KvCacheDtype::INT8);
 
+        auto call_gemm_q4 = [&](const uint32_t* qs, const void* sc, bool f16, const float* x, float* y,
+                                const float* resid, int M, int N, int K) {
+            return f16 ? K::gemm_q4_f32(qs, static_cast<const uint16_t*>(sc), x, y, resid, M, N, K, st)
+                       : K::gemm_q4_f32(qs, static_cast<const float*>(sc), x, y, resid, M, N, K, st);
+        };
+
+        // Copy all prompt tokens to device once before the chunk loop so the GPU pipeline never stalls between chunks.
+        std::memcpy(h_tokens_, tokens, count * sizeof(uint32_t));
+        CK(cudaMemcpyAsync(d_ptok_, h_tokens_, count * sizeof(uint32_t), cudaMemcpyHostToDevice, st), "H2D tokens");
+
         for (size_t off = 0; off < count; ) {
             const int C = (int)std::min<size_t>(count - off, (size_t)prefill_chunk_);
             const uint32_t chunk_pos = start_pos + (uint32_t)off;
@@ -760,10 +827,7 @@ public:
                 off += (size_t)C;
                 continue;
             }
-            if (off > 0) CK(cudaStreamSynchronize(st), "prefill chunk sync");
-            std::memcpy(h_tokens_, tokens + off, (size_t)C * sizeof(uint32_t));
-            CK(cudaMemcpyAsync(d_ptok_, h_tokens_, (size_t)C * sizeof(uint32_t), cudaMemcpyHostToDevice, st), "H2D tokens");
-            CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_, d_px_, C, H_, st), "embed_batched");
+            CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_ + off, d_px_, C, H_, st), "embed_batched");
             if (num_full_attn_ > 0) {
                 CK(K::rope_table_batched((int)chunk_pos, C, theta_global_, D_, d_pcs_, st, rotary_pairs_global_), "rope_batched_global");
             }
@@ -776,14 +840,14 @@ public:
                 CK(K::rmsnorm_batched(d_px_, w.in_norm, d_pxn_, C, H_, eps_, st), "in_norm");
 
                 if (w.layer_type == MXW_LAYER_CONV) {
-                    CK(K::gemm_q4_f32(w.conv_in_qs, w.conv_in_sc, d_pxn_, d_pbcx_, nullptr, 3 * H_, C, H_, st), "conv_in_proj");
+                    CK(call_gemm_q4(w.conv_in_qs, w.conv_in_sc, w.conv_in_f16, d_pxn_, d_pbcx_, nullptr, 3 * H_, C, H_), "conv_in_proj");
                     float* cstate = d_conv_state_ + (size_t)w.conv_idx * conv_hist_ * H_;
                     CK(K::short_conv1d_prefill(d_pbcx_, w.conv_w, w.conv_bias, cstate, d_pconvy_, C, H_, st), "short_conv1d_pre");
                     if (w.post_operator_norm) {
-                        CK(K::gemm_q4_f32(w.conv_out_qs, w.conv_out_sc, d_pconvy_, d_pop_, nullptr, H_, C, H_, st), "conv_out_proj");
+                        CK(call_gemm_q4(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_pconvy_, d_pop_, nullptr, H_, C, H_), "conv_out_proj");
                         CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
                     } else {
-                        CK(K::gemm_q4_f32(w.conv_out_qs, w.conv_out_sc, d_pconvy_, d_px_, d_px_, H_, C, H_, st), "conv_out_proj");
+                        CK(call_gemm_q4(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_pconvy_, d_px_, d_px_, H_, C, H_), "conv_out_proj");
                     }
                 } else {
                     const bool is_swa = (w.layer_type == MXW_LAYER_SLIDING_ATTENTION);
@@ -793,9 +857,9 @@ public:
                     const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                     const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
-                    CK(K::gemm_q4_f32(w.qs[W_Q], w.sc[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_, st), "q_proj");
-                    CK(K::gemm_q4_f32(w.qs[W_K], w.sc[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_, st), "k_proj");
-                    CK(K::gemm_q4_f32(w.qs[W_V], w.sc[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_, st), "v_proj");
+                    CK(call_gemm_q4(w.qs[W_Q], w.sc[W_Q], w.sc_f16[W_Q], d_pxn_, d_pq_, nullptr, nH_ * D_, C, H_), "q_proj");
+                    CK(call_gemm_q4(w.qs[W_K], w.sc[W_K], w.sc_f16[W_K], d_pxn_, d_pk_, nullptr, nKV_ * D_, C, H_), "k_proj");
+                    CK(call_gemm_q4(w.qs[W_V], w.sc[W_V], w.sc_f16[W_V], d_pxn_, d_pv_, nullptr, nKV_ * D_, C, H_), "v_proj");
                     if (is_i8) {
                         int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
                         int8_t* vc   = is_swa ? (swa_vc_i8_ + w.kv_idx * swa_kv_layer)       : (vc_i8_ + w.kv_idx * full_kv_layer);
@@ -823,23 +887,23 @@ public:
                         CK(K::attn_gate_mul_prefill(w.attn_gate_proj, d_pxn_, d_pattn_, C, nH_, D_, H_, st), "attn_gate_pre");
                     }
                     if (w.post_operator_norm) {
-                        CK(K::gemm_q4_f32(w.qs[W_O], w.sc[W_O], d_pattn_, d_pop_, nullptr, H_, C, nH_ * D_, st), "o_proj");
+                        CK(call_gemm_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_pattn_, d_pop_, nullptr, H_, C, nH_ * D_), "o_proj");
                         CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
                     } else {
-                        CK(K::gemm_q4_f32(w.qs[W_O], w.sc[W_O], d_pattn_, d_px_, d_px_, H_, C, nH_ * D_, st), "o_proj");
+                        CK(call_gemm_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_pattn_, d_px_, d_px_, H_, C, nH_ * D_), "o_proj");
                     }
                 }
 
                 // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
                 CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
-                CK(K::gemm_q4_f32(w.qs[W_GATE], w.sc[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_, st), "gate_proj");
-                CK(K::gemm_q4_f32(w.qs[W_UP], w.sc[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_, st), "up_proj");
+                CK(call_gemm_q4(w.qs[W_GATE], w.sc[W_GATE], w.sc_f16[W_GATE], d_pxn_, d_pgate_, nullptr, I_, C, H_), "gate_proj");
+                CK(call_gemm_q4(w.qs[W_UP], w.sc[W_UP], w.sc_f16[W_UP], d_pxn_, d_pup_, nullptr, I_, C, H_), "up_proj");
                 CK(K::swiglu_batched(d_pgate_, d_pup_, C * I_, st), "swiglu");
                 if (w.post_ffn_norm) {
-                    CK(K::gemm_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_pgate_, d_pop_, nullptr, H_, C, I_, st), "down_proj");
+                    CK(call_gemm_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_pgate_, d_pop_, nullptr, H_, C, I_), "down_proj");
                     CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_ffn_norm, C, H_, eps_, st), "post_ffn_norm");
                 } else {
-                    CK(K::gemm_q4_f32(w.qs[W_DOWN], w.sc[W_DOWN], d_pgate_, d_px_, d_px_, H_, C, I_, st), "down_proj");
+                    CK(call_gemm_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_pgate_, d_px_, d_px_, H_, C, I_), "down_proj");
                 }
             }
             if (is_last) {
@@ -975,7 +1039,8 @@ private:
     size_t conv_state_bytes_ = 0;
     size_t state_snapshot_bytes_ = 0;
     const void *embed_qs_ = nullptr, *head_qs_ = nullptr;
-    const float *embed_sc_ = nullptr, *head_sc_ = nullptr, *final_norm_ = nullptr;
+    const void *embed_sc_ = nullptr, *head_sc_ = nullptr;
+    const float *final_norm_ = nullptr;
     float *kc_f32_ = nullptr, *vc_f32_ = nullptr, *kc_sc_ = nullptr, *vc_sc_ = nullptr;
     int8_t *kc_i8_ = nullptr, *vc_i8_ = nullptr;
     char *d_state_region_ = nullptr, *d_state_snap_ = nullptr;

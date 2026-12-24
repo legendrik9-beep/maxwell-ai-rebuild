@@ -51,6 +51,8 @@ MXW_LAYER_CONV = 2
 MXW_DTYPE_FP32 = 0
 MXW_DTYPE_Q4_S = 1
 MXW_DTYPE_Q8_S = 2
+MXW_DTYPE_Q4_S_F16 = 3
+MXW_DTYPE_Q8_S_F16 = 4
 
 MXW_TENSOR_EMBED_TOKENS = 0
 MXW_TENSOR_LM_HEAD = 1
@@ -158,7 +160,7 @@ class SafeTensorsReader:
         return arr.reshape(shape)
 
 
-def quantize_q4_s(w: np.ndarray, scale_search: bool = False) -> Tuple[bytes, bytes, int]:
+def quantize_q4_s(w: np.ndarray, scale_search: bool = False, fp16_scales: bool = False) -> Tuple[bytes, bytes, int]:
     """Quantize 2D float32 array [rows, cols] into Q4_S split-stream bytes.
 
     Uses signed extreme-value scaling (analog ggml Q4_0):
@@ -236,13 +238,13 @@ def quantize_q4_s(w: np.ndarray, scale_search: bool = False) -> Tuple[bytes, byt
         qs[:, wi] = word
 
     qs_raw = qs.tobytes()
-    sc_raw = scales.astype("<f4").tobytes()
+    sc_raw = scales.astype("<f2").tobytes() if fp16_scales else scales.astype("<f4").tobytes()
     qs_pad = align256(len(qs_raw)) - len(qs_raw)
     sc_pad = align256(len(sc_raw)) - len(sc_raw)
     return qs_raw + (b"\x00" * qs_pad), sc_raw + (b"\x00" * sc_pad), num_blocks
 
 
-def quantize_q8_s(w: np.ndarray) -> Tuple[bytes, bytes, int]:
+def quantize_q8_s(w: np.ndarray, fp16_scales: bool = False) -> Tuple[bytes, bytes, int]:
     """Quantize 2D float32 array [rows, cols] into Q8_S split-stream bytes."""
     assert w.ndim == 2
     rows, cols = w.shape
@@ -260,7 +262,7 @@ def quantize_q8_s(w: np.ndarray) -> Tuple[bytes, bytes, int]:
 
     q = np.clip(np.rint(blocks * inv_scales[:, None]), -127.0, 127.0).astype(np.int8)
     qs_raw = q.tobytes()
-    sc_raw = scales.astype("<f4").tobytes()
+    sc_raw = scales.astype("<f2").tobytes() if fp16_scales else scales.astype("<f4").tobytes()
     qs_pad = align256(len(qs_raw)) - len(qs_raw)
     sc_pad = align256(len(sc_raw)) - len(sc_raw)
     return qs_raw + (b"\x00" * qs_pad), sc_raw + (b"\x00" * sc_pad), num_blocks
@@ -280,10 +282,17 @@ def export_model(
         "fp32": MXW_DTYPE_FP32,
         "q4_s": MXW_DTYPE_Q4_S,
         "q8_s": MXW_DTYPE_Q8_S,
+        "q4_s_f16": MXW_DTYPE_Q4_S_F16,
+        "q8_s_f16": MXW_DTYPE_Q8_S_F16,
     }
     default_quant_dtype = dtype_map[quant_dtype_name]
     if embed_dtype_name is None:
-        embed_dtype_name = "q8_s" if quant_dtype_name == "q4_s" else quant_dtype_name
+        if quant_dtype_name == "q4_s":
+            embed_dtype_name = "q8_s"
+        elif quant_dtype_name == "q4_s_f16":
+            embed_dtype_name = "q8_s_f16"
+        else:
+            embed_dtype_name = quant_dtype_name
     embed_dtype = dtype_map[embed_dtype_name]
 
     model_type = str(cfg.get("model_type", "qwen3")).lower()
@@ -498,16 +507,18 @@ def export_model(
                 data_bytes = len(raw) + pad
                 scales_offset = 0
                 num_blocks = 0
-            elif dtype == MXW_DTYPE_Q4_S:
+            elif dtype in (MXW_DTYPE_Q4_S, MXW_DTYPE_Q4_S_F16):
                 assert cols % MXW_Q4_BLOCK_SIZE == 0, f"{name}: cols={cols} not divisible by 32"
-                qs_buf, sc_buf, num_blocks = quantize_q4_s(w, scale_search=scale_search)
+                qs_buf, sc_buf, num_blocks = quantize_q4_s(
+                    w, scale_search=scale_search, fp16_scales=(dtype == MXW_DTYPE_Q4_S_F16)
+                )
                 out.write(qs_buf)
                 out.write(sc_buf)
                 scales_offset = len(qs_buf)
                 data_bytes = len(qs_buf) + len(sc_buf)
-            elif dtype == MXW_DTYPE_Q8_S:
+            elif dtype in (MXW_DTYPE_Q8_S, MXW_DTYPE_Q8_S_F16):
                 assert cols % MXW_Q4_BLOCK_SIZE == 0, f"{name}: cols={cols} not divisible by 32"
-                qs_buf, sc_buf, num_blocks = quantize_q8_s(w)
+                qs_buf, sc_buf, num_blocks = quantize_q8_s(w, fp16_scales=(dtype == MXW_DTYPE_Q8_S_F16))
                 out.write(qs_buf)
                 out.write(sc_buf)
                 scales_offset = len(qs_buf)
@@ -683,8 +694,8 @@ def unpack_q4_0_blocks(raw: bytes, num_blocks: int) -> Tuple[np.ndarray, np.ndar
     return q, scales
 
 
-def repack_q4_0_to_q4_s(raw: bytes, rows: int, cols: int) -> Tuple[bytes, bytes, int]:
-    """Lossless repack of ggml Q4_0 -> MXW Q4_S split-stream (zero re-quantization)."""
+def repack_q4_0_to_q4_s(raw: bytes, rows: int, cols: int, fp16_scales: bool = False) -> Tuple[bytes, bytes, int]:
+    """Lossless repack of ggml Q4_0 -> MXW Q4_S / Q4_S_F16 split-stream (zero re-quantization)."""
     assert cols % MXW_Q4_BLOCK_SIZE == 0
     num_blocks = rows * (cols // MXW_Q4_BLOCK_SIZE)
     q_u8, scales = unpack_q4_0_blocks(raw, num_blocks)
@@ -699,7 +710,7 @@ def repack_q4_0_to_q4_s(raw: bytes, rows: int, cols: int) -> Tuple[bytes, bytes,
         qs[:, wi] = word
 
     qs_raw = qs.tobytes()
-    sc_raw = scales.astype("<f4").tobytes()
+    sc_raw = scales.astype("<f2").tobytes() if fp16_scales else scales.astype("<f4").tobytes()
     qs_pad = align256(len(qs_raw)) - len(qs_raw)
     sc_pad = align256(len(sc_raw)) - len(sc_raw)
     return qs_raw + (b"\x00" * qs_pad), sc_raw + (b"\x00" * sc_pad), num_blocks
@@ -759,6 +770,7 @@ def export_lfm3_from_gguf(
     config_path: Path,
     output_path: Path,
     embed_dtype_name: str | None = None,
+    fp16_scales: bool = False,
 ) -> None:
     """Lossless import of LFM3 QAD-Q4_0 GGUF into .mxw v2 format."""
     if config_path.is_dir():
@@ -779,9 +791,12 @@ def export_lfm3_from_gguf(
         "fp32": MXW_DTYPE_FP32,
         "q4_s": MXW_DTYPE_Q4_S,
         "q8_s": MXW_DTYPE_Q8_S,
+        "q4_s_f16": MXW_DTYPE_Q4_S_F16,
+        "q8_s_f16": MXW_DTYPE_Q8_S_F16,
     }
+    q4_out_dtype = MXW_DTYPE_Q4_S_F16 if fp16_scales else MXW_DTYPE_Q4_S
     if embed_dtype_name is None:
-        embed_dtype_name = "q8_s"
+        embed_dtype_name = "q8_s_f16" if fp16_scales else "q8_s"
     embed_dtype = dtype_map[embed_dtype_name]
 
     vocab_size = int(cfg["vocab_size"])
@@ -890,9 +905,9 @@ def export_lfm3_from_gguf(
             tensor_plan.append((f"{p}.post_ffw_norm.weight", MXW_TENSOR_POST_FFN_NORM, l, MXW_DTYPE_FP32, 1, hidden_size, 1))
         if lt_name == "conv":
             tensor_plan.extend([
-                (f"{p}.shortconv.in_proj.weight", MXW_TENSOR_CONV_IN_PROJ, l, MXW_DTYPE_Q4_S, 3 * hidden_size, hidden_size, 2),
+                (f"{p}.shortconv.in_proj.weight", MXW_TENSOR_CONV_IN_PROJ, l, q4_out_dtype, 3 * hidden_size, hidden_size, 2),
                 (f"{p}.shortconv.conv.weight", MXW_TENSOR_CONV_WEIGHT, l, MXW_DTYPE_FP32, hidden_size, conv_kernel, 2),
-                (f"{p}.shortconv.out_proj.weight", MXW_TENSOR_CONV_OUT_PROJ, l, MXW_DTYPE_Q4_S, hidden_size, hidden_size, 2),
+                (f"{p}.shortconv.out_proj.weight", MXW_TENSOR_CONV_OUT_PROJ, l, q4_out_dtype, hidden_size, hidden_size, 2),
             ])
         else:
             if has_qk_norm:
@@ -901,17 +916,17 @@ def export_lfm3_from_gguf(
                     (f"{p}.attn_k_norm.weight", MXW_TENSOR_K_NORM, l, MXW_DTYPE_FP32, 1, head_dim, 1),
                 ])
             tensor_plan.extend([
-                (f"{p}.attn_q.weight", MXW_TENSOR_Q_PROJ, l, MXW_DTYPE_Q4_S, q_dim, hidden_size, 2),
-                (f"{p}.attn_k.weight", MXW_TENSOR_K_PROJ, l, MXW_DTYPE_Q4_S, kv_dim, hidden_size, 2),
-                (f"{p}.attn_v.weight", MXW_TENSOR_V_PROJ, l, MXW_DTYPE_Q4_S, kv_dim, hidden_size, 2),
-                (f"{p}.attn_output.weight", MXW_TENSOR_O_PROJ, l, MXW_DTYPE_Q4_S, hidden_size, q_dim, 2),
+                (f"{p}.attn_q.weight", MXW_TENSOR_Q_PROJ, l, q4_out_dtype, q_dim, hidden_size, 2),
+                (f"{p}.attn_k.weight", MXW_TENSOR_K_PROJ, l, q4_out_dtype, kv_dim, hidden_size, 2),
+                (f"{p}.attn_v.weight", MXW_TENSOR_V_PROJ, l, q4_out_dtype, kv_dim, hidden_size, 2),
+                (f"{p}.attn_output.weight", MXW_TENSOR_O_PROJ, l, q4_out_dtype, hidden_size, q_dim, 2),
             ])
             if has_attn_gate:
                 tensor_plan.append((f"{p}.attn_gate.weight", MXW_TENSOR_ATTN_GATE_PROJ, l, MXW_DTYPE_FP32, num_heads, hidden_size, 2))
         tensor_plan.extend([
-            (f"{p}.ffn_gate.weight", MXW_TENSOR_GATE_PROJ, l, MXW_DTYPE_Q4_S, intermediate_size, hidden_size, 2),
-            (f"{p}.ffn_up.weight", MXW_TENSOR_UP_PROJ, l, MXW_DTYPE_Q4_S, intermediate_size, hidden_size, 2),
-            (f"{p}.ffn_down.weight", MXW_TENSOR_DOWN_PROJ, l, MXW_DTYPE_Q4_S, hidden_size, intermediate_size, 2),
+            (f"{p}.ffn_gate.weight", MXW_TENSOR_GATE_PROJ, l, q4_out_dtype, intermediate_size, hidden_size, 2),
+            (f"{p}.ffn_up.weight", MXW_TENSOR_UP_PROJ, l, q4_out_dtype, intermediate_size, hidden_size, 2),
+            (f"{p}.ffn_down.weight", MXW_TENSOR_DOWN_PROJ, l, q4_out_dtype, hidden_size, intermediate_size, 2),
         ])
     tensor_plan.append(("output_norm.weight", MXW_TENSOR_FINAL_NORM, -1, MXW_DTYPE_FP32, 1, hidden_size, 1))
 
@@ -948,11 +963,13 @@ def export_lfm3_from_gguf(
             assert cur_offset % MXW_ALIGNMENT == 0
             tensor_offset = cur_offset
 
-            if ggml_type == GGML_TYPE_Q4_0 and out_dtype == MXW_DTYPE_Q4_S:
-                # Lossless Q4_0 -> Q4_S repack (no re-quantization!)
+            if ggml_type == GGML_TYPE_Q4_0 and out_dtype in (MXW_DTYPE_Q4_S, MXW_DTYPE_Q4_S_F16):
+                # Lossless Q4_0 -> Q4_S / Q4_S_F16 repack (no re-quantization!)
                 num_blocks = exp_rows * (exp_cols // MXW_Q4_BLOCK_SIZE)
                 raw = gguf.read_raw(gname, num_blocks * 18)
-                qs_buf, sc_buf, num_blocks = repack_q4_0_to_q4_s(raw, exp_rows, exp_cols)
+                qs_buf, sc_buf, num_blocks = repack_q4_0_to_q4_s(
+                    raw, exp_rows, exp_cols, fp16_scales=(out_dtype == MXW_DTYPE_Q4_S_F16)
+                )
                 out.write(qs_buf)
                 out.write(sc_buf)
                 scales_offset = len(qs_buf)
@@ -994,14 +1011,14 @@ def export_lfm3_from_gguf(
                     print(f"[GGUF sanity] Q6_K token_embd vs safetensors BF16 cosine_sim = {cos_sim:.6f}")
                     assert cos_sim > 0.995, f"Q6_K dequantization cosine_sim too low: {cos_sim:.6f}"
                     del w_ref
-                if out_dtype == MXW_DTYPE_Q8_S:
-                    qs_buf, sc_buf, num_blocks = quantize_q8_s(w)
+                if out_dtype in (MXW_DTYPE_Q8_S, MXW_DTYPE_Q8_S_F16):
+                    qs_buf, sc_buf, num_blocks = quantize_q8_s(w, fp16_scales=(out_dtype == MXW_DTYPE_Q8_S_F16))
                     out.write(qs_buf)
                     out.write(sc_buf)
                     scales_offset = len(qs_buf)
                     data_bytes = len(qs_buf) + len(sc_buf)
-                elif out_dtype == MXW_DTYPE_Q4_S:
-                    qs_buf, sc_buf, num_blocks = quantize_q4_s(w)
+                elif out_dtype in (MXW_DTYPE_Q4_S, MXW_DTYPE_Q4_S_F16):
+                    qs_buf, sc_buf, num_blocks = quantize_q4_s(w, fp16_scales=(out_dtype == MXW_DTYPE_Q4_S_F16))
                     out.write(qs_buf)
                     out.write(sc_buf)
                     scales_offset = len(qs_buf)
@@ -1083,7 +1100,7 @@ def export_lfm3_from_gguf(
             im_end_id,
             think_start_id,
             think_end_id,
-            MXW_DTYPE_Q4_S,
+            q4_out_dtype,
             num_tensors,
             HEADER_STRUCT.size,
             tensor_table_offset,
@@ -1112,8 +1129,9 @@ def main() -> int:
     parser.add_argument("--from-gguf", type=Path, default=None, help="Import directly from LFM3 QAD-Q4_0 GGUF file (lossless Q4_0->Q4_S repack)")
     parser.add_argument("--config", type=Path, default=None, help="Path to config.json (or model dir containing config.json) for --from-gguf")
     parser.add_argument("-o", "--output", type=Path, required=True, help="Output .mxw file path")
-    parser.add_argument("--dtype", choices=["q4_s", "fp32", "q8_s"], default="q4_s", help="Quantization dtype for linears/embeddings (safetensors export)")
-    parser.add_argument("--embed-dtype", choices=["q4_s", "fp32", "q8_s"], default=None, help="Override dtype for embed_tokens / lm_head (default: q8_s for q4_s/gguf exports)")
+    parser.add_argument("--dtype", choices=["q4_s", "fp32", "q8_s", "q4_s_f16", "q8_s_f16"], default="q4_s", help="Quantization dtype for linears/embeddings (safetensors export)")
+    parser.add_argument("--embed-dtype", choices=["q4_s", "fp32", "q8_s", "q4_s_f16", "q8_s_f16"], default=None, help="Override dtype for embed_tokens / lm_head (default: q8_s/q8_s_f16 for q4 exports)")
+    parser.add_argument("--fp16-scales", action="store_true", help="Store Q4_S/Q8_S block scales as IEEE-754 FP16 (Q4_S_F16 / Q8_S_F16)")
     parser.add_argument("--scale-search", action="store_true", help="Enable opt-in 1D MSE scale search for Q4_S (default: off, use raw signed ext/-8.0)")
     args = parser.parse_args()
 
@@ -1121,11 +1139,22 @@ def main() -> int:
         cfg_path = args.config or args.model_dir
         if cfg_path is None:
             parser.error("--from-gguf requires --config <dir/config.json> (or --model-dir)")
-        export_lfm3_from_gguf(args.from_gguf, cfg_path, args.output, args.embed_dtype)
+        export_lfm3_from_gguf(args.from_gguf, cfg_path, args.output, args.embed_dtype, fp16_scales=args.fp16_scales)
     else:
         if args.model_dir is None:
             parser.error("--model-dir is required unless --from-gguf is specified")
-        export_model(args.model_dir, args.output, args.dtype, args.embed_dtype, scale_search=args.scale_search)
+        dtype = args.dtype
+        embed_dtype = args.embed_dtype
+        if args.fp16_scales:
+            if dtype == "q4_s":
+                dtype = "q4_s_f16"
+            elif dtype == "q8_s":
+                dtype = "q8_s_f16"
+            if embed_dtype == "q4_s":
+                embed_dtype = "q4_s_f16"
+            elif embed_dtype == "q8_s":
+                embed_dtype = "q8_s_f16"
+        export_model(args.model_dir, args.output, dtype, embed_dtype, scale_search=args.scale_search)
     return 0
 
 

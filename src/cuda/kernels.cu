@@ -1,20 +1,29 @@
 // Maxwell-LLM CUDA kernels, sm_50.  Stage B1: gemv_q4_f32 / gemv_q8_f32.
 #include "kernels.cuh"
+#include <cuda_fp16.h>
 #include <cstdio>
 
 namespace mxw_cuda {
 
 #define GEMV_THREADS 256
 #define GEMV_WARPS   (GEMV_THREADS / 32)
-#define XS_STRIDE    36   // floats per 32-weight block: float4 LDS conflict-free across 8 lanes
+#define XS_STRIDE    32   // floats per 32-weight block (XOR-swizzled float4: conflict-free, 30720 B @ K=7680 -> 2 blk/SMM)
 
-size_t gemv_smem_bytes(int K) { return (size_t)(K / 32) * XS_STRIDE * sizeof(float); }
+size_t gemv_smem_bytes(int K) { return (size_t)K * sizeof(float); }
 
-// Stage x into padded shared memory (coalesced float4 global loads).
-__device__ __forceinline__ void stage_x(float* xs, const float* __restrict__ x, int K) {
+// Scale conversion helper: keep ScaleT raw across __ldg/prefetch, convert only at use site
+// so global load latency stays hidden behind block_dot / GEMM FMA loops (no F2F stall on sm_50).
+__device__ __forceinline__ float scale_to_f32(float v) { return v; }
+__device__ __forceinline__ float scale_to_f32(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+
+// Stage x into XOR-swizzled shared memory (coalesced float4 global loads, 0-conflict float4 STS/LDS).
+__device__ __forceinline__ void stage_x(float4* xs4, const float* __restrict__ x, int K) {
     const float4* x4 = reinterpret_cast<const float4*>(x);
-    for (int i = threadIdx.x; i < (K >> 2); i += GEMV_THREADS)
-        *reinterpret_cast<float4*>(&xs[(i >> 3) * XS_STRIDE + ((i & 7) << 2)]) = __ldg(&x4[i]);
+    for (int i = threadIdx.x; i < (K >> 2); i += GEMV_THREADS) {
+        const int b = i >> 3;
+        const int j = i & 7;
+        xs4[(b << 3) | (j ^ (b & 7))] = __ldg(&x4[i]);
+    }
 }
 
 // 8 nibbles of one word times 8 x-values (magic-number dequant, q-8 folded into constant).
@@ -31,10 +40,12 @@ __device__ __forceinline__ float dot8_q4(uint32_t w, const float4& xa, const flo
     a = fmaf(__uint_as_float((w >> 28 & 0xFu) | 0x4B000000u) - M, xb.w, a);
     return a;
 }
-__device__ __forceinline__ float block_dot_q4(const uint4& q, const float* xb) {
-    const float4* x4 = reinterpret_cast<const float4*>(xb);
-    float4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3], x4_ = x4[4], x5 = x4[5], x6 = x4[6], x7 = x4[7];
-    return dot8_q4(q.x, x0, x1) + dot8_q4(q.y, x2, x3) + dot8_q4(q.z, x4_, x5) + dot8_q4(q.w, x6, x7);
+__device__ __forceinline__ float block_dot_q4(const uint4& q, const float4* xb4, int sw) {
+    float s = dot8_q4(q.x, xb4[0 ^ sw], xb4[1 ^ sw]);
+    s += dot8_q4(q.y, xb4[2 ^ sw], xb4[3 ^ sw]);
+    s += dot8_q4(q.z, xb4[4 ^ sw], xb4[5 ^ sw]);
+    s += dot8_q4(q.w, xb4[6 ^ sw], xb4[7 ^ sw]);
+    return s;
 }
 
 // 4 signed int8 of one word (PRMT byte -> low mantissa byte of 2^23 magic, after XOR 0x80).
@@ -48,29 +59,27 @@ __device__ __forceinline__ float dot4_q8(uint32_t w, const float4& x) {
     a = fmaf(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7443)) - M, x.w, a);
     return a;
 }
-__device__ __forceinline__ float block_dot_q8(const uint4& q0, const uint4& q1, const float* xb) {
-    const float4* x4 = reinterpret_cast<const float4*>(xb);
-    return dot4_q8(q0.x, x4[0]) + dot4_q8(q0.y, x4[1]) + dot4_q8(q0.z, x4[2]) + dot4_q8(q0.w, x4[3]) +
-           dot4_q8(q1.x, x4[4]) + dot4_q8(q1.y, x4[5]) + dot4_q8(q1.z, x4[6]) + dot4_q8(q1.w, x4[7]);
+__device__ __forceinline__ float block_dot_q8(const uint4& q0, const uint4& q1, const float4* xb4, int sw) {
+    return dot4_q8(q0.x, xb4[0 ^ sw]) + dot4_q8(q0.y, xb4[1 ^ sw]) + dot4_q8(q0.z, xb4[2 ^ sw]) + dot4_q8(q0.w, xb4[3 ^ sw]) +
+           dot4_q8(q1.x, xb4[4 ^ sw]) + dot4_q8(q1.y, xb4[5 ^ sw]) + dot4_q8(q1.z, xb4[6 ^ sw]) + dot4_q8(q1.w, xb4[7 ^ sw]);
 }
 
 // ---------------------------------------------------------------------------
 // One warp = R rows. Lane l handles blocks l, l+32, l+64, ... (UNROLL 2, any nb >= 1 incl. odd).
 // ---------------------------------------------------------------------------
-template <int R>
+template <int R, typename ScaleT>
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
-k_gemv_q4(const uint4* __restrict__ qs, const float* __restrict__ scales,
+k_gemv_q4(const uint4* __restrict__ qs, const ScaleT* __restrict__ scales,
           const float* __restrict__ x, float* __restrict__ y, int M, int K) {
     extern __shared__ float4 smem_f4[];
-    float* xs = reinterpret_cast<float*>(smem_f4);
-    stage_x(xs, x, K);
+    stage_x(smem_f4, x, K);
     __syncthreads();
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, sw = lane & 7;
     const int row0 = (blockIdx.x * GEMV_WARPS + warp) * R;
     if (row0 >= M) return;                       // warp-uniform, no further barriers
     const int nb = K >> 5;
     float acc[R];
-    const uint4* qr[R]; const float* sr[R];
+    const uint4* qr[R]; const ScaleT* sr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int row = min(row0 + r, M - 1);
@@ -81,7 +90,7 @@ k_gemv_q4(const uint4* __restrict__ qs, const float* __restrict__ scales,
     for (int b = lane; b < nb; b += 64) {
         const int b2 = b + 32;
         const bool h2 = b2 < nb;
-        uint4 qa[R], qb[R]; float sa[R], sb[R];
+        uint4 qa[R], qb[R]; ScaleT sa[R], sb[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             qa[r] = __ldg(&qr[r][b]); sa[r] = __ldg(&sr[r][b]);
@@ -89,8 +98,12 @@ k_gemv_q4(const uint4* __restrict__ qs, const float* __restrict__ scales,
         }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            acc[r] = fmaf(sa[r], block_dot_q4(qa[r], xs + b * XS_STRIDE), acc[r]);
-            if (h2) acc[r] = fmaf(sb[r], block_dot_q4(qb[r], xs + b2 * XS_STRIDE), acc[r]);
+            const float da = block_dot_q4(qa[r], smem_f4 + (b << 3), sw);
+            acc[r] = fmaf(scale_to_f32(sa[r]), da, acc[r]);
+            if (h2) {
+                const float db = block_dot_q4(qb[r], smem_f4 + (b2 << 3), sw);
+                acc[r] = fmaf(scale_to_f32(sb[r]), db, acc[r]);
+            }
         }
     }
 #pragma unroll
@@ -101,20 +114,19 @@ k_gemv_q4(const uint4* __restrict__ qs, const float* __restrict__ scales,
     }
 }
 
-template <int R>
+template <int R, typename ScaleT>
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
-k_gemv_q8(const uint4* __restrict__ qs, const float* __restrict__ scales,
+k_gemv_q8(const uint4* __restrict__ qs, const ScaleT* __restrict__ scales,
           const float* __restrict__ x, float* __restrict__ y, int M, int K) {
     extern __shared__ float4 smem_f4[];
-    float* xs = reinterpret_cast<float*>(smem_f4);
-    stage_x(xs, x, K);
+    stage_x(smem_f4, x, K);
     __syncthreads();
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, sw = lane & 7;
     const int row0 = (blockIdx.x * GEMV_WARPS + warp) * R;
     if (row0 >= M) return;
     const int nb = K >> 5;
     float acc[R];
-    const uint4* qr[R]; const float* sr[R];
+    const uint4* qr[R]; const ScaleT* sr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int row = min(row0 + r, M - 1);
@@ -123,18 +135,27 @@ k_gemv_q8(const uint4* __restrict__ qs, const float* __restrict__ scales,
         acc[r] = 0.f;
     }
     for (int b = lane; b < nb; b += 64) {
-        const int b2 = b + 32;
-        const bool h2 = b2 < nb;
-        uint4 qa0[R], qa1[R], qb0[R], qb1[R]; float sa[R], sb[R];
+        uint4 q0[R], q1[R]; ScaleT s[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            qa0[r] = __ldg(&qr[r][2 * b]); qa1[r] = __ldg(&qr[r][2 * b + 1]); sa[r] = __ldg(&sr[r][b]);
-            if (h2) { qb0[r] = __ldg(&qr[r][2 * b2]); qb1[r] = __ldg(&qr[r][2 * b2 + 1]); sb[r] = __ldg(&sr[r][b2]); }
+            q0[r] = __ldg(&qr[r][2 * b]); q1[r] = __ldg(&qr[r][2 * b + 1]); s[r] = __ldg(&sr[r][b]);
         }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            acc[r] = fmaf(sa[r], block_dot_q8(qa0[r], qa1[r], xs + b * XS_STRIDE), acc[r]);
-            if (h2) acc[r] = fmaf(sb[r], block_dot_q8(qb0[r], qb1[r], xs + b2 * XS_STRIDE), acc[r]);
+            const float d = block_dot_q8(q0[r], q1[r], smem_f4 + (b << 3), sw);
+            acc[r] = fmaf(scale_to_f32(s[r]), d, acc[r]);
+        }
+        const int b2 = b + 32;
+        if (b2 < nb) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                q0[r] = __ldg(&qr[r][2 * b2]); q1[r] = __ldg(&qr[r][2 * b2 + 1]); s[r] = __ldg(&sr[r][b2]);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float d = block_dot_q8(q0[r], q1[r], smem_f4 + (b2 << 3), sw);
+                acc[r] = fmaf(scale_to_f32(s[r]), d, acc[r]);
+            }
         }
     }
 #pragma unroll
@@ -145,12 +166,12 @@ k_gemv_q8(const uint4* __restrict__ qs, const float* __restrict__ scales,
     }
 }
 
-template <typename F>
-static cudaError_t launch(F kern, int R, const void* qs, const float* sc, const float* x, float* y,
+template <typename F, typename ScaleT>
+static cudaError_t launch(F kern, int R, const void* qs, const ScaleT* sc, const float* x, float* y,
                           int M, int K, cudaStream_t st) {
     if (K % 128 != 0 || (reinterpret_cast<uintptr_t>(x) & 15u)) return cudaErrorInvalidValue;
     const size_t smem = gemv_smem_bytes(K);
-    if (smem > 48 * 1024) return cudaErrorInvalidValue;   // static-limit guard (K <= 6656)
+    if (smem > 48 * 1024) return cudaErrorInvalidValue;   // static-limit guard
     const int rows_per_block = GEMV_WARPS * R;
     const int grid = (M + rows_per_block - 1) / rows_per_block;
     kern<<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), sc, x, y, M, K);
@@ -159,20 +180,32 @@ static cudaError_t launch(F kern, int R, const void* qs, const float* sc, const 
 
 cudaError_t gemv_q4_f32(const uint32_t* qs, const float* scales, const float* x, float* y,
                         int M, int K, cudaStream_t st, int R) {
-    return R == 1 ? launch(k_gemv_q4<1>, 1, qs, scales, x, y, M, K, st)
-                  : launch(k_gemv_q4<2>, 2, qs, scales, x, y, M, K, st);
+    return R == 1 ? launch(k_gemv_q4<1, float>, 1, qs, scales, x, y, M, K, st)
+                  : launch(k_gemv_q4<2, float>, 2, qs, scales, x, y, M, K, st);
+}
+cudaError_t gemv_q4_f32(const uint32_t* qs, const uint16_t* scales, const float* x, float* y,
+                        int M, int K, cudaStream_t st, int R) {
+    return R == 1 ? launch(k_gemv_q4<1, uint16_t>, 1, qs, scales, x, y, M, K, st)
+                  : launch(k_gemv_q4<2, uint16_t>, 2, qs, scales, x, y, M, K, st);
 }
 cudaError_t gemv_q8_f32(const int8_t* qs, const float* scales, const float* x, float* y,
                         int M, int K, cudaStream_t st, int R) {
-    return R == 1 ? launch(k_gemv_q8<1>, 1, qs, scales, x, y, M, K, st)
-                  : launch(k_gemv_q8<2>, 2, qs, scales, x, y, M, K, st);
+    return R == 1 ? launch(k_gemv_q8<1, float>, 1, qs, scales, x, y, M, K, st)
+                  : launch(k_gemv_q8<2, float>, 2, qs, scales, x, y, M, K, st);
+}
+cudaError_t gemv_q8_f32(const int8_t* qs, const uint16_t* scales, const float* x, float* y,
+                        int M, int K, cudaStream_t st, int R) {
+    return R == 1 ? launch(k_gemv_q8<1, uint16_t>, 1, qs, scales, x, y, M, K, st)
+                  : launch(k_gemv_q8<2, uint16_t>, 2, qs, scales, x, y, M, K, st);
 }
 
 void gemv_print_attrs(int R) {
-    struct E { const char* n; const void* f; } e[2] = {
-        {"q4", R == 1 ? (const void*)k_gemv_q4<1> : (const void*)k_gemv_q4<2>},
-        {"q8", R == 1 ? (const void*)k_gemv_q8<1> : (const void*)k_gemv_q8<2>}};
-    const int Ks[3] = {1024, 2048, 6144};
+    struct E { const char* n; const void* f; } e[4] = {
+        {"q4_f32", R == 1 ? (const void*)k_gemv_q4<1, float>    : (const void*)k_gemv_q4<2, float>},
+        {"q4_f16", R == 1 ? (const void*)k_gemv_q4<1, uint16_t> : (const void*)k_gemv_q4<2, uint16_t>},
+        {"q8_f32", R == 1 ? (const void*)k_gemv_q8<1, float>    : (const void*)k_gemv_q8<2, float>},
+        {"q8_f16", R == 1 ? (const void*)k_gemv_q8<1, uint16_t> : (const void*)k_gemv_q8<2, uint16_t>}};
+    const int Ks[4] = {1024, 2048, 6144, 7680};
     for (auto& k : e) {
         cudaFuncAttributes a; cudaFuncGetAttributes(&a, k.f);
         printf("  [attrs] gemv_%s R=%d: regs=%d static_smem=%zu local=%zu\n", k.n, R, a.numRegs,
@@ -200,8 +233,8 @@ __device__ __forceinline__ float warp_max(float v) {
 }
 
 // F1: RMSNorm prolog. Every block recomputes the (tiny, L2-resident) sum of squares and stages
-// xn = x * 1/sqrt(mean(x^2)+eps) * w into padded smem. Caller must __syncthreads() afterwards.
-__device__ __forceinline__ void stage_x_norm(float* xs, const float* __restrict__ x, const float* __restrict__ w,
+// xn = x * 1/sqrt(mean(x^2)+eps) * w into XOR-swizzled smem. Caller must __syncthreads() afterwards.
+__device__ __forceinline__ void stage_x_norm(float4* xs4, const float* __restrict__ x, const float* __restrict__ w,
                                              int K, float eps, float* red) {
     const float4* x4 = reinterpret_cast<const float4*>(x);
     const float4* w4 = reinterpret_cast<const float4*>(w);
@@ -221,17 +254,20 @@ __device__ __forceinline__ void stage_x_norm(float* xs, const float* __restrict_
         float4 v = __ldg(&x4[i]);
         const float4 g = __ldg(&w4[i]);
         v.x = v.x * inv * g.x; v.y = v.y * inv * g.y; v.z = v.z * inv * g.z; v.w = v.w * inv * g.w;
-        *reinterpret_cast<float4*>(&xs[(i >> 3) * XS_STRIDE + ((i & 7) << 2)]) = v;
+        const int b = i >> 3;
+        const int j = i & 7;
+        xs4[(b << 3) | (j ^ (b & 7))] = v;
     }
 }
 
-template <int R>
-__device__ __forceinline__ void dot_rows_q4(const uint4* const (&qr)[R], const float* const (&sr)[R],
-                                            const float* xs, int nb, int lane, float (&acc)[R]) {
+template <int R, typename ScaleT>
+__device__ __forceinline__ void dot_rows_q4(const uint4* const (&qr)[R], const ScaleT* const (&sr)[R],
+                                            const float4* xs4, int nb, int lane, float (&acc)[R]) {
+    const int sw = lane & 7;
     for (int b = lane; b < nb; b += 64) {
         const int b2 = b + 32;
         const bool h2 = b2 < nb;
-        uint4 qa[R], qb[R]; float sa[R], sb[R];
+        uint4 qa[R], qb[R]; ScaleT sa[R], sb[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             qa[r] = __ldg(&qr[r][b]); sa[r] = __ldg(&sr[r][b]);
@@ -239,27 +275,41 @@ __device__ __forceinline__ void dot_rows_q4(const uint4* const (&qr)[R], const f
         }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            acc[r] = fmaf(sa[r], block_dot_q4(qa[r], xs + b * XS_STRIDE), acc[r]);
-            if (h2) acc[r] = fmaf(sb[r], block_dot_q4(qb[r], xs + b2 * XS_STRIDE), acc[r]);
+            const float da = block_dot_q4(qa[r], xs4 + (b << 3), sw);
+            acc[r] = fmaf(scale_to_f32(sa[r]), da, acc[r]);
+            if (h2) {
+                const float db = block_dot_q4(qb[r], xs4 + (b2 << 3), sw);
+                acc[r] = fmaf(scale_to_f32(sb[r]), db, acc[r]);
+            }
         }
     }
 }
-template <int R>
-__device__ __forceinline__ void dot_rows_q8(const uint4* const (&qr)[R], const float* const (&sr)[R],
-                                            const float* xs, int nb, int lane, float (&acc)[R]) {
+template <int R, typename ScaleT>
+__device__ __forceinline__ void dot_rows_q8(const uint4* const (&qr)[R], const ScaleT* const (&sr)[R],
+                                            const float4* xs4, int nb, int lane, float (&acc)[R]) {
+    const int sw = lane & 7;
     for (int b = lane; b < nb; b += 64) {
-        const int b2 = b + 32;
-        const bool h2 = b2 < nb;
-        uint4 qa0[R], qa1[R], qb0[R], qb1[R]; float sa[R], sb[R];
+        uint4 q0[R], q1[R]; ScaleT s[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            qa0[r] = __ldg(&qr[r][2 * b]); qa1[r] = __ldg(&qr[r][2 * b + 1]); sa[r] = __ldg(&sr[r][b]);
-            if (h2) { qb0[r] = __ldg(&qr[r][2 * b2]); qb1[r] = __ldg(&qr[r][2 * b2 + 1]); sb[r] = __ldg(&sr[r][b2]); }
+            q0[r] = __ldg(&qr[r][2 * b]); q1[r] = __ldg(&qr[r][2 * b + 1]); s[r] = __ldg(&sr[r][b]);
         }
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            acc[r] = fmaf(sa[r], block_dot_q8(qa0[r], qa1[r], xs + b * XS_STRIDE), acc[r]);
-            if (h2) acc[r] = fmaf(sb[r], block_dot_q8(qb0[r], qb1[r], xs + b2 * XS_STRIDE), acc[r]);
+            const float d = block_dot_q8(q0[r], q1[r], xs4 + (b << 3), sw);
+            acc[r] = fmaf(scale_to_f32(s[r]), d, acc[r]);
+        }
+        const int b2 = b + 32;
+        if (b2 < nb) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                q0[r] = __ldg(&qr[r][2 * b2]); q1[r] = __ldg(&qr[r][2 * b2 + 1]); s[r] = __ldg(&sr[r][b2]);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float d = block_dot_q8(q0[r], q1[r], xs4 + (b2 << 3), sw);
+                acc[r] = fmaf(scale_to_f32(s[r]), d, acc[r]);
+            }
         }
     }
 }
@@ -272,13 +322,14 @@ __device__ __forceinline__ void reduce_rows(float (&acc)[R]) {
     }
 }
 
-// ---- Embedding lookup (Q4_S / Q8_S) ----
-__global__ void k_embed(int dtype, const void* qs, const float* __restrict__ scales, int token, float* x, int H) {
+// ---- Embedding lookup (Q4_S / Q8_S / Q4_S_F16 / Q8_S_F16) ----
+template <typename ScaleT>
+__global__ void k_embed(bool is_q8, const void* qs, const ScaleT* __restrict__ scales, int token, float* x, int H) {
     const int nb = H >> 5;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float s = __ldg(&scales[(size_t)token * nb + (i >> 5)]);
+        const float s = scale_to_f32(__ldg(&scales[(size_t)token * nb + (i >> 5)]));
         float v;
-        if (dtype == 2) {
+        if (is_q8) {
             v = (float)static_cast<const int8_t*>(qs)[(size_t)token * H + i];
         } else {
             const uint32_t w = static_cast<const uint32_t*>(qs)[((size_t)token * nb + (i >> 5)) * 4 + ((i & 31) >> 3)];
@@ -287,9 +338,12 @@ __global__ void k_embed(int dtype, const void* qs, const float* __restrict__ sca
         x[i] = v * s;
     }
 }
-cudaError_t embed_lookup(int dtype, const void* qs, const float* scales, int token, float* x, int H, cudaStream_t st) {
-    if ((dtype != 1 && dtype != 2) || (H & 31)) return cudaErrorInvalidValue;
-    k_embed<<<1, 256, 0, st>>>(dtype, qs, scales, token, x, H);
+cudaError_t embed_lookup(int dtype, const void* qs, const void* scales, int token, float* x, int H, cudaStream_t st) {
+    if ((dtype < 1 || dtype > 4) || (H & 31)) return cudaErrorInvalidValue;
+    const bool is_q8  = (dtype == 2 || dtype == 4);
+    const bool is_f16 = (dtype == 3 || dtype == 4);
+    if (is_f16) k_embed<uint16_t><<<1, 256, 0, st>>>(is_q8, qs, static_cast<const uint16_t*>(scales), token, x, H);
+    else        k_embed<float><<<1, 256, 0, st>>>(is_q8, qs, static_cast<const float*>(scales), token, x, H);
     return cudaGetLastError();
 }
 
@@ -317,16 +371,20 @@ cudaError_t rope_table(int pos, float theta, int D, float* cs, cudaStream_t st, 
     return cudaGetLastError();
 }
 
-// ---- F1+F2: RMSNorm + fused QKV ----
-struct QkvW { const uint4* qs[3]; const float* sc[3]; };
-template <int R>
+// ---- F1+F2: RMSNorm (optional when norm_w != nullptr) + fused QKV ----
+template <typename ScaleT>
+struct QkvW { const uint4* qs[3]; const ScaleT* sc[3]; };
+template <int R, typename ScaleT, bool DO_NORM>
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
-k_qkv_fused(QkvW w, const float* __restrict__ x, const float* __restrict__ nw, float* __restrict__ out,
+k_qkv_fused(QkvW<ScaleT> w, const float* __restrict__ x, const float* __restrict__ nw, float* __restrict__ out,
             int Mq, int Mk, int K, float eps) {
     extern __shared__ float4 smem_f4[];
-    float* xs = reinterpret_cast<float*>(smem_f4);
-    __shared__ float red[GEMV_WARPS];
-    stage_x_norm(xs, x, nw, K, eps, red);
+    if constexpr (DO_NORM) {
+        __shared__ float red[GEMV_WARPS];
+        stage_x_norm(smem_f4, x, nw, K, eps, red);
+    } else {
+        stage_x(smem_f4, x, K);
+    }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * GEMV_WARPS + warp) * R;
@@ -335,29 +393,42 @@ k_qkv_fused(QkvW w, const float* __restrict__ x, const float* __restrict__ nw, f
     const int base = m == 0 ? 0 : (m == 1 ? Mq : Mq + Mk);
     const int nb = K >> 5;
     float acc[R];
-    const uint4* qr[R]; const float* sr[R];
+    const uint4* qr[R]; const ScaleT* sr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         qr[r] = w.qs[m] + (size_t)(row0 - base + r) * nb;
         sr[r] = w.sc[m] + (size_t)(row0 - base + r) * nb;
         acc[r] = 0.f;
     }
-    dot_rows_q4<R>(qr, sr, xs, nb, lane, acc);
+    dot_rows_q4<R, ScaleT>(qr, sr, smem_f4, nb, lane, acc);
     reduce_rows<R>(acc);
     if (lane == 0) {
 #pragma unroll
         for (int r = 0; r < R; ++r) out[row0 + r] = acc[r];
     }
 }
-cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const float* const sc[3], const float* x, const float* norm_w,
-                         float* out, int Mq, int Mk, int K, float eps, cudaStream_t st) {
+template <typename ScaleT>
+static cudaError_t launch_qkv_fused_q4(const uint32_t* const qs[3], const ScaleT* const sc[3], const float* x,
+                                       const float* norm_w, float* out, int Mq, int Mk, int K, float eps, cudaStream_t st) {
     const size_t smem = gemv_smem_bytes(K);
     if ((K & 127) || smem > 48 * 1024 || (Mq & 1) || (Mk & 1)) return cudaErrorInvalidValue;
-    QkvW w;
+    QkvW<ScaleT> w;
     for (int i = 0; i < 3; ++i) { w.qs[i] = reinterpret_cast<const uint4*>(qs[i]); w.sc[i] = sc[i]; }
     const int rows = Mq + 2 * Mk, rpb = GEMV_WARPS * 2;
-    k_qkv_fused<2><<<(rows + rpb - 1) / rpb, GEMV_THREADS, smem, st>>>(w, x, norm_w, out, Mq, Mk, K, eps);
+    const int grid = (rows + rpb - 1) / rpb;
+    if (norm_w)
+        k_qkv_fused<2, ScaleT, true><<<grid, GEMV_THREADS, smem, st>>>(w, x, norm_w, out, Mq, Mk, K, eps);
+    else
+        k_qkv_fused<2, ScaleT, false><<<grid, GEMV_THREADS, smem, st>>>(w, x, nullptr, out, Mq, Mk, K, eps);
     return cudaGetLastError();
+}
+cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const float* const sc[3], const float* x, const float* norm_w,
+                         float* out, int Mq, int Mk, int K, float eps, cudaStream_t st) {
+    return launch_qkv_fused_q4<float>(qs, sc, x, norm_w, out, Mq, Mk, K, eps, st);
+}
+cudaError_t qkv_fused_q4(const uint32_t* const qs[3], const uint16_t* const sc[3], const float* x, const float* norm_w,
+                         float* out, int Mq, int Mk, int K, float eps, cudaStream_t st) {
+    return launch_qkv_fused_q4<uint16_t>(qs, sc, x, norm_w, out, Mq, Mk, K, eps, st);
 }
 
 // ---- F3: per-head QK RMSNorm + RoPE + KV write (FP32 or symmetric INT8). One warp per head (D == 128). ----
@@ -721,89 +792,105 @@ cudaError_t attention_decode_i8(const float* q, const int8_t* kc, const float* k
                                   len, max_seq, nH, nKV, st, sliding_window, kv_ring_size);
 }
 
-// ---- F5: GEMV (Q4_S) with residual-add epilog ----
-template <int R>
+// ---- F5: GEMV (Q4_S / Q4_S_F16) with residual-add epilog ----
+template <int R, typename ScaleT>
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
-k_gemv_q4_resid(const uint4* __restrict__ qs, const float* __restrict__ scales, const float* __restrict__ x,
+k_gemv_q4_resid(const uint4* __restrict__ qs, const ScaleT* __restrict__ scales, const float* __restrict__ x,
                 const float* resid, float* out, int M, int K) {
     extern __shared__ float4 smem_f4[];
-    float* xs = reinterpret_cast<float*>(smem_f4);
-    stage_x(xs, x, K);
+    stage_x(smem_f4, x, K);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * GEMV_WARPS + warp) * R;
     if (row0 >= M) return;
     const int nb = K >> 5;
     float acc[R];
-    const uint4* qr[R]; const float* sr[R];
+    const uint4* qr[R]; const ScaleT* sr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int row = min(row0 + r, M - 1);
         qr[r] = qs + (size_t)row * nb; sr[r] = scales + (size_t)row * nb; acc[r] = 0.f;
     }
-    dot_rows_q4<R>(qr, sr, xs, nb, lane, acc);
+    dot_rows_q4<R, ScaleT>(qr, sr, smem_f4, nb, lane, acc);
     reduce_rows<R>(acc);
     if (lane == 0) {
 #pragma unroll
         for (int r = 0; r < R; ++r) if (row0 + r < M) out[row0 + r] = resid[row0 + r] + acc[r];
     }
 }
-cudaError_t gemv_q4_resid(const uint32_t* qs, const float* scales, const float* x, const float* resid, float* out,
-                          int M, int K, cudaStream_t st) {
+template <typename ScaleT>
+static cudaError_t launch_gemv_q4_resid(const uint32_t* qs, const ScaleT* scales, const float* x, const float* resid,
+                                        float* out, int M, int K, cudaStream_t st) {
     const size_t smem = gemv_smem_bytes(K);
     if ((K & 127) || smem > 48 * 1024 || (reinterpret_cast<uintptr_t>(x) & 15u)) return cudaErrorInvalidValue;
-    k_gemv_q4_resid<2><<<(M + GEMV_WARPS * 2 - 1) / (GEMV_WARPS * 2), GEMV_THREADS, smem, st>>>(
+    k_gemv_q4_resid<2, ScaleT><<<(M + GEMV_WARPS * 2 - 1) / (GEMV_WARPS * 2), GEMV_THREADS, smem, st>>>(
         reinterpret_cast<const uint4*>(qs), scales, x, resid, out, M, K);
     return cudaGetLastError();
 }
+cudaError_t gemv_q4_resid(const uint32_t* qs, const float* scales, const float* x, const float* resid, float* out,
+                          int M, int K, cudaStream_t st) {
+    return launch_gemv_q4_resid<float>(qs, scales, x, resid, out, M, K, st);
+}
+cudaError_t gemv_q4_resid(const uint32_t* qs, const uint16_t* scales, const float* x, const float* resid, float* out,
+                          int M, int K, cudaStream_t st) {
+    return launch_gemv_q4_resid<uint16_t>(qs, scales, x, resid, out, M, K, st);
+}
 
 // ---- F4: RMSNorm + gate/up + SwiGLU.  One warp = gate row i AND up row i (R=2 machinery). ----
+template <typename ScaleT>
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
-k_gateup_swiglu(const uint4* __restrict__ gq, const float* __restrict__ gs, const uint4* __restrict__ uq,
-                const float* __restrict__ us, const float* __restrict__ x, const float* __restrict__ nw,
+k_gateup_swiglu(const uint4* __restrict__ gq, const ScaleT* __restrict__ gs, const uint4* __restrict__ uq,
+                const ScaleT* __restrict__ us, const float* __restrict__ x, const float* __restrict__ nw,
                 float* __restrict__ out, int M, int K, float eps) {
     extern __shared__ float4 smem_f4[];
-    float* xs = reinterpret_cast<float*>(smem_f4);
     __shared__ float red[GEMV_WARPS];
-    stage_x_norm(xs, x, nw, K, eps, red);
+    stage_x_norm(smem_f4, x, nw, K, eps, red);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GEMV_WARPS + warp;
     if (row >= M) return;
     const int nb = K >> 5;
     const uint4* qr[2] = {gq + (size_t)row * nb, uq + (size_t)row * nb};
-    const float* sr[2] = {gs + (size_t)row * nb, us + (size_t)row * nb};
+    const ScaleT* sr[2] = {gs + (size_t)row * nb, us + (size_t)row * nb};
     float acc[2] = {0.f, 0.f};
-    dot_rows_q4<2>(qr, sr, xs, nb, lane, acc);
+    dot_rows_q4<2, ScaleT>(qr, sr, smem_f4, nb, lane, acc);
     reduce_rows<2>(acc);
     if (lane == 0) out[row] = (acc[0] / (1.0f + expf(-acc[0]))) * acc[1];
 }
-cudaError_t gateup_swiglu_q4(const uint32_t* gq, const float* gs, const uint32_t* uq, const float* us,
-                             const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st) {
+template <typename ScaleT>
+static cudaError_t launch_gateup_swiglu_q4(const uint32_t* gq, const ScaleT* gs, const uint32_t* uq, const ScaleT* us,
+                                           const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st) {
     const size_t smem = gemv_smem_bytes(K);
     if ((K & 127) || smem > 48 * 1024) return cudaErrorInvalidValue;
-    k_gateup_swiglu<<<(M + GEMV_WARPS - 1) / GEMV_WARPS, GEMV_THREADS, smem, st>>>(
+    k_gateup_swiglu<ScaleT><<<(M + GEMV_WARPS - 1) / GEMV_WARPS, GEMV_THREADS, smem, st>>>(
         reinterpret_cast<const uint4*>(gq), gs, reinterpret_cast<const uint4*>(uq), us, x, norm_w, out, M, K, eps);
     return cudaGetLastError();
 }
+cudaError_t gateup_swiglu_q4(const uint32_t* gq, const float* gs, const uint32_t* uq, const float* us,
+                             const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st) {
+    return launch_gateup_swiglu_q4<float>(gq, gs, uq, us, x, norm_w, out, M, K, eps, st);
+}
+cudaError_t gateup_swiglu_q4(const uint32_t* gq, const uint16_t* gs, const uint32_t* uq, const uint16_t* us,
+                             const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st) {
+    return launch_gateup_swiglu_q4<uint16_t>(gq, gs, uq, us, x, norm_w, out, M, K, eps, st);
+}
 
 // ---- F6: final RMSNorm + LM head + logit write + per-block argmax ----
-template <bool Q8>
+template <bool Q8, typename ScaleT>
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
-k_lmhead(const uint4* __restrict__ qs, const float* __restrict__ scales, const float* __restrict__ xn, float* __restrict__ logits, float* __restrict__ blk_val,
+k_lmhead(const uint4* __restrict__ qs, const ScaleT* __restrict__ scales, const float* __restrict__ xn, float* __restrict__ logits, float* __restrict__ blk_val,
          int* __restrict__ blk_idx, int M, int K) {
     constexpr int R = 2;
     extern __shared__ float4 smem_f4[];
-    float* xs = reinterpret_cast<float*>(smem_f4);
     __shared__ float cv[GEMV_WARPS * R];
     __shared__ int   ci[GEMV_WARPS * R];
-    stage_x(xs, xn, K);
+    stage_x(smem_f4, xn, K);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * GEMV_WARPS + warp) * R;
     const int nb = K >> 5;
     float acc[R];
-    const uint4* qr[R]; const float* sr[R];
+    const uint4* qr[R]; const ScaleT* sr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         const int row = min(row0 + r, M - 1);
@@ -811,7 +898,7 @@ k_lmhead(const uint4* __restrict__ qs, const float* __restrict__ scales, const f
         sr[r] = scales + (size_t)row * nb;
         acc[r] = 0.f;
     }
-    if (Q8) dot_rows_q8<R>(qr, sr, xs, nb, lane, acc); else dot_rows_q4<R>(qr, sr, xs, nb, lane, acc);
+    if (Q8) dot_rows_q8<R, ScaleT>(qr, sr, smem_f4, nb, lane, acc); else dot_rows_q4<R, ScaleT>(qr, sr, smem_f4, nb, lane, acc);
     reduce_rows<R>(acc);
     if (lane == 0) {
 #pragma unroll
@@ -861,15 +948,19 @@ cudaError_t final_rms_norm(const float* x, const float* norm_w, float* xn, int K
     k_final_rms_norm<<<1, GEMV_THREADS, 0, st>>>(x, norm_w, xn, K, eps);
     return cudaGetLastError();
 }
-cudaError_t lmhead_fused(int dtype, const void* qs, const float* scales, const float* xn,
+cudaError_t lmhead_fused(int dtype, const void* qs, const void* scales, const float* xn,
                          float* logits, float* blk_val, int* blk_idx, int M, int K, cudaStream_t st) {
     const size_t smem = gemv_smem_bytes(K);
-    if ((K & 127) || smem > 48 * 1024 || (dtype != 1 && dtype != 2)) return cudaErrorInvalidValue;
+    if ((K & 127) || smem > 48 * 1024 || dtype < 1 || dtype > 4) return cudaErrorInvalidValue;
     const int grid = lmhead_num_blocks(M);
-    if (dtype == 2)
-        k_lmhead<true><<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), scales, xn, logits, blk_val, blk_idx, M, K);
+    if (dtype == 1)
+        k_lmhead<false, float><<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), static_cast<const float*>(scales), xn, logits, blk_val, blk_idx, M, K);
+    else if (dtype == 2)
+        k_lmhead<true, float><<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), static_cast<const float*>(scales), xn, logits, blk_val, blk_idx, M, K);
+    else if (dtype == 3)
+        k_lmhead<false, uint16_t><<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), static_cast<const uint16_t*>(scales), xn, logits, blk_val, blk_idx, M, K);
     else
-        k_lmhead<false><<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), scales, xn, logits, blk_val, blk_idx, M, K);
+        k_lmhead<true, uint16_t><<<grid, GEMV_THREADS, smem, st>>>(static_cast<const uint4*>(qs), static_cast<const uint16_t*>(scales), xn, logits, blk_val, blk_idx, M, K);
     return cudaGetLastError();
 }
 
@@ -1333,11 +1424,14 @@ cudaError_t sample_logits(const float* logits, int V, float temperature, int top
 
 void fused_print_attrs() {
     struct E { const char* n; const void* f; } e[] = {
-        {"qkv_fused", (const void*)k_qkv_fused<2>}, {"qknorm_kv_f32", (const void*)k_qknorm_rope_kv<false>},
-        {"qknorm_kv_i8", (const void*)k_qknorm_rope_kv<true>}, {"attn_splitk_f32", (const void*)k_attention_splitk<false, false>},
-        {"attn_splitk_i8", (const void*)k_attention_splitk<true, false>}, {"attn_combine", (const void*)k_attention_combine},
-        {"gemv_q4_resid", (const void*)k_gemv_q4_resid<2>}, {"gateup_swiglu", (const void*)k_gateup_swiglu},
-        {"lmhead_q8(F6)", (const void*)k_lmhead<true>}, {"lmhead_q4(F6)", (const void*)k_lmhead<false>},
+        {"qkv_fused_f32", (const void*)k_qkv_fused<2, float, true>}, {"qkv_fused_f16", (const void*)k_qkv_fused<2, uint16_t, true>},
+        {"qknorm_kv_f32", (const void*)k_qknorm_rope_kv<false>}, {"qknorm_kv_i8", (const void*)k_qknorm_rope_kv<true>},
+        {"attn_splitk_f32", (const void*)k_attention_splitk<false, false>}, {"attn_splitk_i8", (const void*)k_attention_splitk<true, false>},
+        {"attn_combine", (const void*)k_attention_combine},
+        {"gemv_resid_f32", (const void*)k_gemv_q4_resid<2, float>}, {"gemv_resid_f16", (const void*)k_gemv_q4_resid<2, uint16_t>},
+        {"gateup_f32", (const void*)k_gateup_swiglu<float>}, {"gateup_f16", (const void*)k_gateup_swiglu<uint16_t>},
+        {"lmhead_q8_f32", (const void*)k_lmhead<true, float>}, {"lmhead_q8_f16", (const void*)k_lmhead<true, uint16_t>},
+        {"lmhead_q4_f32", (const void*)k_lmhead<false, float>}, {"lmhead_q4_f16", (const void*)k_lmhead<false, uint16_t>},
         {"sample", (const void*)k_sample}};
     for (auto& k : e) {
         cudaFuncAttributes a; cudaFuncGetAttributes(&a, k.f);
@@ -1354,9 +1448,9 @@ void fused_print_attrs() {
 // Large-N kernel (N > 32): BM = 128, BN = 64, BK = 32 (= MXW_Q4_BLOCK_SIZE), 256 threads (16x16),
 // 8x4 register tile (32 acc, 1024 FMAs/tile) + software prefetch of next K-block, 2 blk/SMM (16 warps).
 // Small-N kernel (N <= 32): BM = 64, BN = 32, BK = 32, 128 threads (16x8), 4x4 register tile.
-template <bool RESID>
+template <bool RESID, typename ScaleT>
 __global__ void __launch_bounds__(256, 2)
-k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scales,
+k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const ScaleT* __restrict__ scales,
                  const float* __restrict__ x, float* y, const float* resid,
                  int M, int N, int K) {
     constexpr int BM = 128;
@@ -1365,7 +1459,7 @@ k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scal
     constexpr int PAD = 4;
 
     alignas(16) __shared__ float As[BK][BM + PAD];  // 32 * 132 * 4 = 16896 B
-    alignas(16) __shared__ float Bs[BK][BN + PAD];  // 32 *  68 * 4 =  8704 B  (total 25600 B -> 2 blk/SMM)
+    alignas(16) __shared__ float Bs[BK][BN];        // 32 *  64 * 4 =  8192 B (XOR-swizzled: 0-conflict STS & LDS.128)
 
     const int tid = threadIdx.x;
     const int tx  = tid & 15;       // 0..15 -> m = tx*4 and 64 + tx*4
@@ -1382,8 +1476,8 @@ k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scal
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[j][i] = 0.f;
 
-    const int row_local = tid >> 1;  // 0..127
-    const int half      = tid & 1;   // 0..1 (each thread loads 1 uint2 = 2 words = 16 nibbles)
+    const int row_local = tid & 127; // 0..127 (warp-contiguous -> 0-conflict As stores)
+    const int half      = tid >> 7;  // 0..1   (each thread loads 1 uint2 = 2 words = 16 nibbles)
     const int m_glob    = m0 + row_local;
     const bool m_valid  = m_glob < M;
     const int k4        = tid & 7;   // 0..7
@@ -1398,7 +1492,7 @@ k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scal
 
     // Prologue: prefetch kb = 0 into registers
     uint2  pf_w  = m_valid  ? __ldg(&qs2[w_row_bi * 2 + half]) : make_uint2(0u, 0u);
-    float  pf_sc = m_valid  ? __ldg(&scales[w_row_bi])         : 0.f;
+    ScaleT pf_sc = m_valid  ? __ldg(&scales[w_row_bi])         : (ScaleT)0;
     float4 pf_x0 = n0_valid ? __ldg(&x4[(size_t)n_glob0 * x_stride4 + k4]) : make_float4(0.f, 0.f, 0.f, 0.f);
     float4 pf_x1 = n1_valid ? __ldg(&x4[(size_t)n_glob1 * x_stride4 + k4]) : make_float4(0.f, 0.f, 0.f, 0.f);
 
@@ -1406,19 +1500,22 @@ k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scal
         // 1) Dequantize prefetched Q4_S block into As and store prefetched X into Bs
         const int k_base = half * 16;
         if (m_valid) {
+            const float sc = scale_to_f32(pf_sc);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                As[k_base + i][row_local]     = (__uint_as_float(((pf_w.x >> (i * 4)) & 0xFu) | 0x4B000000u) - M_MAGIC) * pf_sc;
-                As[k_base + 8 + i][row_local] = (__uint_as_float(((pf_w.y >> (i * 4)) & 0xFu) | 0x4B000000u) - M_MAGIC) * pf_sc;
+                As[k_base + i][row_local]     = (__uint_as_float(((pf_w.x >> (i * 4)) & 0xFu) | 0x4B000000u) - M_MAGIC) * sc;
+                As[k_base + 8 + i][row_local] = (__uint_as_float(((pf_w.y >> (i * 4)) & 0xFu) | 0x4B000000u) - M_MAGIC) * sc;
             }
         } else {
 #pragma unroll
             for (int i = 0; i < 16; ++i) As[k_base + i][row_local] = 0.f;
         }
-        Bs[k4 * 4 + 0][n_base]      = pf_x0.x; Bs[k4 * 4 + 1][n_base]      = pf_x0.y;
-        Bs[k4 * 4 + 2][n_base]      = pf_x0.z; Bs[k4 * 4 + 3][n_base]      = pf_x0.w;
-        Bs[k4 * 4 + 0][n_base + 32] = pf_x1.x; Bs[k4 * 4 + 1][n_base + 32] = pf_x1.y;
-        Bs[k4 * 4 + 2][n_base + 32] = pf_x1.z; Bs[k4 * 4 + 3][n_base + 32] = pf_x1.w;
+        const int b_col0 = n_base ^ (k4 << 2);
+        const int b_col1 = (n_base + 32) ^ (k4 << 2);
+        Bs[k4 * 4 + 0][b_col0] = pf_x0.x; Bs[k4 * 4 + 1][b_col0] = pf_x0.y;
+        Bs[k4 * 4 + 2][b_col0] = pf_x0.z; Bs[k4 * 4 + 3][b_col0] = pf_x0.w;
+        Bs[k4 * 4 + 0][b_col1] = pf_x1.x; Bs[k4 * 4 + 1][b_col1] = pf_x1.y;
+        Bs[k4 * 4 + 2][b_col1] = pf_x1.z; Bs[k4 * 4 + 3][b_col1] = pf_x1.w;
 
         __syncthreads();
 
@@ -1439,7 +1536,7 @@ k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scal
         for (int k = 0; k < BK; ++k) {
             const float4 a0 = *reinterpret_cast<const float4*>(&As[k][tx * 4]);
             const float4 a1 = *reinterpret_cast<const float4*>(&As[k][64 + tx * 4]);
-            const float4 b  = *reinterpret_cast<const float4*>(&Bs[k][ty * 4]);
+            const float4 b  = *reinterpret_cast<const float4*>(&Bs[k][(ty * 4) ^ (k & 28)]);
             acc[0][0] = fmaf(a0.x, b.x, acc[0][0]); acc[0][1] = fmaf(a0.y, b.x, acc[0][1]);
             acc[0][2] = fmaf(a0.z, b.x, acc[0][2]); acc[0][3] = fmaf(a0.w, b.x, acc[0][3]);
             acc[0][4] = fmaf(a1.x, b.x, acc[0][4]); acc[0][5] = fmaf(a1.y, b.x, acc[0][5]);
@@ -1512,9 +1609,9 @@ k_gemm_q4_128x64(const uint32_t* __restrict__ qs, const float* __restrict__ scal
     }
 }
 
-template <int BN, bool RESID>
+template <int BN, bool RESID, typename ScaleT>
 __global__ void __launch_bounds__((64 / 4) * (BN / 4), 4)
-k_gemm_q4(const uint32_t* __restrict__ qs, const float* __restrict__ scales,
+k_gemm_q4(const uint32_t* __restrict__ qs, const ScaleT* __restrict__ scales,
           const float* __restrict__ x, float* y, const float* resid,
           int M, int N, int K) {
     constexpr int BM = 64;
@@ -1553,7 +1650,7 @@ k_gemm_q4(const uint32_t* __restrict__ qs, const float* __restrict__ scales,
         if (m_valid) {
             const size_t bi = (size_t)m_glob * nb + kb;
             const uint2 w2 = __ldg(&qs2[bi * 2 + half]);
-            const float sc = __ldg(&scales[bi]);
+            const float sc = scale_to_f32(__ldg(&scales[bi]));
             const int k_base = half * 16;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1625,8 +1722,9 @@ k_gemm_q4(const uint32_t* __restrict__ qs, const float* __restrict__ scales,
     }
 }
 
-cudaError_t gemm_q4_f32(const uint32_t* qs, const float* scales, const float* x, float* y,
-                        const float* resid, int M, int N, int K, cudaStream_t st) {
+template <typename ScaleT>
+static cudaError_t launch_gemm_q4_f32(const uint32_t* qs, const ScaleT* scales, const float* x, float* y,
+                                      const float* resid, int M, int N, int K, cudaStream_t st) {
     if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0 ||
         (reinterpret_cast<uintptr_t>(qs) & 7u) ||
         (reinterpret_cast<uintptr_t>(x) & 15u) ||
@@ -1635,42 +1733,54 @@ cudaError_t gemm_q4_f32(const uint32_t* qs, const float* scales, const float* x,
         return cudaErrorInvalidValue;
     if (N <= 32) {
         const dim3 grid((M + 63) / 64, (N + 31) / 32);
-        if (resid) k_gemm_q4<32, true><<<grid, 128, 0, st>>>(qs, scales, x, y, resid, M, N, K);
-        else       k_gemm_q4<32, false><<<grid, 128, 0, st>>>(qs, scales, x, y, nullptr, M, N, K);
+        if (resid) k_gemm_q4<32, true, ScaleT><<<grid, 128, 0, st>>>(qs, scales, x, y, resid, M, N, K);
+        else       k_gemm_q4<32, false, ScaleT><<<grid, 128, 0, st>>>(qs, scales, x, y, nullptr, M, N, K);
     } else {
         const dim3 grid((M + 127) / 128, (N + 63) / 64);
-        if (resid) k_gemm_q4_128x64<true><<<grid, 256, 0, st>>>(qs, scales, x, y, resid, M, N, K);
-        else       k_gemm_q4_128x64<false><<<grid, 256, 0, st>>>(qs, scales, x, y, nullptr, M, N, K);
+        if (resid) k_gemm_q4_128x64<true, ScaleT><<<grid, 256, 0, st>>>(qs, scales, x, y, resid, M, N, K);
+        else       k_gemm_q4_128x64<false, ScaleT><<<grid, 256, 0, st>>>(qs, scales, x, y, nullptr, M, N, K);
     }
     return cudaGetLastError();
 }
 
+cudaError_t gemm_q4_f32(const uint32_t* qs, const float* scales, const float* x, float* y,
+                        const float* resid, int M, int N, int K, cudaStream_t st) {
+    return launch_gemm_q4_f32<float>(qs, scales, x, y, resid, M, N, K, st);
+}
+cudaError_t gemm_q4_f32(const uint32_t* qs, const uint16_t* scales, const float* x, float* y,
+                        const float* resid, int M, int N, int K, cudaStream_t st) {
+    return launch_gemm_q4_f32<uint16_t>(qs, scales, x, y, resid, M, N, K, st);
+}
+
 void gemm_print_attrs() {
     struct E { const char* n; const void* f; int thr; } e[] = {
-        {"gemm_q4_128x64",     (const void*)k_gemm_q4_128x64<false>,  256},
-        {"gemm_q4_128x64_rs",  (const void*)k_gemm_q4_128x64<true>,   256},
-        {"gemm_q4_64x32",      (const void*)k_gemm_q4<32, false>,     128},
-        {"gemm_q4_64x32_rs",   (const void*)k_gemm_q4<32, true>,      128}};
+        {"gemm_q4_128x64_f32",    (const void*)k_gemm_q4_128x64<false, float>,    256},
+        {"gemm_q4_128x64_f16",    (const void*)k_gemm_q4_128x64<false, uint16_t>, 256},
+        {"gemm_q4_128x64_rs_f32", (const void*)k_gemm_q4_128x64<true, float>,     256},
+        {"gemm_q4_128x64_rs_f16", (const void*)k_gemm_q4_128x64<true, uint16_t>,  256},
+        {"gemm_q4_64x32_f32",     (const void*)k_gemm_q4<32, false, float>,       128},
+        {"gemm_q4_64x32_f16",     (const void*)k_gemm_q4<32, false, uint16_t>,    128}};
     for (auto& k : e) {
         cudaFuncAttributes a; cudaFuncGetAttributes(&a, k.f);
         int nblk = 0;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nblk, k.f, k.thr, 0);
-        printf("  [attrs] %-20s regs=%d static_smem=%zu B local(spill)=%zu B -> %d blk/SMM (%d warps)\n",
+        printf("  [attrs] %-22s regs=%d static_smem=%zu B local(spill)=%zu B -> %d blk/SMM (%d warps)\n",
                k.n, a.numRegs, (size_t)a.sharedSizeBytes, (size_t)a.localSizeBytes, nblk, nblk * (k.thr / 32));
     }
 }
 
-// ---- Batched embedding lookup (Q4_S / Q8_S) ----
-__global__ void k_embed_batched(int dtype, const void* qs, const float* __restrict__ scales,
+// ---- Batched embedding lookup (Q4_S / Q8_S / Q4_S_F16 / Q8_S_F16) ----
+template <typename ScaleT>
+__global__ void k_embed_batched(bool is_q8, const void* qs, const ScaleT* __restrict__ scales,
                                 const uint32_t* __restrict__ tokens, float* __restrict__ x, int H) {
     const int c = blockIdx.x;
     const int token = (int)tokens[c];
     const int nb = H >> 5;
     float* xc = x + (size_t)c * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float s = __ldg(&scales[(size_t)token * nb + (i >> 5)]);
+        const float s = scale_to_f32(__ldg(&scales[(size_t)token * nb + (i >> 5)]));
         float v;
-        if (dtype == 2) {
+        if (is_q8) {
             v = (float)static_cast<const int8_t*>(qs)[(size_t)token * H + i];
         } else {
             const uint32_t w = static_cast<const uint32_t*>(qs)[((size_t)token * nb + (i >> 5)) * 4 + ((i & 31) >> 3)];
@@ -1679,10 +1789,13 @@ __global__ void k_embed_batched(int dtype, const void* qs, const float* __restri
         xc[i] = v * s;
     }
 }
-cudaError_t embed_lookup_batched(int dtype, const void* qs, const float* scales,
+cudaError_t embed_lookup_batched(int dtype, const void* qs, const void* scales,
                                  const uint32_t* tokens, float* x, int C, int H, cudaStream_t st) {
-    if ((dtype != 1 && dtype != 2) || C <= 0 || (H & 31)) return cudaErrorInvalidValue;
-    k_embed_batched<<<C, 256, 0, st>>>(dtype, qs, scales, tokens, x, H);
+    if ((dtype < 1 || dtype > 4) || C <= 0 || (H & 31)) return cudaErrorInvalidValue;
+    const bool is_q8  = (dtype == 2 || dtype == 4);
+    const bool is_f16 = (dtype == 3 || dtype == 4);
+    if (is_f16) k_embed_batched<uint16_t><<<C, 256, 0, st>>>(is_q8, qs, static_cast<const uint16_t*>(scales), tokens, x, H);
+    else        k_embed_batched<float><<<C, 256, 0, st>>>(is_q8, qs, static_cast<const float*>(scales), tokens, x, H);
     return cudaGetLastError();
 }
 

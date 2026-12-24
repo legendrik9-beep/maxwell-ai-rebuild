@@ -13,6 +13,7 @@ Ziel-Hardware: NVIDIA Quadro K620 (`GM107`, Maxwell 1.0, `sm_50`, 2.048 MiB DDR3
    - Bytes `0..119` des `MxwHeader` bleiben **bit-identisch** zu v1.
    - Alle v1-Dateien (`version == 1`, `arch_id == MXW_ARCH_QWEN3`, Bytes `120..255 == 0`) bleiben ohne Re-Export ladbar.
    - `MXW_DTYPE_Q4_S` und `MXW_DTYPE_Q8_S` (Split-Stream SoA, 256B-aligned, vorzeichenbehafteter FP32-Scale) bleiben unverändert.
+   - **v2.2 Erweiterung (FP16-Scales, voll rückwärtskompatibel):** `MXW_DTYPE_Q4_S_F16 = 3` (`uint32 qs[4] + IEEE-754 FP16 scale`, `18 B / 32 Werte`, Sub-Streams je 256B-aligned) und `MXW_DTYPE_Q8_S_F16 = 4` (`int8 qs[32] + IEEE-754 FP16 scale`, `34 B / 32 Werte`). Auf `sm_50` bleiben Scales als `uint16_t` im VRAM und werden per Hardware-`cvt.f32.f16` beim Load in FP32 konvertiert (~104 MiB VRAM- & Bandbreiten-Ersparnis auf `LFM3-1.7B`, bitgenau verlustfrei für aus GGUF `Q4_0` stammende Scales).
 2. **Hybride Architektur-Unterstützung (`LiquidAI/LFM3-1.7B`):**
    - Pro Layer expliziter Operator-Typ (`full_attention`, `sliding_attention`, `conv`).
    - Sandwich-Norms (`operator_norm`, `post_operator_norm`, `ffn_norm`, `post_ffn_norm`).
