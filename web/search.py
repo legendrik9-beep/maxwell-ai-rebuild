@@ -14,11 +14,42 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-MAX_SEARCH_CHARS = 1600
-MAX_FETCH_CHARS = 2200
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
+MAX_SEARCH_CHARS = _env_int("MXW_MAX_SEARCH_CHARS", 1100)
+MAX_FETCH_CHARS = _env_int("MXW_MAX_FETCH_CHARS", 1300)
 MAX_FETCH_BYTES = 512 * 1024
 HTTP_TIMEOUT_S = 8.0
 MAX_REDIRECTS = 3
+
+_QUERY_STOPWORDS = frozenset(
+    {
+        # German
+        "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem", "einen", "eines",
+        "und", "oder", "aber", "doch", "weil", "dass", "wenn", "als", "wie", "was", "wer", "wo",
+        "wann", "warum", "wieso", "welche", "welcher", "welches", "ist", "sind", "war", "waren",
+        "wird", "werden", "wurde", "wurden", "kann", "können", "muss", "müssen", "soll", "sollen",
+        "hat", "haben", "hatte", "hatten", "nicht", "kein", "keine", "auch", "noch", "nur", "schon",
+        "sehr", "mehr", "zum", "zur", "von", "vom", "bei", "beim", "mit", "für", "auf", "aus",
+        "über", "unter", "nach", "vor", "bis", "durch", "gegen", "ohne", "um", "an", "am", "im",
+        "in", "zu", "so", "da", "es", "er", "sie", "wir", "ihr", "ich", "du", "sich", "man",
+        # English
+        "the", "and", "or", "but", "is", "are", "was", "were", "be", "been", "being", "in", "on",
+        "at", "of", "for", "with", "to", "from", "by", "as", "an", "it", "this", "that", "these",
+        "those", "what", "who", "where", "when", "why", "how", "which", "not", "no", "can", "could",
+        "do", "does", "did", "will", "would", "should", "may", "might", "has", "have", "had",
+        "about", "into", "than", "then", "them", "they", "their", "there", "here", "our", "your",
+    }
+)
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
@@ -84,6 +115,98 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _extract_query_terms(query: str) -> list[str]:
+    tokens = re.findall(r"[a-zäöüß0-9]{2,}", (query or "").lower())
+    seen: set[str] = set()
+    terms: list[str] = []
+    for tok in tokens:
+        if tok in _QUERY_STOPWORDS or tok in seen:
+            continue
+        seen.add(tok)
+        terms.append(tok)
+    return terms
+
+
+def _select_relevant_excerpt(text: str, query: str, limit: int) -> str:
+    """Select the most query-relevant lines/paragraphs up to `limit` chars in original order."""
+    if len(text) <= limit:
+        return text
+    terms = _extract_query_terms(query)
+    if not terms:
+        return _truncate(text, limit)
+
+    raw_blocks = re.split(r"\n{2,}", text) if "\n\n" in text else text.splitlines()
+    blocks = [b.strip() for b in raw_blocks if b.strip()]
+    if not blocks:
+        return _truncate(text, limit)
+
+    word_res = [(t, re.compile(rf"\b{re.escape(t)}\b")) for t in terms]
+    scored: list[tuple[float, int, int]] = []  # (score, overlap_count, idx)
+    max_overlap = 0
+
+    for idx, block in enumerate(blocks):
+        low = block.lower()
+        score = 0.0
+        overlap = 0
+        for term, word_re in word_res:
+            if word_re.search(low):
+                score += 3.0
+                overlap += 1
+            elif len(term) >= 4 and term in low:
+                score += 1.5
+                overlap += 1
+        if overlap > max_overlap:
+            max_overlap = overlap
+        if idx == 0:
+            score += 0.5
+        if 10 <= len(block) <= 100:
+            score += 0.25
+        scored.append((score, overlap, idx))
+
+    if max_overlap == 0:
+        return _truncate(text, limit)
+
+    scored.sort(key=lambda item: (item[0], item[2] == 0, -item[2]), reverse=True)
+
+    selected: list[int] = []
+    sep_reserve = 5  # len("\n...\n")
+    used = 0
+    for score, overlap, idx in scored:
+        if overlap == 0 and selected and idx != 0:
+            continue
+        block_len = len(blocks[idx])
+        extra = block_len + (sep_reserve if selected else 0)
+        if used + extra <= limit:
+            selected.append(idx)
+            used += extra
+        elif not selected:
+            # Single top-matching block exceeds limit: center window around first match.
+            low = blocks[idx].lower()
+            match_pos = -1
+            for term, _ in word_res:
+                p = low.find(term)
+                if p != -1 and (match_pos == -1 or p < match_pos):
+                    match_pos = p
+            if match_pos > limit // 3:
+                start = max(0, match_pos - limit // 3)
+                end = min(len(blocks[idx]), start + limit - 1)
+                snippet = blocks[idx][start:end].strip()
+                prefix = "… " if start > 0 else ""
+                suffix = " …" if end < len(blocks[idx]) else ""
+                return _truncate(prefix + snippet + suffix, limit)
+            return _truncate(blocks[idx], limit)
+
+    selected.sort()
+    parts: list[str] = []
+    prev_idx: int | None = None
+    for idx in selected:
+        if prev_idx is not None:
+            parts.append("\n" if idx == prev_idx + 1 else "\n...\n")
+        parts.append(blocks[idx])
+        prev_idx = idx
+    return _truncate("".join(parts), limit)
 
 
 def _strip_short_axis_runs(lines: list[str], max_len: int = 5, min_run: int = 4) -> list[str]:
@@ -479,8 +602,8 @@ def _blocked_page_result(url: str, title: str = "") -> dict[str, Any]:
     }
 
 
-async def fetch_page(url: str) -> dict[str, Any]:
-    """Fetch a public web page safely (SSRF-checked, <= 512 KiB download, <= 2200 chars text)."""
+async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
+    """Fetch a public web page safely (SSRF-checked, <= 512 KiB download, <= MAX_FETCH_CHARS chars text)."""
     current_url = await validate_public_url(url)
     final_url = current_url
     content_bytes = bytearray()
@@ -530,7 +653,8 @@ async def fetch_page(url: str) -> dict[str, Any]:
             return _blocked_page_result(final_url, title=title)
 
     header = f"Page: {title}\nURL: {final_url}\n\n" if title else f"URL: {final_url}\n\n"
-    capped_body = _truncate(extracted, max(200, MAX_FETCH_CHARS - len(header)))
+    body_budget = max(200, MAX_FETCH_CHARS - len(header))
+    capped_body = _select_relevant_excerpt(extracted, query, body_budget)
     full_text = _truncate(header + capped_body, MAX_FETCH_CHARS)
 
     return {

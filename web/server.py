@@ -36,10 +36,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-MAX_TOOL_ROUNDS = 5
+MAX_TOOL_ROUNDS = _env_int("MXW_MAX_TOOL_ROUNDS", 3)
 MAX_FETCH_PAGES = _env_int("MXW_MAX_FETCH_PAGES", 2)
-THINK_BUDGET_TOOL = _env_int("MXW_THINK_BUDGET_TOOL", 0)
-THINK_BUDGET_FINAL = _env_int("MXW_THINK_BUDGET_FINAL", 0)
+THINK_BUDGET_CHAT = _env_int("MXW_THINK_BUDGET_CHAT", 512)
+THINK_BUDGET_TOOL = _env_int("MXW_THINK_BUDGET_TOOL", 256)
+THINK_BUDGET_FINAL = _env_int("MXW_THINK_BUDGET_FINAL", 384)
 FETCH_LIMIT_MSG = (
     "Fetch limit reached (max 2 pages). Do NOT call fetch_page again; "
     "answer the user now with the search snippets and fetched pages already provided."
@@ -101,7 +102,7 @@ def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def _execute_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+async def _execute_tool(name: str, arguments: dict[str, Any], *, query_hint: str = "") -> dict[str, Any]:
     if name == "web_search":
         query = str(arguments.get("query", "")).strip()
         raw_max = arguments.get("max_results", 3)
@@ -122,7 +123,7 @@ async def _execute_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "fetch_page":
         url = str(arguments.get("url", "")).strip()
         try:
-            res = await fetch_page(url)
+            res = await fetch_page(url, query=query_hint)
             return {
                 "name": name,
                 "arguments": {"url": url},
@@ -276,19 +277,22 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             tool_round = 0
             successful_fetches = 0
             forced_synthesis = False
+            last_search_query = ""
 
             while True:
+                round_think = req.think and not forced_synthesis
                 round_think_budget = 0
-                if req.web_search and req.think:
-                    round_think_budget = (
-                        THINK_BUDGET_FINAL if (forced_synthesis or tool_round >= 1) else THINK_BUDGET_TOOL
-                    )
+                if round_think:
+                    if req.web_search:
+                        round_think_budget = THINK_BUDGET_FINAL if tool_round >= 1 else THINK_BUDGET_TOOL
+                    else:
+                        round_think_budget = THINK_BUDGET_CHAT
                 round_done: dict[str, Any] | None = None
                 round_has_think = False
                 async for ev in worker.stream_turn(
                     next_cmd,
                     next_payload,
-                    think=req.think,
+                    think=round_think,
                     max_tokens=req.max_tokens,
                     think_budget=round_think_budget,
                     temp=req.temp,
@@ -305,6 +309,8 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                         if not txt:
                             continue
                         if ch == "think":
+                            if not round_think:
+                                continue
                             if not round_has_think:
                                 round_has_think = True
                                 if thinking_parts:
@@ -382,7 +388,15 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                                     "text": FETCH_LIMIT_MSG,
                                 }
                             else:
-                                result = await _execute_tool(call_name, call_args)
+                                result = await _execute_tool(
+                                    call_name,
+                                    call_args,
+                                    query_hint=last_search_query or user_content,
+                                )
+                                if call_name == "web_search" and result["ok"]:
+                                    q = str(result["arguments"].get("query", "")).strip()
+                                    if q:
+                                        last_search_query = q
                                 if call_name == "fetch_page" and result["ok"]:
                                     successful_fetches += 1
                             for src in result["sources"]:

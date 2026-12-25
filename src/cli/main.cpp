@@ -1553,8 +1553,15 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     uint32_t visible_tokens = 0;
     bool think_forced = false;
     constexpr uint32_t kDefaultThinkSafetyLimit = 1024u;
-    const uint32_t effective_think_limit = (think_budget > 0) ? think_budget : kDefaultThinkSafetyLimit;
-    const size_t total_gen_limit = static_cast<size_t>(max_tokens) + static_cast<size_t>(effective_think_limit) + 2u;
+    constexpr uint32_t kNoThinkSafetyLimit = 128u;
+    const uint32_t effective_think_limit =
+        !think_enabled ? kNoThinkSafetyLimit
+                       : ((think_budget > 0) ? think_budget : kDefaultThinkSafetyLimit);
+    const std::vector<uint32_t> force_close_nl_tokens = tok.encode("\n");
+    const size_t total_gen_limit =
+        static_cast<size_t>(max_tokens) + static_cast<size_t>(effective_think_limit) +
+        force_close_nl_tokens.size() + 4u;
+    std::string tag_buf;
     std::vector<uint32_t> generated_ids;
     if (think_enabled) {
         const size_t reserve_n = static_cast<size_t>(max_tokens) +
@@ -1568,19 +1575,127 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                tok_id == endoftext_token_id;
     };
 
+    auto count_emitted_unit = [&](size_t len) {
+        if (len == 0) return;
+        if (in_think) {
+            ++think_tokens;
+        } else {
+            ++visible_tokens;
+        }
+    };
+
+    auto flush_tag_buf_raw = [&](bool count_tok) {
+        if (!tag_buf.empty()) {
+            emitter.set_channel(in_think ? "think" : "content");
+            emitter.push(tag_buf);
+            if (count_tok) count_emitted_unit(tag_buf.size());
+            tag_buf.clear();
+        }
+    };
+
+    auto emit_text_with_think_guard = [&](const std::string& piece) {
+        static constexpr const char* kThinkStart = "<think>";
+        static constexpr const char* kThinkEnd = "</think>";
+        static constexpr size_t kThinkStartLen = 7;
+        static constexpr size_t kThinkEndLen = 8;
+
+        tag_buf.append(piece);
+        bool counted = false;
+        while (!tag_buf.empty()) {
+            const size_t start_pos = tag_buf.find(kThinkStart);
+            const size_t end_pos = tag_buf.find(kThinkEnd);
+
+            size_t hit_pos = std::string::npos;
+            size_t hit_len = 0;
+            bool is_start = false;
+            if (start_pos != std::string::npos && (end_pos == std::string::npos || start_pos < end_pos)) {
+                hit_pos = start_pos;
+                hit_len = kThinkStartLen;
+                is_start = true;
+            } else if (end_pos != std::string::npos) {
+                hit_pos = end_pos;
+                hit_len = kThinkEndLen;
+                is_start = false;
+            }
+
+            if (hit_pos != std::string::npos) {
+                if (hit_pos > 0) {
+                    emitter.set_channel(in_think ? "think" : "content");
+                    emitter.push(tag_buf.substr(0, hit_pos));
+                    if (!counted) {
+                        count_emitted_unit(hit_pos);
+                        counted = true;
+                    }
+                }
+                tag_buf.erase(0, hit_pos + hit_len);
+                if (is_start) {
+                    if (!in_think) {
+                        emitter.flush_all();
+                        in_think = true;
+                        emitter.set_channel("think");
+                    }
+                } else {
+                    if (in_think) {
+                        emitter.flush_all();
+                        in_think = false;
+                        emitter.set_channel("content");
+                    }
+                }
+                continue;
+            }
+
+            // Hold back a trailing partial prefix of "<think>" or "</think>" so split tags are caught.
+            size_t hold = 0;
+            const size_t max_check = std::min(tag_buf.size(), kThinkEndLen - 1);
+            for (size_t k = max_check; k >= 1; --k) {
+                const bool match_start = (k < kThinkStartLen) &&
+                                         (tag_buf.compare(tag_buf.size() - k, k, kThinkStart, k) == 0);
+                const bool match_end = (tag_buf.compare(tag_buf.size() - k, k, kThinkEnd, k) == 0);
+                if (match_start || match_end) {
+                    hold = k;
+                    break;
+                }
+            }
+
+            const size_t emit_len = tag_buf.size() - hold;
+            if (emit_len > 0) {
+                emitter.set_channel(in_think ? "think" : "content");
+                emitter.push(tag_buf.substr(0, emit_len));
+                tag_buf.erase(0, emit_len);
+                if (!counted) {
+                    count_emitted_unit(emit_len);
+                    counted = true;
+                }
+            }
+            break;
+        }
+        // If the entire token was a partial prefix held in tag_buf, still account for the step.
+        if (!counted && !tag_buf.empty()) {
+            count_emitted_unit(1);
+        }
+    };
+
     auto process_json_token = [&](uint32_t tok_id) {
         if (think_enabled) {
             generated_ids.push_back(tok_id);
         }
 
-        if (!in_tool_call && think_enabled && !is_lfm3 && tok_id == sid.think_start) {
-            in_think = true;
-            emitter.set_channel("think");
-        } else if (in_think && tok_id == sid.think_end) {
-            emitter.flush_all();
-            in_think = false;
-            emitter.set_channel("content");
+        if (!in_tool_call && tok_id == sid.think_start) {
+            flush_tag_buf_raw(/*count_tok=*/false);
+            if (!in_think) {
+                emitter.flush_all();
+                in_think = true;
+                emitter.set_channel("think");
+            }
+        } else if (!in_tool_call && tok_id == sid.think_end) {
+            flush_tag_buf_raw(/*count_tok=*/false);
+            if (in_think) {
+                emitter.flush_all();
+                in_think = false;
+                emitter.set_channel("content");
+            }
         } else if (!in_think && sid.tool_call_start != mxw::kInvalidToken && tok_id == sid.tool_call_start) {
+            flush_tag_buf_raw(/*count_tok=*/false);
             emitter.set_channel("tool");
             in_tool_call = true;
             const std::string piece = tok.decode_token(tok_id);
@@ -1600,13 +1715,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 emitter.set_channel("content");
             }
         } else {
-            emitter.set_channel(in_think ? "think" : "content");
-            emitter.push(tok.decode_token(tok_id));
-            if (in_think) {
-                ++think_tokens;
-            } else {
-                ++visible_tokens;
-            }
+            emit_text_with_think_guard(tok.decode_token(tok_id));
         }
 
         ++st.generated_tokens;
@@ -1749,8 +1858,58 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 ++st.decode_steps;
             }
-            next_tok = sid.think_end;
+            if (state.current_pos >= base_opts.max_seq - 1) {
+                hit_ctx_limit = true;
+                break;
+            }
+            // Flush any buffered think-channel text before closing the think block.
+            flush_tag_buf_raw(/*count_tok=*/false);
+            emitter.flush_all();
+            in_think = false;
+            emitter.set_channel("content");
             think_forced = true;
+
+            if (think_enabled) {
+                generated_ids.push_back(sid.think_end);
+            }
+            const auto t0 = Clock::now();
+            if (!engine.forward_token(sid.think_end, state.current_pos, force_close_nl_tokens.empty(), &err)) {
+                emitter.flush_all();
+                emit_json_error("force think_end failed: " + err);
+                return;
+            }
+            state.token_history.push_back(sid.think_end);
+            ++state.current_pos;
+            ++st.decode_steps;
+            ++st.generated_tokens;
+
+            for (size_t i = 0; i < force_close_nl_tokens.size(); ++i) {
+                if (state.current_pos >= base_opts.max_seq - 1) {
+                    hit_ctx_limit = true;
+                    break;
+                }
+                const bool compute_logits = (i + 1 == force_close_nl_tokens.size());
+                if (!engine.forward_token(force_close_nl_tokens[i], state.current_pos, compute_logits, &err)) {
+                    emitter.flush_all();
+                    emit_json_error("force think_end newline failed: " + err);
+                    return;
+                }
+                if (think_enabled) {
+                    generated_ids.push_back(force_close_nl_tokens[i]);
+                }
+                state.token_history.push_back(force_close_nl_tokens[i]);
+                ++state.current_pos;
+                ++st.decode_steps;
+                ++st.generated_tokens;
+            }
+            const auto t1 = Clock::now();
+            st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            if (hit_ctx_limit) {
+                break;
+            }
+            has_pending = false;
+            next_tok = engine.sample_next_token(sampling);
         } else if (!has_pending) {
             next_tok = engine.sample_next_token(sampling);
         } else {
@@ -1796,6 +1955,11 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
         }
     }
 
+    if (!tag_buf.empty() && tag_buf != "<think>" && tag_buf != "</think>") {
+        emitter.set_channel(in_think ? "think" : "content");
+        emitter.push(tag_buf);
+    }
+    tag_buf.clear();
     emitter.flush_all();
 
     const bool aborted_in_think = (aborted && in_think && !completed_tool_call && !in_tool_call);
