@@ -2214,6 +2214,8 @@ static int run_v23_prefill_gemm_tests() {
             {"2048x128x7680+rs", 2048, 128, 7680, true,  true, true},
             {"2048x128x2048",    2048, 128, 2048, false, true, true},
             {"odd 777x67x128",    777,  67,  128, false, false, true},
+            {"smallN 2048x25",   2048,  25, 2048, true,  true, true},
+            {"smallN 777x8",      777,   8,  128, false, true, true},
         };
         printf("  --- Test 1: k_gemm_q4_128x64 (Zero-Shift + ALIGNED_MN) ---\n");
         for (const Case& c : cases) {
@@ -2306,6 +2308,8 @@ static int run_v23_prefill_gemm_tests() {
             {"7680x128x2048",  7680, 128, 2048, true},
             {"2048x128x2048",  2048, 128, 2048, true},
             {"odd 777x67x128",  777,  67,  128, false},
+            {"smallN 2048x25", 2048,  25, 2048, false},
+            {"smallN 777x8",    777,   8,  128, false},
         };
         printf("  --- Test 2: k_gemm_q4_gateup_swiglu_128x64 vs separate ---\n");
         for (const Case& c : cases) {
@@ -2424,6 +2428,8 @@ static int run_v23_prefill_gemm_tests() {
             {"LFM3 2048+512+512",  2048,  512,  512, 128, 2048, true},
             {"1.7B 2048+1024+1k",  2048, 1024, 1024, 128, 2048, true},
             {"odd 777+200+133",     777,  200,  133,  67,  128, false},
+            {"smallN 2048+512+512",2048,  512,  512,  25, 2048, false},
+            {"smallN 777+200+133",  777,  200,  133,   8,  128, false},
         };
         printf("  --- Test 3: k_gemm_q4_qkv_128x64 vs 3x separate ---\n");
         for (const Case& c : cases) {
