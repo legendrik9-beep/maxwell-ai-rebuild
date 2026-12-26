@@ -365,9 +365,12 @@ public:
                              : 0;
         if (num_swa_attn_ > 0) {
             if (swa_window_ <= 0) { set_err(err, "sliding_attention layer requires sliding_window > 0"); return false; }
-            const int min_ring = std::max(512, swa_window_ + std::max(1, prefill_chunk_) - 1);
             swa_ring_size_ = 512;
-            while (swa_ring_size_ < min_ring) swa_ring_size_ <<= 1;
+            while (swa_ring_size_ < swa_window_ + 4) swa_ring_size_ <<= 1;
+            if (prefill_chunk_ > 0 && swa_window_ + prefill_chunk_ - 1 > swa_ring_size_) {
+                const int max_c = swa_ring_size_ - swa_window_ + 1;
+                prefill_chunk_ = (max_c >= 64) ? ((max_c / 64) * 64) : (max_c > 1 ? max_c : 0);
+            }
         } else {
             swa_ring_size_ = 0;
         }
@@ -410,10 +413,11 @@ public:
             p_attn_v = A(C * nKV_ * D_ * sizeof(float));
             p_attn_o = A(C * nH_ * D_ * sizeof(float));
             p_mlp_g  = A(C * I_ * sizeof(float));
+            const size_t p_mlp_u = A(std::min<size_t>(C, (size_t)32) * I_ * sizeof(float));
             p_conv_bcx = (num_conv_ > 0) ? A(C * 3 * H_ * sizeof(float)) : 0;
             p_conv_y   = (num_conv_ > 0) ? A(C * H_ * sizeof(float)) : 0;
             p_slab_bytes = std::max({p_attn_q + p_attn_k + p_attn_v + p_attn_o,
-                                     2 * p_mlp_g,
+                                     p_mlp_g + p_mlp_u,
                                      p_conv_bcx + p_conv_y});
             prefill_act = (use_sandwich_ ? 3 : 2) * A(C * H_ * sizeof(float)) + p_slab_bytes +
                           (num_swa_attn_ > 0 ? 2 : 1) * A(C * D_ * sizeof(float)) +
@@ -598,9 +602,15 @@ public:
         }
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
+        snapshot_sample_counter_ = 0;
+        snapshot_last_seed_ = ~0ull;
+        sample_counter_ = 0;
+        last_seed_ = ~0ull;
         verify_pending_ = false;
         verify_B_ = 0;
         verify_pos_ = 0;
+        verify_base_counter_ = 0;
+        verify_was_stochastic_ = false;
 
         const size_t h_prefill_bytes = (prefill_chunk_ > 0) ? A((size_t)max_seq_ * sizeof(uint32_t)) : 0;
         const size_t h_pen_bytes = A((size_t)max_seq_ * sizeof(uint32_t));
@@ -689,13 +699,18 @@ public:
     }
 
     void reset_kv_cache() override {
-        if (loaded_ && conv_state_bytes_ > 0 && d_conv_state_) {
-            (void)cudaMemsetAsync(d_conv_state_, 0, conv_state_bytes_, stream_);
+        if (loaded_ && state_snapshot_bytes_ > 0 && d_state_region_) {
+            (void)cudaMemsetAsync(d_state_region_, 0, state_snapshot_bytes_, stream_);
         }
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
+        snapshot_sample_counter_ = 0;
+        snapshot_last_seed_ = ~0ull;
         verify_pending_ = false;
+        verify_base_counter_ = 0;
+        verify_was_stochastic_ = false;
         sample_counter_ = 0;
+        last_seed_ = ~0ull;
         history_len_ = 0;
         pen_unique_count_ = 0;
         pen_synced_count_ = 0;
@@ -704,25 +719,48 @@ public:
 
     bool save_state_snapshot() override {
         if (!loaded_) return false;
-        if (state_snapshot_bytes_ == 0) return true;  // Qwen3 no-op
+        if (verify_pending_) {
+            std::fprintf(stderr, "save_state_snapshot: cannot snapshot while verify batch is pending\n");
+            return false;
+        }
+        if (state_snapshot_bytes_ == 0) {
+            snapshot_history_len_ = history_len_;
+            snapshot_sample_counter_ = sample_counter_;
+            snapshot_last_seed_ = last_seed_;
+            snapshot_valid_ = true;
+            return true;  // Qwen3 no-op for device state
+        }
         if (cudaMemcpyAsync(d_state_snap_, d_state_region_, state_snapshot_bytes_,
                             cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
             return false;
         }
         snapshot_history_len_ = history_len_;
+        snapshot_sample_counter_ = sample_counter_;
+        snapshot_last_seed_ = last_seed_;
         snapshot_valid_ = true;
         return true;
     }
 
     bool restore_state_snapshot() override {
         if (!loaded_) return false;
-        if (state_snapshot_bytes_ == 0) return true;  // Qwen3 no-op
+        if (state_snapshot_bytes_ == 0) {
+            if (snapshot_valid_) {
+                history_len_ = snapshot_history_len_;
+                sample_counter_ = snapshot_sample_counter_;
+                last_seed_ = snapshot_last_seed_;
+                pen_dirty_ = true;
+            }
+            verify_pending_ = false;
+            return true;  // Qwen3 no-op for device state
+        }
         if (!snapshot_valid_) return false;
         if (cudaMemcpyAsync(d_state_region_, d_state_snap_, state_snapshot_bytes_,
                             cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
             return false;
         }
         history_len_ = snapshot_history_len_;
+        sample_counter_ = snapshot_sample_counter_;
+        last_seed_ = snapshot_last_seed_;
         pen_dirty_ = true;
         verify_pending_ = false;
         return true;
@@ -735,6 +773,7 @@ public:
     bool forward_token(uint32_t token, uint32_t pos, bool compute_logits, std::string* err) override {
         if (!loaded_) { set_err(err, "engine not loaded"); return false; }
         if (token >= (uint32_t)V_ || pos >= (uint32_t)max_seq_) { set_err(err, "token/pos out of range"); return false; }
+        verify_pending_ = false;
         namespace K = mxw_cuda;
         cudaStream_t st = stream_;
         const int len = (int)pos + 1;
@@ -884,10 +923,12 @@ public:
         for (size_t i = 0; i < count; ++i) {
             if (tokens[i] >= (uint32_t)V_) { set_err(err, "token out of range"); return false; }
         }
+        verify_pending_ = false;
         static constexpr int kPrefillMinChunk = 8;
         if (prefill_chunk_ < kPrefillMinChunk || count < (size_t)kPrefillMinChunk) {
             for (size_t i = 0; i < count; ++i)
                 if (!forward_token(tokens[i], start_pos + (uint32_t)i, /*compute_logits=*/i + 1 == count, err)) return false;
+            CK(cudaStreamSynchronize(stream_), "prefill fallback sync");
             return true;
         }
 
@@ -929,9 +970,16 @@ public:
                 CK(K::rope_table_batched((int)chunk_pos, C, d_inv_freq_local_, D_, d_pcs_local_, st, rotary_pairs_local_), "rope_batched_local");
             }
 
+            const bool fuse_sandwich = use_sandwich_ && (H_ <= 4096);
+            if (fuse_sandwich) {
+                CK(K::rmsnorm_batched(d_px_, layers_[0].in_norm, d_pxn_, C, H_, eps_, st), "layer0_in_norm");
+            }
+
             for (int l = 0; l < L_; ++l) {
                 const LayerW& w = layers_[l];
-                CK(K::rmsnorm_batched(d_px_, w.in_norm, d_pxn_, C, H_, eps_, st), "in_norm");
+                if (!fuse_sandwich) {
+                    CK(K::rmsnorm_batched(d_px_, w.in_norm, d_pxn_, C, H_, eps_, st), "in_norm");
+                }
 
                 if (w.layer_type == MXW_LAYER_CONV) {
                     CK(call_gemm_q4(w.conv_in_qs, w.conv_in_sc, w.conv_in_f16, d_pxn_, d_pbcx_, nullptr, 3 * H_, C, H_), "conv_in_proj");
@@ -939,7 +987,11 @@ public:
                     CK(K::short_conv1d_prefill(d_pbcx_, w.conv_w, w.conv_bias, cstate, d_pconvy_, C, H_, st), "short_conv1d_pre");
                     if (w.post_operator_norm) {
                         CK(call_gemm_q4(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_pconvy_, d_pop_, nullptr, H_, C, H_), "conv_out_proj");
-                        CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
+                        if (fuse_sandwich) {
+                            CK(K::sandwich_next_norm_batched(d_px_, d_pop_, w.post_operator_norm, w.post_norm, d_pxn_, C, H_, eps_, st), "post_op_next_norm");
+                        } else {
+                            CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
+                        }
                     } else {
                         CK(call_gemm_q4(w.conv_out_qs, w.conv_out_sc, w.conv_out_f16, d_pconvy_, d_px_, d_px_, H_, C, H_), "conv_out_proj");
                     }
@@ -998,14 +1050,20 @@ public:
                     }
                     if (w.post_operator_norm) {
                         CK(call_gemm_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_pattn_, d_pop_, nullptr, H_, C, nH_ * D_), "o_proj");
-                        CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
+                        if (fuse_sandwich) {
+                            CK(K::sandwich_next_norm_batched(d_px_, d_pop_, w.post_operator_norm, w.post_norm, d_pxn_, C, H_, eps_, st), "post_op_next_norm");
+                        } else {
+                            CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_operator_norm, C, H_, eps_, st), "post_op_norm");
+                        }
                     } else {
                         CK(call_gemm_q4(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_pattn_, d_px_, d_px_, H_, C, nH_ * D_), "o_proj");
                     }
                 }
 
                 // FFN (SwiGLU) + optional post_ffn_norm sandwich residual
-                CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
+                if (!fuse_sandwich) {
+                    CK(K::rmsnorm_batched(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "post_norm");
+                }
                 if (C > 32) {
                     if (w.sc_f16[W_GATE]) {
                         CK(K::gemm_q4_gateup_swiglu_f32(w.qs[W_GATE], static_cast<const uint16_t*>(w.sc[W_GATE]),
@@ -1023,7 +1081,12 @@ public:
                 }
                 if (w.post_ffn_norm) {
                     CK(call_gemm_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_pgate_, d_pop_, nullptr, H_, C, I_), "down_proj");
-                    CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_ffn_norm, C, H_, eps_, st), "post_ffn_norm");
+                    const float* next_norm = (l + 1 < L_) ? layers_[l + 1].in_norm : nullptr;
+                    if (fuse_sandwich && next_norm) {
+                        CK(K::sandwich_next_norm_batched(d_px_, d_pop_, w.post_ffn_norm, next_norm, d_pxn_, C, H_, eps_, st), "post_ffn_next_norm");
+                    } else {
+                        CK(K::rmsnorm_add_residual(d_px_, d_pop_, w.post_ffn_norm, C, H_, eps_, st), "post_ffn_norm");
+                    }
                 } else {
                     CK(call_gemm_q4(w.qs[W_DOWN], w.sc[W_DOWN], w.sc_f16[W_DOWN], d_pgate_, d_px_, d_px_, H_, C, I_), "down_proj");
                 }
@@ -1047,7 +1110,10 @@ public:
 
     uint32_t sample_next_token(const SamplingParams& p) override {
         if (!loaded_) return kInvalidToken;
-        if (!(p.repetition_penalty > 0.0f) || !std::isfinite(p.repetition_penalty) || !std::isfinite(p.presence_penalty))
+        if (!std::isfinite(p.temperature) || p.temperature < 0.0f ||
+            !std::isfinite(p.top_p) || p.top_p < 0.0f || p.top_p > 1.0f ||
+            !(p.repetition_penalty > 0.0f) || !std::isfinite(p.repetition_penalty) ||
+            !std::isfinite(p.presence_penalty))
             return kInvalidToken;
         namespace K = mxw_cuda;
         const bool penalties_active = (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f);
@@ -1122,17 +1188,20 @@ public:
         if (!tokens || !out_sampled) { set_err(err, "null tokens/out_sampled"); return false; }
         if (B < 2 || B > 4) { set_err(err, "verify B must be in {2, 3, 4}"); return false; }
         if (pos < 0 || pos + B > max_seq_) { set_err(err, "verify pos out of range"); return false; }
-        if (!(sp.repetition_penalty > 0.0f) || !std::isfinite(sp.repetition_penalty) || !std::isfinite(sp.presence_penalty)) {
-            set_err(err, "invalid sampling penalty"); return false;
+        if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f ||
+            !std::isfinite(sp.top_p) || sp.top_p < 0.0f || sp.top_p > 1.0f ||
+            !(sp.repetition_penalty > 0.0f) || !std::isfinite(sp.repetition_penalty) ||
+            !std::isfinite(sp.presence_penalty)) {
+            set_err(err, "invalid sampling parameters"); return false;
         }
         const bool penalties_active = (sp.presence_penalty != 0.0f || sp.repetition_penalty != 1.0f);
         const bool stochastic = (sp.temperature > 0.0f && sp.top_k != 1);
         const bool want_argmax = (!stochastic && !penalties_active);
 
         bool ok = false;
-        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, want_argmax, err);
-        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, want_argmax, err);
-        else ok = forward_verify_batch_impl<4>(tokens, pos, want_argmax, err);
+        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, want_argmax, /*mark_pending=*/true, err);
+        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, want_argmax, /*mark_pending=*/true, err);
+        else ok = forward_verify_batch_impl<4>(tokens, pos, want_argmax, /*mark_pending=*/true, err);
         if (!ok) return false;
 
         namespace K = mxw_cuda;
@@ -1214,15 +1283,20 @@ public:
             }
         }
 
+        verify_was_stochastic_ = stochastic;
         if (stochastic) {
             if (sp.seed != last_seed_) { last_seed_ = sp.seed; sample_counter_ = 0; }
+            verify_base_counter_ = sample_counter_;
             for (int b = 0; b < B; ++b) {
                 CK(K::sample_logits(d_vlogits_ + (size_t)b * (size_t)V_, V_, sp.temperature, (int)sp.top_k, sp.top_p,
                                     sp.seed, sample_counter_++, d_vsample_ + b, st), "verify sample_logits");
             }
-        } else if (penalties_active) {
-            for (int b = 0; b < B; ++b) {
-                CK(K::argmax_logits(d_vlogits_ + (size_t)b * (size_t)V_, V_, d_vsample_ + b, st), "verify argmax_logits");
+        } else {
+            verify_base_counter_ = sample_counter_;
+            if (penalties_active) {
+                for (int b = 0; b < B; ++b) {
+                    CK(K::argmax_logits(d_vlogits_ + (size_t)b * (size_t)V_, V_, d_vsample_ + b, st), "verify argmax_logits");
+                }
             }
         }
 
@@ -1249,6 +1323,7 @@ public:
         for (int i = 0; i < n_commit; ++i) {
             record_token(verify_tokens_[i], static_cast<uint32_t>(verify_pos_ + i));
         }
+        sample_counter_ = verify_base_counter_ + (verify_was_stochastic_ ? static_cast<uint64_t>(n_commit) : 0ull);
         verify_pending_ = false;
         return true;
     }
@@ -1261,11 +1336,12 @@ public:
         if (pos < 0 || pos + B > max_seq_) { set_err(err, "verify pos out of range"); return false; }
 
         bool ok = false;
-        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, false, err);
-        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, false, err);
-        else ok = forward_verify_batch_impl<4>(tokens, pos, false, err);
+        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, false, /*mark_pending=*/false, err);
+        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, false, /*mark_pending=*/false, err);
+        else ok = forward_verify_batch_impl<4>(tokens, pos, false, /*mark_pending=*/false, err);
         if (!ok) return false;
 
+        verify_pending_ = false;
         CK(cudaMemcpyAsync(host_logits_out, d_vlogits_, (size_t)B * (size_t)V_ * sizeof(float),
                            cudaMemcpyDeviceToHost, stream_), "D2H verify logits");
         CK(cudaStreamSynchronize(stream_), "verify logits sync");
@@ -1274,7 +1350,7 @@ public:
 
 private:
     template <int B>
-    bool forward_verify_batch_impl(const uint32_t* tokens, int pos, bool want_argmax, std::string* err) {
+    bool forward_verify_batch_impl(const uint32_t* tokens, int pos, bool want_argmax, bool mark_pending, std::string* err) {
         for (int b = 0; b < B; ++b) {
             if (tokens[b] >= (uint32_t)V_) { set_err(err, "verify token out of range"); return false; }
         }
@@ -1408,10 +1484,10 @@ private:
             CK(K::rmsnorm_batched(d_px_, final_norm_, d_pxn_, B, H_, eps_, st), "verify final_norm");
         }
         const uint16_t* hsc = static_cast<const uint16_t*>(head_sc_);
-        CK(K::lmhead_planar_s1_multi(head_qs_, hsc, d_pxn_, d_vlogits_, d_vcand_val_, d_vcand_idx_, V_, H_, B, st), "verify lmhead_s1");
         float* s2_bval = d_bval_ + K::kLmHeadPlanarCands;
         int*   s2_bidx = d_bidx_ + K::kLmHeadPlanarCands;
         int*   done_cnt = d_bidx_ + K::kLmHeadPlanarCands + K::kLmHeadStage2Blocks;
+        CK(K::lmhead_planar_s1_multi(head_qs_, hsc, d_pxn_, d_vlogits_, d_vcand_val_, d_vcand_idx_, V_, H_, B, st, done_cnt), "verify lmhead_s1");
         for (int b = 0; b < B; ++b) {
             CK(K::lmhead_planar_s2(head_qs_, hsc,
                                    d_pxn_ + (size_t)b * (size_t)H_,
@@ -1423,10 +1499,14 @@ private:
                                    V_, H_, st), "verify lmhead_s2");
         }
 
-        verify_B_ = B;
-        verify_pos_ = pos;
-        verify_pending_ = true;
-        for (int b = 0; b < B; ++b) verify_tokens_[b] = tokens[b];
+        if (mark_pending) {
+            verify_B_ = B;
+            verify_pos_ = pos;
+            verify_pending_ = true;
+            for (int b = 0; b < B; ++b) verify_tokens_[b] = tokens[b];
+        } else {
+            verify_pending_ = false;
+        }
         return true;
     }
 
@@ -1503,6 +1583,9 @@ private:
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
     int *d_vcand_idx_ = nullptr, *d_vsample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
+    uint64_t snapshot_sample_counter_ = 0, snapshot_last_seed_ = ~0ull;
+    uint64_t verify_base_counter_ = 0;
+    bool verify_was_stochastic_ = false;
 };
 
 }  // namespace

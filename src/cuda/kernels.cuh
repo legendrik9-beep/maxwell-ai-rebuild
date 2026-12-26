@@ -215,7 +215,7 @@ cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const uint16_t* gs, const
 // B == 2, 3, 4 dispatches k_lmhead_planar_s1_multi<B> (cand_val/cand_idx: [B, kLmHeadPlanarCands]).
 cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, const float* xn,
                                    float* logits, float* cand_val, int* cand_idx,
-                                   int M, int K, int B, cudaStream_t st = 0);
+                                   int M, int K, int B, cudaStream_t st = 0, int* done_cnt = nullptr);
 
 // Planar Q8_SP_F16 Stage-2 exact FP32 refinement for a single slot (2112 candidates + optional argmax):
 cudaError_t lmhead_planar_s2(const void* qs, const uint16_t* scales, const float* xn,
