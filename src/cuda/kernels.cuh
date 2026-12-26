@@ -177,6 +177,13 @@ cudaError_t attention_prefill_i8(const float* q, const int8_t* kc, const float* 
                                  const int8_t* vc, const float* vc_sc, float* out,
                                  int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
                                  int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
+// Split-K GQA-4:1 Verify Attention for SpecDec B=2..4 (D == 128, INT8 KV, 1x KV-cache read across all B tokens).
+// part_o: [B * nH * kAttnMaxSplits * D], part_m/part_l: [B * nH * kAttnMaxSplits]; attn_gate: raw dot [B, nH].
+cudaError_t attention_verify_i8(const float* q, const int8_t* kc, const float* kc_sc,
+                                const int8_t* vc, const float* vc_sc, float* out,
+                                float* part_o, float* part_m, float* part_l,
+                                int start_pos, int B, int max_seq, int nH, int nKV, cudaStream_t st,
+                                int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
 // Batched in-place SwiGLU: gate[i] = silu(gate[i]) * up[i] for i in 0..n_elems-1.
 cudaError_t swiglu_batched(float* gate, const float* up, int n_elems, cudaStream_t st);
 

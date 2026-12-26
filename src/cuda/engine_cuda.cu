@@ -402,7 +402,6 @@ public:
         const size_t act_n  = std::max<size_t>((size_t)I_, (num_conv_ > 0) ? (size_t)(3 * H_) : 0);
         const int    nblk   = (head_dt_ == MXW_DTYPE_Q8_SP_F16) ? mxw_cuda::lmhead_scratch_elems(V_)
                                                                 : mxw_cuda::lmhead_num_blocks(V_);
-        const size_t part_n = (size_t)nH_ * mxw_cuda::kAttnMaxSplits;
         size_t prefill_act = 0;
         size_t p_attn_q = 0, p_attn_k = 0, p_attn_v = 0, p_attn_o = 0, p_mlp_g = 0;
         size_t p_conv_bcx = 0, p_conv_y = 0, p_slab_bytes = 0;
@@ -429,6 +428,7 @@ public:
                             (prefill_chunk_ >= 4) &&
                             (!num_swa_attn_ || swa_ring_size_ >= swa_window_ + 4) &&
                             (H_ <= 4096) && ((size_t)4 * (size_t)H_ * sizeof(float) <= 32768u);
+        const size_t part_n = (size_t)(can_verify_batch_ ? 4 : 1) * (size_t)nH_ * mxw_cuda::kAttnMaxSplits;
         size_t verify_act = 0;
         if (can_verify_batch_) {
             const size_t v_conv_ring = (num_conv_ > 0)
@@ -1476,9 +1476,17 @@ private:
                                                     kc, kc_s, vc, vc_s,
                                                     pos, B, kv_cap, nH_, nKV_, eps_, st,
                                                     rot_pairs, ring_sz), "verify qknorm_kv_i8");
-                    CK(K::attention_prefill_i8(d_pq_, kc, kc_s, vc, vc_s, d_pattn_,
-                                               pos, B, kv_cap, nH_, nKV_, st,
-                                               swa_win, ring_sz, gate_out), "verify attn_i8");
+                    const int k_len_eff = (swa_win > 0) ? std::min(pos + B, swa_win + B - 1) : (pos + B);
+                    if (nH_ == nKV_ * 4 && k_len_eff >= 96) {
+                        CK(K::attention_verify_i8(d_pq_, kc, kc_s, vc, vc_s, d_pattn_,
+                                                  d_part_o_, d_part_m_, d_part_l_,
+                                                  pos, B, kv_cap, nH_, nKV_, st,
+                                                  swa_win, ring_sz, gate_out), "verify attn_splitk_i8");
+                    } else {
+                        CK(K::attention_prefill_i8(d_pq_, kc, kc_s, vc, vc_s, d_pattn_,
+                                                   pos, B, kv_cap, nH_, nKV_, st,
+                                                   swa_win, ring_sz, gate_out), "verify attn_i8");
+                    }
                 } else {
                     float* kc = is_swa ? (swa_kc_f32_ + w.kv_idx * swa_kv_layer) : (kc_f32_ + w.kv_idx * full_kv_layer);
                     float* vc = is_swa ? (swa_vc_f32_ + w.kv_idx * swa_kv_layer) : (vc_f32_ + w.kv_idx * full_kv_layer);
