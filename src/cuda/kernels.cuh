@@ -160,11 +160,11 @@ cudaError_t qknorm_rope_kv_batched_i8(float* q, const float* k, const float* v,
 // query c attends to [max(0, start_pos+c-sliding_window+1) .. start_pos+c]; supports ring buffer kv_ring_size > 0.
 cudaError_t attention_prefill(const float* q, const float* kc, const float* vc, float* out,
                               int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
-                              int sliding_window = 0, int kv_ring_size = 0);
+                              int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
 cudaError_t attention_prefill_i8(const float* q, const int8_t* kc, const float* kc_sc,
                                  const int8_t* vc, const float* vc_sc, float* out,
                                  int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
-                                 int sliding_window = 0, int kv_ring_size = 0);
+                                 int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
 // Batched in-place SwiGLU: gate[i] = silu(gate[i]) * up[i] for i in 0..n_elems-1.
 cudaError_t swiglu_batched(float* gate, const float* up, int n_elems, cudaStream_t st);
 
