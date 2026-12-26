@@ -1862,6 +1862,8 @@ __device__ __forceinline__ bool cand_better(float va, int ia, float vb, int ib) 
 }
 static constexpr int kSampleBlocks = 24;
 static constexpr int kSampleTopK   = 64;
+// Single-stream sampler scratch shared between k_sample and k_sample_fallback
+// (serialized on one CUDA stream; intentionally static to avoid extra pointer args / spill).
 __device__ float d_sample_m[kSampleBlocks];
 __device__ float d_sample_z[kSampleBlocks];
 __device__ float d_sample_val[kSampleBlocks][kSampleTopK];
@@ -2399,20 +2401,16 @@ cudaError_t sample_logits(const float* logits, int V, float temperature, int top
 }
 
 // Stage-2-only GPU candidate sampler (1 block x 256 threads per slot, gridDim.x = B, 0 B spill).
-// Samples directly over exact Stage-2 refined (cand_val, cand_idx) without scanning the 128k logit vector.
+// Samples directly over exact Stage-2 refined (cand_val, cand_idx) for 1 <= top_k <= 64.
 __global__ void __launch_bounds__(256, 4)
 k_sample_candidates(const float* __restrict__ cand_val, const int* __restrict__ cand_idx,
                     int n_cands, int cand_stride, int V, float inv_t, int top_k, float top_p,
                     uint64_t seed, uint64_t base_counter, int* __restrict__ out) {
     __shared__ float w_val[8][kSampleTopK];
     __shared__ int   w_idx[8][kSampleTopK];
-    __shared__ float w_m[8];
-    __shared__ float w_z[8];
     __shared__ float g_val[kSampleTopK];
     __shared__ int   g_idx[kSampleTopK];
     __shared__ float g_cdf[kSampleTopK];
-    __shared__ float s_gm;
-    __shared__ int   s_done;
 
     const int b_slot = blockIdx.x;
     const float* __restrict__ cv = cand_val + (size_t)b_slot * cand_stride;
@@ -2423,8 +2421,6 @@ k_sample_candidates(const float* __restrict__ cand_val, const int* __restrict__ 
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    float m_t = -INFINITY;
-    float z_t = 0.0f;
     float tv0 = -INFINITY, tv1 = -INFINITY;
     int   ti0 = 0x7fffffff, ti1 = 0x7fffffff;
     float kth_v = -INFINITY;
@@ -2441,23 +2437,12 @@ k_sample_candidates(const float* __restrict__ cand_val, const int* __restrict__ 
                 if (isfinite(v)) {
                     l = v;
                     idx = r;
-                    online_softmax_add(l, inv_t, m_t, z_t);
                 }
             }
         }
         warp_top64_try_lane_val(l, idx, tv0, ti0, tv1, ti1, kth_v, kth_i, lane);
     }
 
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float om = __shfl_xor_sync(0xffffffffu, m_t, o);
-        const float oz = __shfl_xor_sync(0xffffffffu, z_t, o);
-        online_softmax_merge(om, oz, inv_t, m_t, z_t);
-    }
-    if (lane == 0) {
-        w_m[warp] = m_t;
-        w_z[warp] = z_t;
-    }
     w_val[warp][lane]      = tv0;
     w_idx[warp][lane]      = ti0;
     w_val[warp][lane + 32] = tv1;
@@ -2465,15 +2450,6 @@ k_sample_candidates(const float* __restrict__ cand_val, const int* __restrict__ 
     __syncthreads();
 
     if (warp == 0) {
-        float gm = (lane < 8) ? w_m[lane] : -INFINITY;
-        float gz = (lane < 8) ? w_z[lane] : 0.0f;
-#pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            const float om = __shfl_xor_sync(0xffffffffu, gm, o);
-            const float oz = __shfl_xor_sync(0xffffffffu, gz, o);
-            online_softmax_merge(om, oz, inv_t, gm, gz);
-        }
-
         int ptr = 0;
         for (int k = 0; k < kSampleTopK; ++k) {
             float bv = (lane < 8 && ptr < kSampleTopK) ? w_val[lane][ptr] : -INFINITY;
@@ -2495,14 +2471,14 @@ k_sample_candidates(const float* __restrict__ cand_val, const int* __restrict__ 
         }
 
         if (lane == 0) {
-            s_gm = gm;
-            if (!isfinite(gm)) {
+            const float gm = g_val[0];
+            if (!isfinite(gm) || g_idx[0] < 0 || g_idx[0] >= V) {
                 out[b_slot] = 0;
-                s_done = 1;
             } else {
+                const int k_cap = (top_k < kSampleTopK) ? top_k : kSampleTopK;
                 int n_valid = 0;
                 float acc = 0.0f;
-                for (int k = 0; k < kSampleTopK; ++k) {
+                for (int k = 0; k < k_cap; ++k) {
                     if (g_idx[k] < 0 || g_idx[k] >= V || !isfinite(g_val[k])) break;
                     acc += expf((g_val[k] - gm) * inv_t);
                     g_cdf[k] = acc;
@@ -2510,158 +2486,36 @@ k_sample_candidates(const float* __restrict__ cand_val, const int* __restrict__ 
                 }
                 if (n_valid == 0) {
                     out[b_slot] = 0;
-                    s_done = 1;
                 } else if (top_p <= 0.0f || top_k == 1 || n_valid == 1) {
                     out[b_slot] = g_idx[0];
-                    s_done = 1;
                 } else {
-                    const bool topk_covered = (top_k > 0 && top_k <= kSampleTopK);
-                    const bool all_covered  = (top_k == 0 && n_valid >= n_cands);
-                    const bool topp_covered = (top_k == 0 && top_p < 1.0f && acc >= top_p * gz);
-                    if (topk_covered || all_covered || topp_covered) {
-                        const int k_eff = topk_covered ? min(top_k, n_valid) : n_valid;
-                        const float z_ref = topk_covered ? g_cdf[k_eff - 1]
-                                                         : (all_covered ? g_cdf[n_valid - 1] : gz);
-                        int m = k_eff;
-                        if (top_p < 1.0f && z_ref > 0.0f) {
-                            const float target = top_p * z_ref;
-                            int l = 0, r = k_eff - 1;
-                            while (l < r) {
-                                const int mid = (l + r) >> 1;
-                                if (g_cdf[mid] >= target) r = mid;
-                                else l = mid + 1;
-                            }
-                            m = l + 1;
-                        }
-                        const float z_draw = g_cdf[m - 1];
-                        const float u01 = (float)(splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) *
-                                          (1.0f / 16777216.0f);
-                        const float u = u01 * z_draw;
-                        int l = 0, r = m - 1;
+                    const int k_eff = n_valid;
+                    const float z_ref = g_cdf[k_eff - 1];
+                    int m = k_eff;
+                    if (top_p < 1.0f && z_ref > 0.0f) {
+                        const float target = top_p * z_ref;
+                        int l = 0, r = k_eff - 1;
                         while (l < r) {
                             const int mid = (l + r) >> 1;
-                            if (g_cdf[mid] > u) r = mid;
+                            if (g_cdf[mid] >= target) r = mid;
                             else l = mid + 1;
                         }
-                        out[b_slot] = g_idx[l];
-                        s_done = 1;
-                    } else {
-                        s_done = 0;
+                        m = l + 1;
                     }
+                    const float z_draw = g_cdf[m - 1];
+                    const float u01 = (float)(splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) *
+                                      (1.0f / 16777216.0f);
+                    const float u = u01 * z_draw;
+                    int l = 0, r = m - 1;
+                    while (l < r) {
+                        const int mid = (l + r) >> 1;
+                        if (g_cdf[mid] > u) r = mid;
+                        else l = mid + 1;
+                    }
+                    out[b_slot] = g_idx[l];
                 }
             }
         }
-    }
-    __syncthreads();
-    if (s_done) return;
-
-    // Rare in-block fallback for top_k > 64, top_p == 1.0, or flat nucleus > 64.
-    // Reuses w_val (512 floats) as scan[256] + scratch (0 extra smem).
-    float* scan = &w_val[0][0];
-    float* sm   = &w_m[0];
-    const float mx = s_gm;
-
-    float mn = INFINITY;
-    for (int c = tid; c < n_cands; c += 256) {
-        const int r = ci[c];
-        if (r >= 0 && r < V) {
-            const float l = cv[c];
-            if (isfinite(l)) mn = fminf(mn, l);
-        }
-    }
-    mn = block_red_256(mn, 2, sm);
-    if (!isfinite(mn)) mn = mx;
-
-    float thr = mn;
-    if (top_k > 0 && top_k < n_cands) {
-        float lo = mn, hi = mx;
-        for (int it = 0; it < 40; ++it) {
-            const float mid = 0.5f * (lo + hi);
-            float cnt = 0.f;
-            for (int c = tid; c < n_cands; c += 256) {
-                const int r = ci[c];
-                if (r >= 0 && r < V) {
-                    const float l = cv[c];
-                    if (isfinite(l) && l >= mid) cnt += 1.f;
-                }
-            }
-            cnt = block_red_256(cnt, 0, sm);
-            if (cnt >= (float)top_k) lo = mid; else hi = mid;
-        }
-        thr = lo;
-    }
-
-    if (top_p < 1.0f) {
-        float z = 0.f;
-        for (int c = tid; c < n_cands; c += 256) {
-            const int r = ci[c];
-            if (r >= 0 && r < V) {
-                const float l = cv[c];
-                if (isfinite(l) && l >= thr) z += expf((l - mx) * inv_t);
-            }
-        }
-        z = block_red_256(z, 0, sm);
-        const float target = top_p * z;
-        float lo = thr, hi = mx;
-        for (int it = 0; it < 40; ++it) {
-            const float mid = 0.5f * (lo + hi);
-            float s = 0.f;
-            for (int c = tid; c < n_cands; c += 256) {
-                const int r = ci[c];
-                if (r >= 0 && r < V) {
-                    const float l = cv[c];
-                    if (isfinite(l) && l >= mid) s += expf((l - mx) * inv_t);
-                }
-            }
-            s = block_red_256(s, 0, sm);
-            if (s >= target) lo = mid; else hi = mid;
-        }
-        if (lo > thr) thr = lo;
-    }
-
-    const int chunk = (n_cands + 255) / 256;
-    const int b0 = tid * chunk, e0 = min(n_cands, b0 + chunk);
-    float part = 0.f;
-    for (int c = b0; c < e0; ++c) {
-        const int r = ci[c];
-        if (r >= 0 && r < V) {
-            const float l = cv[c];
-            if (isfinite(l) && l >= thr) part += expf((l - mx) * inv_t);
-        }
-    }
-    scan[tid] = part;
-    __syncthreads();
-    for (int off = 1; off < 256; off <<= 1) {
-        const float add = (tid >= off) ? scan[tid - off] : 0.f;
-        __syncthreads();
-        scan[tid] += add;
-        __syncthreads();
-    }
-    const float total = scan[255];
-    const float u = (float)(splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) *
-                    (1.0f / 16777216.0f) * total;
-    if (tid == 0) s_done = -1;
-    __syncthreads();
-    const float incl = scan[tid], excl = (tid > 0) ? scan[tid - 1] : 0.f;
-    if (part > 0.f && u >= excl && u < incl) {
-        float cum = excl;
-        int pick = -1;
-        for (int c = b0; c < e0; ++c) {
-            const int r = ci[c];
-            if (r >= 0 && r < V) {
-                const float l = cv[c];
-                if (isfinite(l) && l >= thr) {
-                    cum += expf((l - mx) * inv_t);
-                    pick = r;
-                    if (cum > u) break;
-                }
-            }
-        }
-        s_done = pick;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        out[b_slot] = (s_done >= 0 && s_done < V) ? s_done : g_idx[0];
     }
 }
 
@@ -2670,7 +2524,7 @@ cudaError_t sample_candidates(const float* cand_val, const int* cand_idx, int n_
                               uint64_t seed, uint64_t base_counter, int* out, cudaStream_t st) {
     if (!cand_val || !cand_idx || !out || n_cands <= 0 || cand_stride < n_cands ||
         V <= 0 || B <= 0 || B > 4 || !std::isfinite(temperature) || temperature <= 0.f ||
-        !std::isfinite(top_p) || top_p < 0.f || top_p > 1.f || top_k < 0)
+        !std::isfinite(top_p) || top_p < 0.f || top_p > 1.f || top_k <= 0 || top_k > kSampleTopK)
         return cudaErrorInvalidValue;
     const float inv_t = 1.0f / temperature;
     k_sample_candidates<<<B, 256, 0, st>>>(
@@ -5246,7 +5100,11 @@ static cudaError_t launch_gateup_swiglu_q4_multi(const uint32_t* gq, const Scale
                                                  const uint32_t* uq, const ScaleT* us,
                                                  const float* x, float* out,
                                                  int M, int K, int B, cudaStream_t st) {
-    if (M <= 0 || K <= 0 || (K & 31) != 0 || B < 2 || B > 4 || (reinterpret_cast<uintptr_t>(x) & 15u))
+    if (!gq || !gs || !uq || !us || !x || !out ||
+        M <= 0 || K <= 0 || (K & 31) != 0 || B < 2 || B > 4 ||
+        (reinterpret_cast<uintptr_t>(gq) & 15u) ||
+        (reinterpret_cast<uintptr_t>(uq) & 15u) ||
+        (reinterpret_cast<uintptr_t>(x) & 15u))
         return cudaErrorInvalidValue;
     if ((size_t)B * (size_t)K * sizeof(float) > 32768u)
         return cudaErrorInvalidValue;
@@ -5416,10 +5274,14 @@ static cudaError_t launch_qkv_fused_q4_multi(const uint32_t* const qs[3], const 
                                              const float* x, float* y_q, float* y_k, float* y_v,
                                              int Mq, int Mk, int K, int B, cudaStream_t st,
                                              const float* gate_proj, float* gate_out, int n_gate) {
-    if (!qs || !sc || !x || !y_q || !y_k || !y_v ||
+    if (!qs || !sc || !qs[0] || !qs[1] || !qs[2] || !sc[0] || !sc[1] || !sc[2] ||
+        !x || !y_q || !y_k || !y_v ||
         Mq <= 0 || Mk <= 0 || (Mq & 3) != 0 || (Mk & 3) != 0 ||
         K <= 0 || (K & 31) != 0 || B < 2 || B > 4 ||
         (size_t)B * (size_t)K * sizeof(float) > 32768u ||
+        (reinterpret_cast<uintptr_t>(qs[0]) & 15u) ||
+        (reinterpret_cast<uintptr_t>(qs[1]) & 15u) ||
+        (reinterpret_cast<uintptr_t>(qs[2]) & 15u) ||
         (reinterpret_cast<uintptr_t>(x) & 15u))
         return cudaErrorInvalidValue;
     const bool has_gate = (gate_proj != nullptr || gate_out != nullptr || n_gate != 0);
@@ -5529,8 +5391,7 @@ __global__ void __launch_bounds__(GEMV_THREADS, MIN_BLK)
 k_lmhead_planar_s1_multi(const uint4* __restrict__ hi_qs, const uint16_t* __restrict__ scales,
                          const float* __restrict__ xn, float* __restrict__ logits,
                          float* __restrict__ cand_val, int* __restrict__ cand_idx,
-                         int* __restrict__ done_cnt, int M, int K, int cand_stride,
-                         int draft0, int draft1, int draft2) {
+                         int* __restrict__ done_cnt, int M, int K) {
     extern __shared__ float4 smem_f4[];
 
     if (blockIdx.x == 0 && threadIdx.x < 4 && done_cnt != nullptr) {
@@ -5643,10 +5504,6 @@ k_lmhead_planar_s1_multi(const uint4* __restrict__ hi_qs, const uint16_t* __rest
                         if constexpr (WRITE_COARSE) {
                             if (lane == 0) logits[(size_t)v * M + row] = acc[r][v];
                         }
-                        const int dtok = (v == 0) ? draft0 : ((v == 1) ? draft1 : ((v == 2) ? draft2 : -1));
-                        if (lane == 0 && row == dtok) {
-                            cand_val[(size_t)v * cand_stride + kLmHeadPlanarCands] = acc[r][v];
-                        }
                         const float val   = __shfl_sync(0xffffffffu, acc[r][v], 0);
                         const float kth_v = __shfl_sync(0xffffffffu, top_v[v], kLmHeadPlanarTopM - 1);
                         const int   kth_i = __shfl_sync(0xffffffffu, top_i[v], kLmHeadPlanarTopM - 1);
@@ -5668,7 +5525,7 @@ k_lmhead_planar_s1_multi(const uint4* __restrict__ hi_qs, const uint16_t* __rest
     // Unrolled so top_v[v]/top_i[v] stay in registers (never #pragma unroll 1).
 #pragma unroll
     for (int v = 0; v < B; ++v) {
-        const size_t out_off = (size_t)v * cand_stride + (size_t)blockIdx.x * kLmHeadPlanarTopM;
+        const size_t out_off = (size_t)v * kLmHeadPlanarCands + (size_t)blockIdx.x * kLmHeadPlanarTopM;
         merge_block_top16(top_v[v], top_i[v], w_val, w_idx, cand_val + out_off, cand_idx + out_off, warp, lane);
     }
 }
@@ -5681,10 +5538,9 @@ static size_t lmhead_s1_multi_dyn_smem(int B, int K) {
 cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, const float* xn,
                                    float* logits, float* cand_val, int* cand_idx,
                                    int M, int K, int B, cudaStream_t st, int* done_cnt,
-                                   bool write_coarse, int cand_stride,
-                                   int draft0, int draft1, int draft2) {
+                                   bool write_coarse) {
     if (!hi_qs || !scales || !xn || (write_coarse && !logits) || !cand_val || !cand_idx ||
-        M <= 0 || K <= 0 || cand_stride < kLmHeadPlanarCands ||
+        M <= 0 || K <= 0 ||
         (reinterpret_cast<uintptr_t>(hi_qs) & 15u) || (reinterpret_cast<uintptr_t>(xn) & 15u))
         return cudaErrorInvalidValue;
     if (B == 1) {
@@ -5701,23 +5557,23 @@ cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, co
     if (write_coarse) {
         if (B == 2)
             k_lmhead_planar_s1_multi<2, 2, 4, true><<<kLmHeadPlanarBlocks, GEMV_THREADS, dyn_smem, st>>>(
-                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K, cand_stride, draft0, draft1, draft2);
+                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K);
         else if (B == 3)
             k_lmhead_planar_s1_multi<4, 3, 2, true><<<kLmHeadPlanarBlocks, GEMV_THREADS, dyn_smem, st>>>(
-                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K, cand_stride, draft0, draft1, draft2);
+                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K);
         else
             k_lmhead_planar_s1_multi<4, 4, 2, true><<<kLmHeadPlanarBlocks, GEMV_THREADS, dyn_smem, st>>>(
-                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K, cand_stride, draft0, draft1, draft2);
+                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K);
     } else {
         if (B == 2)
             k_lmhead_planar_s1_multi<2, 2, 4, false><<<kLmHeadPlanarBlocks, GEMV_THREADS, dyn_smem, st>>>(
-                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K, cand_stride, draft0, draft1, draft2);
+                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K);
         else if (B == 3)
             k_lmhead_planar_s1_multi<4, 3, 2, false><<<kLmHeadPlanarBlocks, GEMV_THREADS, dyn_smem, st>>>(
-                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K, cand_stride, draft0, draft1, draft2);
+                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K);
         else
             k_lmhead_planar_s1_multi<4, 4, 2, false><<<kLmHeadPlanarBlocks, GEMV_THREADS, dyn_smem, st>>>(
-                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K, cand_stride, draft0, draft1, draft2);
+                hq4, scales, xn, logits, cand_val, cand_idx, done_cnt, M, K);
     }
     return cudaGetLastError();
 }
@@ -5743,28 +5599,26 @@ cudaError_t lmhead_planar_s2(const void* qs, const uint16_t* scales, const float
 }
 
 // Batched Stage 2 (Fine Refinement) across all B slots in 1 launch (gridDim.y = B).
-// Refines 2112 Stage-1 candidates + optional injected draft token (if not already in Top-2112),
-// writes exact refined logits in-place to cand_val[b*cand_stride + c] and optionally to logits[b*M + row].
+// Refines 2112 Stage-1 candidates, writes exact refined logits in-place to
+// cand_val[b*kLmHeadPlanarCands + c] and optionally to logits[b*M + row].
 __global__ void __launch_bounds__(GEMV_THREADS, 4)
 k_lmhead_planar_s2_multi(const uint4* __restrict__ lo_qs, const uint16_t* __restrict__ scales,
                          const float* __restrict__ xn,
-                         float* __restrict__ cand_val, int* __restrict__ cand_idx,
+                         float* __restrict__ cand_val, const int* __restrict__ cand_idx,
                          float* __restrict__ logits,
                          float* __restrict__ s2_bval, int* __restrict__ s2_bidx,
                          int* __restrict__ done_cnt, int* __restrict__ out_argmax,
-                         int M, int K, int cand_stride,
-                         int draft0, int draft1, int draft2) {
+                         int M, int K) {
     extern __shared__ float4 smem_f4[];
     __shared__ float smem_sumx[128];
     __shared__ float w_best_v[GEMV_WARPS];
     __shared__ int   w_best_i[GEMV_WARPS];
-    __shared__ int   s_draft_found;
     __shared__ bool  is_last_blk;
 
     const int b_slot = blockIdx.y;
     const float* __restrict__ xn_b = xn + (size_t)b_slot * K;
-    float* __restrict__ cv_b = cand_val + (size_t)b_slot * cand_stride;
-    int*   __restrict__ ci_b = cand_idx + (size_t)b_slot * cand_stride;
+    float* __restrict__ cv_b = cand_val + (size_t)b_slot * kLmHeadPlanarCands;
+    const int* __restrict__ ci_b = cand_idx + (size_t)b_slot * kLmHeadPlanarCands;
     float* __restrict__ log_b = logits ? (logits + (size_t)b_slot * M) : nullptr;
     float* __restrict__ bv_b = s2_bval + (size_t)b_slot * kLmHeadStage2Blocks;
     int*   __restrict__ bi_b = s2_bidx + (size_t)b_slot * kLmHeadStage2Blocks;
@@ -5827,47 +5681,6 @@ k_lmhead_planar_s2_multi(const uint4* __restrict__ lo_qs, const uint16_t* __rest
         }
     }
 
-    // Draft-token injection on block 0: ensure draft_tok for slot b_slot gets exact Q8 refinement
-    // without introducing duplicates into cand_idx[0..kLmHeadPlanarCands].
-    if (blockIdx.x == 0 && cand_stride > kLmHeadPlanarCands) {
-        const int draft_tok = (b_slot == 0) ? draft0 : ((b_slot == 1) ? draft1 : ((b_slot == 2) ? draft2 : -1));
-        if (draft_tok >= 0 && draft_tok < M) {
-            if (threadIdx.x == 0) s_draft_found = 0;
-            __syncthreads();
-            for (int i = threadIdx.x; i < kLmHeadPlanarCands; i += GEMV_THREADS) {
-                if (ci_b[i] == draft_tok) s_draft_found = 1;
-            }
-            __syncthreads();
-            if (s_draft_found == 0) {
-                if (warp == 0) {
-                    const uint4* __restrict__ qrd = lo_qs + (size_t)draft_tok * nb;
-                    const uint16_t* __restrict__ srd = scales + (size_t)draft_tok * nb;
-                    float accd = 0.f;
-#pragma unroll 1
-                    for (int b = lane; b < nb; b += 32) {
-                        const uint4 qd = __ldg(&qrd[b]);
-                        const uint16_t sd = __ldg(&srd[b]);
-                        const float dd = smem_sumx[b] + block_dot_q4(qd, smem_f4 + (b << 3), sw);
-                        accd = fmaf(scale_to_f32(sd), dd, accd);
-                    }
-#pragma unroll
-                    for (int o = 16; o > 0; o >>= 1) accd += __shfl_down_sync(0xffffffffu, accd, o);
-                    if (lane == 0) {
-                        const float exd = cv_b[kLmHeadPlanarCands] + accd;
-                        cv_b[kLmHeadPlanarCands] = exd;
-                        ci_b[kLmHeadPlanarCands] = draft_tok;
-                        if (log_b) log_b[draft_tok] = exd;
-                        if (exd > best_v || (exd == best_v && draft_tok < best_i)) { best_v = exd; best_i = draft_tok; }
-                    }
-                }
-            } else if (threadIdx.x == 0) {
-                ci_b[kLmHeadPlanarCands] = -1;
-            }
-        } else if (threadIdx.x == 0) {
-            ci_b[kLmHeadPlanarCands] = -1;
-        }
-    }
-
     if (lane == 0) {
         w_best_v[warp] = best_v;
         w_best_i[warp] = best_i;
@@ -5908,15 +5721,15 @@ k_lmhead_planar_s2_multi(const uint4* __restrict__ lo_qs, const uint16_t* __rest
 }
 
 cudaError_t lmhead_planar_s2_multi(const void* qs, const uint16_t* scales, const float* xn,
-                                   float* cand_val, int* cand_idx,
+                                   float* cand_val, const int* cand_idx,
                                    float* logits, float* s2_bval, int* s2_bidx,
                                    int* done_cnt, int* out_argmax,
-                                   int M, int K, int B, int cand_stride,
-                                   int draft0, int draft1, int draft2,
+                                   int M, int K, int B,
                                    cudaStream_t st) {
     const size_t smem = gemv_smem_bytes(K);
+    if (out_argmax && !done_cnt) return cudaErrorInvalidValue;
     if (!qs || !scales || !xn || !cand_val || !cand_idx || !s2_bval || !s2_bidx ||
-        M <= 0 || B < 2 || B > 4 || cand_stride < kLmHeadPlanarCands ||
+        M <= 0 || B < 2 || B > 4 ||
         (K & 127) != 0 || K > 4096 || smem > 48u * 1024u ||
         (reinterpret_cast<uintptr_t>(qs) & 15u) || (reinterpret_cast<uintptr_t>(xn) & 15u)) {
         return cudaErrorInvalidValue;
@@ -5927,7 +5740,7 @@ cudaError_t lmhead_planar_s2_multi(const void* qs, const uint16_t* scales, const
     const dim3 grid(kLmHeadStage2Blocks, B);
     k_lmhead_planar_s2_multi<<<grid, GEMV_THREADS, smem, st>>>(
         lo_qs, scales, xn, cand_val, cand_idx, logits, s2_bval, s2_bidx, done_cnt, out_argmax,
-        M, K, cand_stride, draft0, draft1, draft2);
+        M, K);
     return cudaGetLastError();
 }
 

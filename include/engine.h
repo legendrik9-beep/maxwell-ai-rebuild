@@ -132,9 +132,11 @@ public:
     }
 
     /* Commit the first n_commit (1 <= n_commit <= B) tokens from the preceding verify batch
-     * into persistent ShortConv state and token history. */
-    virtual bool commit_verify(int n_commit, std::string* err = nullptr) {
-        (void)n_commit;
+     * into persistent ShortConv state and token history.
+     * Set commit_sampled = false when aborting after verify and discarding sampled[0]
+     * so sample_counter_ stays at verify_base_counter_ (no RNG drift). */
+    virtual bool commit_verify(int n_commit, std::string* err = nullptr, bool commit_sampled = true) {
+        (void)n_commit; (void)commit_sampled;
         if (err) *err = "commit_verify not supported";
         return false;
     }

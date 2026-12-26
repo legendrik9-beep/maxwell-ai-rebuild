@@ -555,18 +555,20 @@ int main(int argc, char** argv) {
         }
 
         // 4. Deterministic 24/24 Seed-Identity Test (T=0.7, top_p=0.9, seed=42, deliberate mismatches / partial commits n_commit=1..B)
-        std::printf("\n--- 4. 24/24 Seed-Identity Test (T=0.7, top_p=0.9, seed=42, B=2..4 vs B=1, with/without penalties) ---\n");
-        for (int pen_mode = 0; pen_mode < 2; ++pen_mode) {
+        std::printf("\n--- 4. 24/24 Seed-Identity Test (T=0.7, top_p=0.9, seed=42, B=2..4 vs B=1: top_k=40, top_k=0, penalties) ---\n");
+        for (int pen_mode = 0; pen_mode < 3; ++pen_mode) {
             mxw::SamplingParams sp_seed;
             sp_seed.temperature = 0.7f;
             sp_seed.top_p = 0.9f;
-            sp_seed.top_k = 0;
+            sp_seed.top_k = (pen_mode == 0) ? 40u : 0u;
             sp_seed.seed = 42;
-            if (pen_mode == 1) {
+            if (pen_mode == 2) {
                 sp_seed.repetition_penalty = 1.1f;
                 sp_seed.presence_penalty = 0.2f;
             }
-            const char* mode_lbl = (pen_mode == 0) ? "no-pen (k_sample_candidates)" : "rep=1.1,pres=0.2 (k_sample)";
+            const char* mode_lbl = (pen_mode == 0) ? "top_k=40 (k_sample_candidates)"
+                                 : (pen_mode == 1) ? "top_k=0  (k_sample)"
+                                                   : "rep=1.1,pres=0.2 (k_sample)";
 
             // B=1 reference: 24 tokens
             constexpr int kSeedTokens = 24;

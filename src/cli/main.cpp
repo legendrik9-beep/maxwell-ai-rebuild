@@ -583,6 +583,12 @@ bool run_turn(mxw::InferenceEngine& engine,
         delta = build_lfm3_turn_delta(sid, tok, opts, user_msg, state,
                                       applying_think_strip || state.has_assistant_turn, rewind_prefix);
     } else if (applying_think_strip) {
+        if (state.snapshot_valid && state.snapshot_pos == state.pending_strip_pos) {
+            if (!engine.restore_state_snapshot()) {
+                std::fprintf(stderr, "Error: restore_state_snapshot() failed\n");
+                return false;
+            }
+        }
         prefill_start = state.pending_strip_pos;
         delta = state.pending_visible_tokens;
         const std::vector<uint32_t> turn_delta =
@@ -615,7 +621,7 @@ bool run_turn(mxw::InferenceEngine& engine,
     const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
     state.snapshot_valid = false;
     state.snapshot_pos = 0;
-    if (is_lfm3 && !opts.no_think) {
+    if (!opts.no_think) {
         // Snapshot exactly at assistant_content_start (after "<|im_start|>assistant\n", before "<think>").
         if (!engine.save_state_snapshot()) {
             std::fprintf(stderr, "Error: save_state_snapshot() failed\n");
@@ -623,12 +629,14 @@ bool run_turn(mxw::InferenceEngine& engine,
         }
         state.snapshot_valid = true;
         state.snapshot_pos = assistant_content_start;
-        // Template generation prompt in thinking mode: "<|im_start|>assistant\n<think>" (no newline).
-        if (!engine.forward_token(sid.think_start, assistant_content_start, true, &err)) {
-            std::fprintf(stderr, "Error during <think> prefill: %s\n", err.c_str());
-            return false;
+        if (is_lfm3) {
+            // Template generation prompt in thinking mode: "<|im_start|>assistant\n<think>" (no newline).
+            if (!engine.forward_token(sid.think_start, assistant_content_start, true, &err)) {
+                std::fprintf(stderr, "Error during <think> prefill: %s\n", err.c_str());
+                return false;
+            }
+            extra_prefill = 1;
         }
-        extra_prefill = 1;
     }
     const auto t_prefill_end = Clock::now();
 
@@ -1565,6 +1573,12 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
         delta = build_lfm3_turn_delta(sid, tok, turn_opts, content, state,
                                       applying_think_strip || state.has_assistant_turn, rewind_prefix);
     } else if (applying_think_strip) {
+        if (state.snapshot_valid && state.snapshot_pos == state.pending_strip_pos) {
+            if (!engine.restore_state_snapshot()) {
+                emit_json_error("restore_state_snapshot() failed");
+                return;
+            }
+        }
         prefill_start = state.pending_strip_pos;
         delta = state.pending_visible_tokens;
         const std::vector<uint32_t> turn_delta =
@@ -1600,18 +1614,20 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
     state.snapshot_valid = false;
     state.snapshot_pos = 0;
-    if (is_lfm3 && think_enabled) {
+    if (think_enabled) {
         if (!engine.save_state_snapshot()) {
             emit_json_error("save_state_snapshot() failed");
             return;
         }
         state.snapshot_valid = true;
         state.snapshot_pos = assistant_content_start;
-        if (!engine.forward_token(sid.think_start, assistant_content_start, true, &err)) {
-            emit_json_error("<think> prefill failed: " + err);
-            return;
+        if (is_lfm3) {
+            if (!engine.forward_token(sid.think_start, assistant_content_start, true, &err)) {
+                emit_json_error("<think> prefill failed: " + err);
+                return;
+            }
+            extra_prefill = 1;
         }
-        extra_prefill = 1;
     }
     const auto t_prefill_end = Clock::now();
 
@@ -1954,7 +1970,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                     }
 
                     if (g_stdio_abort != 0) {
-                        if (!engine.commit_verify(1, &err)) {
+                        if (!engine.commit_verify(1, &err, /*commit_sampled=*/false)) {
                             emitter.flush_all();
                             emit_json_error("commit_verify failed on abort: " + err);
                             return;
@@ -2066,37 +2082,31 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             emitter.set_channel("content");
             think_forced = true;
 
-            if (think_enabled) {
-                generated_ids.push_back(sid.think_end);
+            std::vector<uint32_t> close_seq;
+            if (sid.think_end != mxw::kInvalidToken) {
+                close_seq.push_back(sid.think_end);
+            } else {
+                close_seq = tok.encode("</think>");
             }
-            const auto t0 = Clock::now();
-            if (!engine.forward_token(sid.think_end, state.current_pos, force_close_nl_tokens.empty(), &err)) {
-                emitter.flush_all();
-                emit_json_error("force think_end failed: " + err);
-                return;
-            }
-            state.token_history.push_back(sid.think_end);
-            drafter.push(sid.think_end);
-            ++state.current_pos;
-            ++st.decode_steps;
-            ++st.generated_tokens;
+            close_seq.insert(close_seq.end(), force_close_nl_tokens.begin(), force_close_nl_tokens.end());
 
-            for (size_t i = 0; i < force_close_nl_tokens.size(); ++i) {
+            const auto t0 = Clock::now();
+            for (size_t i = 0; i < close_seq.size(); ++i) {
                 if (state.current_pos >= base_opts.max_seq - 1) {
                     hit_ctx_limit = true;
                     break;
                 }
-                const bool compute_logits = (i + 1 == force_close_nl_tokens.size());
-                if (!engine.forward_token(force_close_nl_tokens[i], state.current_pos, compute_logits, &err)) {
+                const bool compute_logits = (i + 1 == close_seq.size());
+                if (!engine.forward_token(close_seq[i], state.current_pos, compute_logits, &err)) {
                     emitter.flush_all();
-                    emit_json_error("force think_end newline failed: " + err);
+                    emit_json_error("force think_end failed: " + err);
                     return;
                 }
                 if (think_enabled) {
-                    generated_ids.push_back(force_close_nl_tokens[i]);
+                    generated_ids.push_back(close_seq[i]);
                 }
-                state.token_history.push_back(force_close_nl_tokens[i]);
-                drafter.push(force_close_nl_tokens[i]);
+                state.token_history.push_back(close_seq[i]);
+                drafter.push(close_seq[i]);
                 ++state.current_pos;
                 ++st.decode_steps;
                 ++st.generated_tokens;
@@ -2170,7 +2180,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     if (aborted_in_think) {
         // Aborted before any visible content/tool call: rewind state to assistant_content_start
         // ONLY if we hold a valid snapshot at assistant_content_start.
-        const bool can_restore = (is_lfm3 && state.snapshot_valid && state.snapshot_pos == assistant_content_start);
+        const bool can_restore = (state.snapshot_valid && state.snapshot_pos == assistant_content_start);
         if (can_restore) {
             if (!engine.restore_state_snapshot()) {
                 emit_json_error("restore_state_snapshot() failed on abort");
@@ -2187,9 +2197,43 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             std::fprintf(stderr, "[mxw_chat] aborted inside <think>; rewound pos to %u (next turn closes with [Aborted])\n",
                          state.current_pos);
         } else {
+            if (has_pending && state.current_pos < base_opts.max_seq - 1) {
+                const auto t0 = Clock::now();
+                if (!engine.forward_token(pending_tok, state.current_pos, false, &err)) {
+                    emit_json_error("flush last token failed on abort: " + err);
+                    return;
+                }
+                const auto t1 = Clock::now();
+                state.token_history.push_back(pending_tok);
+                drafter.push(pending_tok);
+                ++state.current_pos;
+                has_pending = false;
+                st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++st.decode_steps;
+            }
+            std::vector<uint32_t> close_toks;
+            if (sid.think_end != mxw::kInvalidToken) {
+                close_toks.push_back(sid.think_end);
+            } else {
+                close_toks = tok.encode("</think>");
+            }
+            for (uint32_t ct : close_toks) {
+                if (state.current_pos >= base_opts.max_seq - 1) break;
+                const auto t0 = Clock::now();
+                if (!engine.forward_token(ct, state.current_pos, false, &err)) {
+                    emit_json_error("close </think> failed on abort: " + err);
+                    return;
+                }
+                const auto t1 = Clock::now();
+                state.token_history.push_back(ct);
+                drafter.push(ct);
+                ++state.current_pos;
+                st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++st.decode_steps;
+            }
             state.has_pending_think_strip = false;
             state.pending_visible_tokens.clear();
-            std::fprintf(stderr, "[mxw_chat] aborted inside <think> without valid snapshot at %u; keeping pos=%u\n",
+            std::fprintf(stderr, "[mxw_chat] aborted inside <think> without valid snapshot at %u; closed </think> at pos=%u\n",
                          assistant_content_start, state.current_pos);
         }
     } else {
@@ -2379,6 +2423,7 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
                                                : 0.0;
                 state.current_pos = static_cast<uint32_t>(replay_tokens.size());
                 state.token_history = replay_tokens;
+                drafter.reset();
                 drafter.sync_history(state.token_history);
                 state.bos_sent = is_lfm3;
                 state.has_assistant_turn = false;

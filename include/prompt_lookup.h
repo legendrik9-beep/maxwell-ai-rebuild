@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -140,13 +141,9 @@ public:
     void sync_history(const std::vector<uint32_t>& history) {
         const size_t hlen = history.size();
         if (hlen >= indexed_len_) {
-            bool prefix_ok = true;
-            if (indexed_len_ > 0) {
-                if (tokens_[0] != history[0] ||
-                    tokens_[indexed_len_ - 1] != history[indexed_len_ - 1]) {
-                    prefix_ok = false;
-                }
-            }
+            const bool prefix_ok = (indexed_len_ == 0) ||
+                                   (std::memcmp(tokens_.data(), history.data(),
+                                                indexed_len_ * sizeof(uint32_t)) == 0);
             if (prefix_ok) {
                 for (size_t i = indexed_len_; i < hlen; ++i) {
                     push(history[i]);
@@ -196,6 +193,12 @@ public:
         VoteSlot votes[kMaxDrafts][kMaxCandidates];
         int vote_count[kMaxDrafts] = {0, 0, 0};
         float total_w[kMaxDrafts] = {0.0f, 0.0f, 0.0f};
+        struct MatchCand {
+            size_t pos = 0;
+            float weight = 0.0f;
+        };
+        MatchCand cands[kMaxCandidates];
+        int n_cands = 0;
 
         size_t best_lcp = 0;
 
@@ -203,10 +206,9 @@ public:
         if (qlen >= 3) {
             const uint32_t prev_tok = query_at(qlen - 2);
             int32_t cur = head2_[hash2(prev_tok, last_tok)];
-            int found = 0;
             int probed = 0;
 
-            while (cur >= 1 && found < kMaxCandidates && probed < kMaxProbeSteps) {
+            while (cur >= 1 && n_cands < kMaxCandidates && probed < kMaxProbeSteps) {
                 ++probed;
                 const size_t p = static_cast<size_t>(cur);
                 cur = prev2_[p];
@@ -228,15 +230,9 @@ public:
                 }
                 if (lcp > best_lcp) best_lcp = lcp;
 
-                const float w = lcp_weight(lcp) * recency_decay(found);
-                for (size_t d = 0; d < static_cast<size_t>(cap); ++d) {
-                    const size_t fpos = p + 1 + d;
-                    if (fpos >= qlen) break;
-                    const uint32_t cand = query_at(fpos);
-                    if (stops.is_stop(cand)) break;
-                    add_vote(votes[d], vote_count[d], total_w[d], cand, w);
-                }
-                ++found;
+                const float w = lcp_weight(lcp) * recency_decay(n_cands);
+                cands[n_cands++] = {p, w};
+                add_vote(votes[0], vote_count[0], total_w[0], f0, w);
             }
         }
 
@@ -271,11 +267,31 @@ public:
         }
 
         // Pick top token and consensus share c_d = W_top / W_total for each position.
+        // For d >= 1, only candidates whose follow tokens 0..d-1 match top_tok[0..d-1] may vote
+        // (prevents chimeric multi-token drafts and spurious B=3/4 escalations).
         uint32_t top_tok[kMaxDrafts] = {0, 0, 0};
         float consensus[kMaxDrafts] = {0.0f, 0.0f, 0.0f};
         int available = 0;
 
         for (int d = 0; d < cap; ++d) {
+            if (d >= 1) {
+                for (int ci = 0; ci < n_cands; ++ci) {
+                    const size_t p = cands[ci].pos;
+                    const size_t fpos = p + 1 + static_cast<size_t>(d);
+                    if (fpos >= qlen) continue;
+                    bool prefix_match = true;
+                    for (int j = 0; j < d; ++j) {
+                        if (query_at(p + 1 + static_cast<size_t>(j)) != top_tok[j]) {
+                            prefix_match = false;
+                            break;
+                        }
+                    }
+                    if (!prefix_match) continue;
+                    const uint32_t cand = query_at(fpos);
+                    if (stops.is_stop(cand)) continue;
+                    add_vote(votes[d], vote_count[d], total_w[d], cand, cands[ci].weight);
+                }
+            }
             if (vote_count[d] == 0 || total_w[d] <= 0.0f) break;
             int best_idx = 0;
             for (int i = 1; i < vote_count[d]; ++i) {

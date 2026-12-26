@@ -76,9 +76,7 @@ cudaError_t gateup_swiglu_q4(const uint32_t* gq, const uint16_t* gs, const uint3
 //     reading xn + logit write + per-block argmax partials (or direct out_argmax[0] in Stage 2 for Q8_SP_F16).
 static constexpr int kLmHeadPlanarBlocks     = 132;
 static constexpr int kLmHeadPlanarTopM       = 16;
-static constexpr int kLmHeadPlanarCands      = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2112
-static constexpr int kLmHeadPlanarMaxCands   = kLmHeadPlanarCands + 1;                  // 2113 (+1 injected draft)
-static constexpr int kLmHeadPlanarCandStride = kLmHeadPlanarCands + 4;                  // 2116 (16B-aligned)
+static constexpr int kLmHeadPlanarCands      = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2112 (16B-aligned)
 static constexpr int kLmHeadStage2Blocks     = 24;
 
 cudaError_t final_rms_norm(const float* x, const float* norm_w, float* xn, int K, float eps, cudaStream_t st);
@@ -241,12 +239,11 @@ cudaError_t qkv_fused_q4_multi(const uint32_t* const qs[3], const uint16_t* cons
 
 // Planar Q8_SP_F16 Stage-1 coarse scan:
 // B == 1 dispatches v2.3 k_lmhead_planar_s1 (cand_idx must have >= lmhead_scratch_elems(M) ints).
-// B == 2, 3, 4 dispatches k_lmhead_planar_s1_multi<B, WRITE_COARSE> (cand_val/cand_idx: [B, cand_stride]).
+// B == 2, 3, 4 dispatches k_lmhead_planar_s1_multi<B, WRITE_COARSE> (cand_val/cand_idx: [B, kLmHeadPlanarCands]).
 cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, const float* xn,
                                    float* logits, float* cand_val, int* cand_idx,
                                    int M, int K, int B, cudaStream_t st = 0, int* done_cnt = nullptr,
-                                   bool write_coarse = true, int cand_stride = kLmHeadPlanarCands,
-                                   int draft0 = -1, int draft1 = -1, int draft2 = -1);
+                                   bool write_coarse = true);
 
 // Planar Q8_SP_F16 Stage-2 exact FP32 refinement for a single slot (2112 candidates + optional argmax):
 cudaError_t lmhead_planar_s2(const void* qs, const uint16_t* scales, const float* xn,
@@ -256,14 +253,13 @@ cudaError_t lmhead_planar_s2(const void* qs, const uint16_t* scales, const float
                              int M, int K, cudaStream_t st = 0);
 
 // Batched Planar Q8_SP_F16 Stage-2 exact FP32 refinement across all B slots in 1 launch (gridDim.y = B),
-// with optional draft-token injection (draft0..draft2) and optional logits write (logits == nullptr skips global scatter).
-// Updates cand_val[b * cand_stride + c] in-place with exact Q8 logits for k_sample_candidates.
+// with optional logits write (logits == nullptr skips global scatter).
+// Updates cand_val[b * kLmHeadPlanarCands + c] in-place with exact Q8 logits for k_sample_candidates.
 cudaError_t lmhead_planar_s2_multi(const void* qs, const uint16_t* scales, const float* xn,
-                                   float* cand_val, int* cand_idx,
+                                   float* cand_val, const int* cand_idx,
                                    float* logits, float* s2_bval, int* s2_bidx,
                                    int* done_cnt, int* out_argmax,
-                                   int M, int K, int B, int cand_stride,
-                                   int draft0, int draft1, int draft2,
+                                   int M, int K, int B,
                                    cudaStream_t st = 0);
 
 // SpecDec ShortConv verify (non-mutating on conv_state; writes [conv_hist + B, D] to conv_ring):
