@@ -68,6 +68,8 @@ struct ReplState {
     bool bos_sent = false;  // LFM3: <|startoftext|> emitted exactly once per session (reset by /reset)
     bool has_pending_think_strip = false;
     uint32_t pending_strip_pos = 0;
+    bool snapshot_valid = false;
+    uint32_t snapshot_pos = 0;
     std::vector<uint32_t> pending_visible_tokens;
     std::vector<uint32_t> token_history;
 };
@@ -83,6 +85,22 @@ struct SpecialIds {
     uint32_t tool_call_start = mxw::kInvalidToken;
     uint32_t tool_call_end = mxw::kInvalidToken;
 };
+
+mxw::PromptLookupDrafter::StopTokens make_stop_tokens(const SpecialIds& sid,
+                                                      const MxwHeader& hdr,
+                                                      bool is_lfm3) {
+    mxw::PromptLookupDrafter::StopTokens st;
+    st.im_end = sid.im_end;
+    st.eot = sid.eot;
+    st.im_start = sid.im_start;
+    st.bos = sid.bos;
+    st.think_start = sid.think_start;
+    st.think_end = sid.think_end;
+    st.tool_call_start = sid.tool_call_start;
+    st.tool_call_end = sid.tool_call_end;
+    if (!is_lfm3) st.eos = hdr.eos_token_id;
+    return st;
+}
 
 uint32_t resolve_special_token(const mxw::Tokenizer& tok, const char* text, uint32_t fallback, uint32_t vocab_size) {
     const std::vector<uint32_t> ids = tok.encode(text);
@@ -529,6 +547,7 @@ bool run_turn(mxw::InferenceEngine& engine,
               const mxw::Tokenizer& tok,
               const CliOptions& opts,
               const SpecialIds& sid,
+              mxw::PromptLookupDrafter& drafter,
               const std::string& user_msg,
               ReplState& state,
               TurnStats& out_stats) {
@@ -545,6 +564,10 @@ bool run_turn(mxw::InferenceEngine& engine,
     if (is_lfm3) {
         std::vector<uint32_t> rewind_prefix;
         if (applying_think_strip) {
+            if (!state.snapshot_valid || state.snapshot_pos != state.pending_strip_pos) {
+                std::fprintf(stderr, "Error: stale or missing state snapshot for think-strip\n");
+                return false;
+            }
             // Lossless rewind: conv_state + swa_kv back to assistant_content_start (before <think>),
             // then re-prefill "<think></think>" + trimmed visible answer (template: past turns).
             if (!engine.restore_state_snapshot()) {
@@ -589,15 +612,19 @@ bool run_turn(mxw::InferenceEngine& engine,
     }
 
     uint32_t extra_prefill = 0;
+    const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
+    state.snapshot_valid = false;
+    state.snapshot_pos = 0;
     if (is_lfm3 && !opts.no_think) {
         // Snapshot exactly at assistant_content_start (after "<|im_start|>assistant\n", before "<think>").
         if (!engine.save_state_snapshot()) {
             std::fprintf(stderr, "Error: save_state_snapshot() failed\n");
             return false;
         }
+        state.snapshot_valid = true;
+        state.snapshot_pos = assistant_content_start;
         // Template generation prompt in thinking mode: "<|im_start|>assistant\n<think>" (no newline).
-        if (!engine.forward_token(sid.think_start, prefill_start + static_cast<uint32_t>(delta.size()),
-                                  true, &err)) {
+        if (!engine.forward_token(sid.think_start, assistant_content_start, true, &err)) {
             std::fprintf(stderr, "Error during <think> prefill: %s\n", err.c_str());
             return false;
         }
@@ -613,7 +640,6 @@ bool run_turn(mxw::InferenceEngine& engine,
                      prev_pos_before_strip, prefill_start, stripped_visible_count);
     }
 
-    const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
     if (state.token_history.size() > prefill_start) {
         state.token_history.resize(prefill_start);
     }
@@ -621,6 +647,7 @@ bool run_turn(mxw::InferenceEngine& engine,
     if (extra_prefill == 1) {
         state.token_history.push_back(sid.think_start);
     }
+    drafter.sync_history(state.token_history);
     state.current_pos = assistant_content_start + extra_prefill;
     state.has_assistant_turn = true;
     if (is_lfm3) state.bos_sent = true;
@@ -639,10 +666,9 @@ bool run_turn(mxw::InferenceEngine& engine,
     sampling.seed = opts.seed;
 
     const bool specdec_active = !opts.no_specdec && engine.supports_verify_batch();
-    mxw::PromptLookupDrafter::StopTokens stop_tokens;
-    stop_tokens.im_end = sid.im_end;
-    stop_tokens.eot = endoftext_token_id;
-    if (!is_lfm3) stop_tokens.eos = hdr.eos_token_id;
+    const mxw::PromptLookupDrafter::StopTokens stop_tokens = make_stop_tokens(sid, hdr, is_lfm3);
+    const bool greedy_like = (sampling.temperature <= 0.2f);
+    int accept_streak = 0;
 
     Utf8StreamPrinter printer;
     bool hit_ctx_limit = false;
@@ -709,10 +735,7 @@ bool run_turn(mxw::InferenceEngine& engine,
         int n_draft = 0;
         if (specdec_active && state.current_pos + 4u < opts.max_seq && remaining >= 2u) {
             const int max_d = static_cast<int>((remaining - 1u < 3u) ? (remaining - 1u) : 3u);
-            state.token_history.push_back(pending_tok);
-            n_draft = mxw::PromptLookupDrafter::draft(
-                state.token_history.data(), state.token_history.size(), stop_tokens, max_d, drafts);
-            state.token_history.pop_back();
+            n_draft = drafter.draft_next(pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts);
         }
 
         if (n_draft >= 1) {
@@ -767,6 +790,12 @@ bool run_turn(mxw::InferenceEngine& engine,
 
             for (int i = 0; i < n_commit; ++i) {
                 state.token_history.push_back(batch_tokens[i]);
+                drafter.push(batch_tokens[i]);
+            }
+            if (accepted == n_draft) {
+                ++accept_streak;
+            } else {
+                accept_streak = 0;
             }
             state.current_pos += static_cast<uint32_t>(n_commit);
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -787,6 +816,8 @@ bool run_turn(mxw::InferenceEngine& engine,
             return false;
         }
         state.token_history.push_back(pending_tok);
+        drafter.push(pending_tok);
+        accept_streak = 0;
         ++state.current_pos;
         const uint32_t next_tok = engine.sample_next_token(sampling);
         const auto t1 = Clock::now();
@@ -819,6 +850,7 @@ bool run_turn(mxw::InferenceEngine& engine,
         }
         const auto t1 = Clock::now();
         state.token_history.push_back(pending_tok);
+        drafter.push(pending_tok);
         ++state.current_pos;
         st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         ++st.decode_steps;
@@ -839,12 +871,13 @@ bool run_turn(mxw::InferenceEngine& engine,
         // LFM3: <think> is part of the prompt (not generated) -> raw think is always "open".
         if (is_lfm3) saw_think_start = true;
         for (size_t i = 0; i < generated_ids.size(); ++i) {
-            if (generated_ids[i] == hdr.think_start_token_id) saw_think_start = true;
-            if (generated_ids[i] == hdr.think_end_token_id) think_end_idx = i;
+            if (generated_ids[i] == sid.think_start) saw_think_start = true;
+            if (generated_ids[i] == sid.think_end) think_end_idx = i;
         }
         const bool saw_think_end = (think_end_idx < generated_ids.size());
 
-        if (hit_eos && saw_think_end) {
+        const bool can_strip = (!is_lfm3 || (state.snapshot_valid && state.snapshot_pos == assistant_content_start));
+        if (saw_think_end && can_strip) {
             state.has_pending_think_strip = true;
             state.pending_strip_pos = assistant_content_start;
             state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
@@ -941,7 +974,39 @@ public:
 
     void flush_all() {
         if (!buf_.empty()) {
-            emit_chunk(buf_);
+            std::string out;
+            out.reserve(buf_.size());
+            size_t i = 0;
+            const size_t n = buf_.size();
+            while (i < n) {
+                const unsigned char c = static_cast<unsigned char>(buf_[i]);
+                const size_t expected = utf8_expected_len(c);
+                if (expected == 1) {
+                    out.push_back(static_cast<char>(c));
+                    ++i;
+                    continue;
+                }
+                if (expected == 0 || i + expected > n) {
+                    out.append("\xEF\xBF\xBD", 3);
+                    ++i;
+                    continue;
+                }
+                bool valid = true;
+                for (size_t j = 1; j < expected; ++j) {
+                    if (!is_continuation(static_cast<unsigned char>(buf_[i + j]))) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) {
+                    out.append(buf_, i, expected);
+                    i += expected;
+                } else {
+                    out.append("\xEF\xBF\xBD", 3);
+                    ++i;
+                }
+            }
+            emit_chunk(out);
             buf_.clear();
         }
     }
@@ -972,12 +1037,20 @@ private:
     }
 
     void flush_complete() {
+        std::string out;
+        out.reserve(buf_.size());
         size_t i = 0;
         const size_t n = buf_.size();
         while (i < n) {
             const unsigned char c = static_cast<unsigned char>(buf_[i]);
             const size_t expected = utf8_expected_len(c);
-            if (expected <= 1) {
+            if (expected == 1) {
+                out.push_back(static_cast<char>(c));
+                ++i;
+                continue;
+            }
+            if (expected == 0) {
+                out.append("\xEF\xBF\xBD", 3);
                 ++i;
                 continue;
             }
@@ -992,6 +1065,7 @@ private:
                 if (valid_prefix) {
                     break;
                 }
+                out.append("\xEF\xBF\xBD", 3);
                 ++i;
                 continue;
             }
@@ -1002,10 +1076,18 @@ private:
                     break;
                 }
             }
-            i += valid ? expected : 1;
+            if (valid) {
+                out.append(buf_, i, expected);
+                i += expected;
+            } else {
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
+        }
+        if (!out.empty()) {
+            emit_chunk(out);
         }
         if (i > 0) {
-            emit_chunk(buf_.substr(0, i));
             buf_.erase(0, i);
         }
     }
@@ -1335,9 +1417,17 @@ bool build_history_replay_tokens(const SpecialIds& ids,
             out.push_back(ids.im_start);
             append_encoded(tok, "assistant\n", out);
             std::string visible = msg.content;
-            const size_t think_end = visible.rfind("</think>");
-            if (think_end != std::string::npos) {
-                visible = visible.substr(think_end + 8);
+            size_t start_ws = 0;
+            while (start_ws < visible.size() &&
+                   (visible[start_ws] == ' ' || visible[start_ws] == '\t' ||
+                    visible[start_ws] == '\r' || visible[start_ws] == '\n')) {
+                ++start_ws;
+            }
+            if (visible.compare(start_ws, 7, "<think>") == 0) {
+                const size_t think_end = visible.find("</think>", start_ws + 7);
+                if (think_end != std::string::npos) {
+                    visible = visible.substr(think_end + 8);
+                }
             }
             if (is_lfm3) {
                 out.push_back(ids.think_start);
@@ -1348,8 +1438,18 @@ bool build_history_replay_tokens(const SpecialIds& ids,
             }
             out.push_back(ids.im_end);
             append_encoded(tok, "\n", out);
+        } else if (msg.role == "tool") {
+            out.push_back(ids.im_start);
+            append_encoded(tok, "tool\n", out);
+            if (msg.content.find("<tool_response>") != std::string::npos) {
+                append_encoded(tok, msg.content, out);
+            } else {
+                append_encoded(tok, "<tool_response>\n" + msg.content + "\n</tool_response>", out);
+            }
+            out.push_back(ids.im_end);
+            append_encoded(tok, "\n", out);
         } else {
-            err = "Unsupported role in history: '" + msg.role + "' (expected 'user' or 'assistant')";
+            err = "Unsupported role in history: '" + msg.role + "' (expected 'user', 'assistant', or 'tool')";
             return false;
         }
     }
@@ -1415,6 +1515,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                          const mxw::Tokenizer& tok,
                          const CliOptions& base_opts,
                          const SpecialIds& sid,
+                         mxw::PromptLookupDrafter& drafter,
                          const std::string& active_system_prompt,
                          bool is_tool_response,
                          const std::string& content,
@@ -1447,6 +1548,10 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     } else if (is_lfm3) {
         std::vector<uint32_t> rewind_prefix;
         if (applying_think_strip) {
+            if (!state.snapshot_valid || state.snapshot_pos != state.pending_strip_pos) {
+                emit_json_error("stale or missing state snapshot for think-strip");
+                return;
+            }
             if (!engine.restore_state_snapshot()) {
                 emit_json_error("restore_state_snapshot() failed");
                 return;
@@ -1492,13 +1597,17 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     }
 
     uint32_t extra_prefill = 0;
+    const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
+    state.snapshot_valid = false;
+    state.snapshot_pos = 0;
     if (is_lfm3 && think_enabled) {
         if (!engine.save_state_snapshot()) {
             emit_json_error("save_state_snapshot() failed");
             return;
         }
-        if (!engine.forward_token(sid.think_start, prefill_start + static_cast<uint32_t>(delta.size()),
-                                  true, &err)) {
+        state.snapshot_valid = true;
+        state.snapshot_pos = assistant_content_start;
+        if (!engine.forward_token(sid.think_start, assistant_content_start, true, &err)) {
             emit_json_error("<think> prefill failed: " + err);
             return;
         }
@@ -1514,7 +1623,6 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                      prev_pos_before_strip, prefill_start, stripped_visible_count);
     }
 
-    const uint32_t assistant_content_start = prefill_start + static_cast<uint32_t>(delta.size());
     if (state.token_history.size() > prefill_start) {
         state.token_history.resize(prefill_start);
     }
@@ -1522,6 +1630,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     if (extra_prefill == 1) {
         state.token_history.push_back(sid.think_start);
     }
+    drafter.sync_history(state.token_history);
     state.current_pos = assistant_content_start + extra_prefill;
     state.has_assistant_turn = true;
     if (is_lfm3) state.bos_sent = true;
@@ -1532,13 +1641,13 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     st.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
 
     const bool specdec_active = !base_opts.no_specdec && engine.supports_verify_batch();
-    mxw::PromptLookupDrafter::StopTokens stop_tokens;
-    stop_tokens.im_end = sid.im_end;
-    stop_tokens.eot = endoftext_token_id;
-    if (!is_lfm3) stop_tokens.eos = hdr.eos_token_id;
+    const mxw::PromptLookupDrafter::StopTokens stop_tokens = make_stop_tokens(sid, hdr, is_lfm3);
+    const bool greedy_like = (sampling.temperature <= 0.2f);
+    int accept_streak = 0;
 
     Utf8JsonEmitter emitter;
     bool in_think = (is_lfm3 && think_enabled);
+    bool think_guard_done = false;
     bool in_tool_call = false;
     bool completed_tool_call = false;
     std::string tool_call_raw;
@@ -1599,11 +1708,31 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
         static constexpr size_t kThinkStartLen = 7;
         static constexpr size_t kThinkEndLen = 8;
 
+        auto has_non_ws = [](const std::string& s, size_t len) -> bool {
+            for (size_t i = 0; i < len; ++i) {
+                const char c = s[i];
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return true;
+            }
+            return false;
+        };
+
+        // Once a <think>...</think> block has closed OR the first non-whitespace
+        // content character outside a <think> prefix has been emitted, pass content
+        // straight through so literal "<think>" in explanations/code is preserved.
+        if (!in_think && think_guard_done) {
+            if (!piece.empty()) {
+                emitter.set_channel("content");
+                emitter.push(piece);
+                count_emitted_unit(piece.size());
+            }
+            return;
+        }
+
         tag_buf.append(piece);
         bool counted = false;
         while (!tag_buf.empty()) {
-            const size_t start_pos = tag_buf.find(kThinkStart);
-            const size_t end_pos = tag_buf.find(kThinkEnd);
+            const size_t start_pos = (!think_guard_done || in_think) ? tag_buf.find(kThinkStart) : std::string::npos;
+            const size_t end_pos = in_think ? tag_buf.find(kThinkEnd) : std::string::npos;
 
             size_t hit_pos = std::string::npos;
             size_t hit_len = 0;
@@ -1620,37 +1749,65 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 
             if (hit_pos != std::string::npos) {
                 if (hit_pos > 0) {
+                    const std::string prefix = tag_buf.substr(0, hit_pos);
                     emitter.set_channel(in_think ? "think" : "content");
-                    emitter.push(tag_buf.substr(0, hit_pos));
+                    emitter.push(prefix);
+                    if (!in_think && has_non_ws(prefix, prefix.size())) {
+                        think_guard_done = true;
+                    }
                     if (!counted) {
                         count_emitted_unit(hit_pos);
                         counted = true;
                     }
                 }
-                tag_buf.erase(0, hit_pos + hit_len);
                 if (is_start) {
-                    if (!in_think) {
+                    if (!in_think && !think_guard_done) {
+                        tag_buf.erase(0, hit_pos + hit_len);
                         emitter.flush_all();
                         in_think = true;
                         emitter.set_channel("think");
+                    } else {
+                        // Already inside content after think_guard_done: emit literal tag.
+                        emitter.set_channel(in_think ? "think" : "content");
+                        emitter.push(tag_buf.substr(hit_pos, hit_len));
+                        tag_buf.erase(0, hit_pos + hit_len);
+                        if (!counted) {
+                            count_emitted_unit(hit_len);
+                            counted = true;
+                        }
                     }
                 } else {
+                    tag_buf.erase(0, hit_pos + hit_len);
                     if (in_think) {
                         emitter.flush_all();
                         in_think = false;
+                        think_guard_done = true;
                         emitter.set_channel("content");
                     }
+                }
+                if (!in_think && think_guard_done && !tag_buf.empty()) {
+                    emitter.set_channel("content");
+                    emitter.push(tag_buf);
+                    if (!counted) {
+                        count_emitted_unit(tag_buf.size());
+                        counted = true;
+                    }
+                    tag_buf.clear();
+                    break;
                 }
                 continue;
             }
 
-            // Hold back a trailing partial prefix of "<think>" or "</think>" so split tags are caught.
+            // Hold back a trailing partial prefix of "<think>" (in content before guard done)
+            // or "</think>" (in think) so split tags are caught.
             size_t hold = 0;
-            const size_t max_check = std::min(tag_buf.size(), kThinkEndLen - 1);
+            const size_t max_check = std::min(tag_buf.size(), in_think ? (kThinkEndLen - 1) : (kThinkStartLen - 1));
             for (size_t k = max_check; k >= 1; --k) {
-                const bool match_start = (k < kThinkStartLen) &&
+                const bool match_start = !in_think && !think_guard_done &&
+                                         (k < kThinkStartLen) &&
                                          (tag_buf.compare(tag_buf.size() - k, k, kThinkStart, k) == 0);
-                const bool match_end = (tag_buf.compare(tag_buf.size() - k, k, kThinkEnd, k) == 0);
+                const bool match_end = in_think &&
+                                       (tag_buf.compare(tag_buf.size() - k, k, kThinkEnd, k) == 0);
                 if (match_start || match_end) {
                     hold = k;
                     break;
@@ -1659,12 +1816,20 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 
             const size_t emit_len = tag_buf.size() - hold;
             if (emit_len > 0) {
+                const std::string chunk = tag_buf.substr(0, emit_len);
                 emitter.set_channel(in_think ? "think" : "content");
-                emitter.push(tag_buf.substr(0, emit_len));
+                emitter.push(chunk);
                 tag_buf.erase(0, emit_len);
                 if (!counted) {
                     count_emitted_unit(emit_len);
                     counted = true;
+                }
+                if (!in_think && has_non_ws(chunk, chunk.size())) {
+                    think_guard_done = true;
+                    if (!tag_buf.empty()) {
+                        emitter.push(tag_buf);
+                        tag_buf.clear();
+                    }
                 }
             }
             break;
@@ -1680,24 +1845,24 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             generated_ids.push_back(tok_id);
         }
 
-        if (!in_tool_call && tok_id == sid.think_start) {
+        if (!in_tool_call && tok_id == sid.think_start && (in_think || !think_guard_done)) {
             flush_tag_buf_raw(/*count_tok=*/false);
             if (!in_think) {
                 emitter.flush_all();
                 in_think = true;
                 emitter.set_channel("think");
             }
-        } else if (!in_tool_call && tok_id == sid.think_end) {
+        } else if (!in_tool_call && tok_id == sid.think_end && in_think) {
             flush_tag_buf_raw(/*count_tok=*/false);
-            if (in_think) {
-                emitter.flush_all();
-                in_think = false;
-                emitter.set_channel("content");
-            }
+            emitter.flush_all();
+            in_think = false;
+            think_guard_done = true;
+            emitter.set_channel("content");
         } else if (!in_think && sid.tool_call_start != mxw::kInvalidToken && tok_id == sid.tool_call_start) {
             flush_tag_buf_raw(/*count_tok=*/false);
             emitter.set_channel("tool");
             in_tool_call = true;
+            think_guard_done = true;
             const std::string piece = tok.decode_token(tok_id);
             if (!tool_call_raw.empty()) tool_call_raw += "\n\n";
             tool_call_raw += piece;
@@ -1708,14 +1873,36 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             tool_call_raw += piece;
             emitter.push(piece);
             ++visible_tokens;
-            if (sid.tool_call_end != mxw::kInvalidToken && tok_id == sid.tool_call_end) {
+            const bool close_by_id = (sid.tool_call_end != mxw::kInvalidToken && tok_id == sid.tool_call_end);
+            const bool close_by_str = (sid.tool_call_start == mxw::kInvalidToken &&
+                                       tool_call_raw.find("</tool_call>") != std::string::npos);
+            if (close_by_id || close_by_str) {
                 emitter.flush_all();
                 in_tool_call = false;
                 completed_tool_call = true;
                 emitter.set_channel("content");
             }
         } else {
-            emit_text_with_think_guard(tok.decode_token(tok_id));
+            const std::string piece = tok.decode_token(tok_id);
+            if (!in_think && sid.tool_call_start == mxw::kInvalidToken &&
+                piece.find("<tool_call>") != std::string::npos) {
+                flush_tag_buf_raw(/*count_tok=*/false);
+                emitter.set_channel("tool");
+                in_tool_call = true;
+                think_guard_done = true;
+                if (!tool_call_raw.empty()) tool_call_raw += "\n\n";
+                tool_call_raw += piece;
+                emitter.push(piece);
+                ++visible_tokens;
+                if (piece.find("</tool_call>") != std::string::npos) {
+                    emitter.flush_all();
+                    in_tool_call = false;
+                    completed_tool_call = true;
+                    emitter.set_channel("content");
+                }
+            } else {
+                emit_text_with_think_guard(piece);
+            }
         }
 
         ++st.generated_tokens;
@@ -1749,10 +1936,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             if (rem >= 2u) {
                 const int max_d = static_cast<int>((rem - 1u < 3u) ? (rem - 1u) : 3u);
                 uint32_t drafts[mxw::PromptLookupDrafter::kMaxDrafts];
-                state.token_history.push_back(pending_tok);
-                const int n_draft = mxw::PromptLookupDrafter::draft(
-                    state.token_history.data(), state.token_history.size(), stop_tokens, max_d, drafts);
-                state.token_history.pop_back();
+                const int n_draft = drafter.draft_next(
+                    pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts);
 
                 if (n_draft >= 1) {
                     const int B = n_draft + 1;
@@ -1775,7 +1960,10 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                             return;
                         }
                         state.token_history.push_back(batch_tokens[0]);
+                        drafter.push(batch_tokens[0]);
                         ++state.current_pos;
+                        ++st.decode_steps;
+                        has_pending = false;
                         aborted = true;
                         break;
                     }
@@ -1822,6 +2010,12 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                     const auto t1 = Clock::now();
                     for (int i = 0; i < n_commit; ++i) {
                         state.token_history.push_back(batch_tokens[i]);
+                        drafter.push(batch_tokens[i]);
+                    }
+                    if (accepted == n_draft) {
+                        ++accept_streak;
+                    } else {
+                        accept_streak = 0;
                     }
                     state.current_pos += static_cast<uint32_t>(n_commit);
                     st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1853,7 +2047,9 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                     return;
                 }
                 state.token_history.push_back(pending_tok);
+                drafter.push(pending_tok);
                 ++state.current_pos;
+                has_pending = false;
                 const auto t1 = Clock::now();
                 st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                 ++st.decode_steps;
@@ -1866,6 +2062,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             flush_tag_buf_raw(/*count_tok=*/false);
             emitter.flush_all();
             in_think = false;
+            think_guard_done = true;
             emitter.set_channel("content");
             think_forced = true;
 
@@ -1879,6 +2076,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 return;
             }
             state.token_history.push_back(sid.think_end);
+            drafter.push(sid.think_end);
             ++state.current_pos;
             ++st.decode_steps;
             ++st.generated_tokens;
@@ -1898,6 +2096,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                     generated_ids.push_back(force_close_nl_tokens[i]);
                 }
                 state.token_history.push_back(force_close_nl_tokens[i]);
+                drafter.push(force_close_nl_tokens[i]);
                 ++state.current_pos;
                 ++st.decode_steps;
                 ++st.generated_tokens;
@@ -1909,6 +2108,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 break;
             }
             has_pending = false;
+            accept_streak = 0;
             next_tok = engine.sample_next_token(sampling);
         } else if (!has_pending) {
             next_tok = engine.sample_next_token(sampling);
@@ -1924,7 +2124,10 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 return;
             }
             state.token_history.push_back(pending_tok);
+            drafter.push(pending_tok);
             ++state.current_pos;
+            has_pending = false;
+            accept_streak = 0;
             next_tok = engine.sample_next_token(sampling);
             const auto t1 = Clock::now();
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1966,22 +2169,29 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 
     if (aborted_in_think) {
         // Aborted before any visible content/tool call: rewind state to assistant_content_start
-        // so the next `user` turn closes a clean empty assistant turn (<think></think>).
-        if (is_lfm3 && think_enabled) {
+        // ONLY if we hold a valid snapshot at assistant_content_start.
+        const bool can_restore = (is_lfm3 && state.snapshot_valid && state.snapshot_pos == assistant_content_start);
+        if (can_restore) {
             if (!engine.restore_state_snapshot()) {
                 emit_json_error("restore_state_snapshot() failed on abort");
                 return;
             }
+            if (state.token_history.size() > assistant_content_start) {
+                state.token_history.resize(assistant_content_start);
+            }
+            drafter.truncate(assistant_content_start);
+            state.current_pos = assistant_content_start;
+            state.has_pending_think_strip = true;
+            state.pending_strip_pos = assistant_content_start;
+            state.pending_visible_tokens = tok.encode("[Aborted]");
+            std::fprintf(stderr, "[mxw_chat] aborted inside <think>; rewound pos to %u (next turn closes with [Aborted])\n",
+                         state.current_pos);
+        } else {
+            state.has_pending_think_strip = false;
+            state.pending_visible_tokens.clear();
+            std::fprintf(stderr, "[mxw_chat] aborted inside <think> without valid snapshot at %u; keeping pos=%u\n",
+                         assistant_content_start, state.current_pos);
         }
-        if (state.token_history.size() > assistant_content_start) {
-            state.token_history.resize(assistant_content_start);
-        }
-        state.current_pos = assistant_content_start;
-        state.has_pending_think_strip = true;
-        state.pending_strip_pos = assistant_content_start;
-        state.pending_visible_tokens = tok.encode("[Aborted]");
-        std::fprintf(stderr, "[mxw_chat] aborted inside <think>; rewound pos to %u (next turn closes with [Aborted])\n",
-                     state.current_pos);
     } else {
         // Keep KV cache aligned with the last emitted token if generation ended on max_tokens or abort after </think>.
         if (!hit_eos && !hit_ctx_limit && has_pending && state.current_pos < base_opts.max_seq - 1) {
@@ -1992,6 +2202,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             }
             const auto t1 = Clock::now();
             state.token_history.push_back(pending_tok);
+            drafter.push(pending_tok);
             ++state.current_pos;
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             ++st.decode_steps;
@@ -2006,7 +2217,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 if (generated_ids[i] == sid.think_end) think_end_idx = i;
             }
             const bool saw_think_end = (think_end_idx < generated_ids.size());
-            if ((hit_eos || aborted) && saw_think_end) {
+            const bool can_strip = (!is_lfm3 || (state.snapshot_valid && state.snapshot_pos == assistant_content_start));
+            if (saw_think_end && can_strip) {
                 state.has_pending_think_strip = true;
                 state.pending_strip_pos = assistant_content_start;
                 state.pending_visible_tokens = extract_visible_after_think(generated_ids, think_end_idx, tok);
@@ -2063,7 +2275,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 void run_stdio_json_loop(mxw::InferenceEngine& engine,
                          const mxw::Tokenizer& tok,
                          const CliOptions& opts,
-                         const SpecialIds& sid) {
+                         const SpecialIds& sid,
+                         mxw::PromptLookupDrafter& drafter) {
     install_stdio_abort_handler();
     const MxwHeader& hdr = engine.model_config();
     const bool is_lfm3 = (hdr.arch_id == MXW_ARCH_LFM3);
@@ -2115,6 +2328,7 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
         if (cmd == "reset") {
             engine.reset_kv_cache();
             state = ReplState{};
+            drafter.reset();
             auto sys_it = obj.find("system");
             if (sys_it != obj.end()) {
                 if (sys_it->second.kind == JsonVal::Kind::String) {
@@ -2165,6 +2379,7 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
                                                : 0.0;
                 state.current_pos = static_cast<uint32_t>(replay_tokens.size());
                 state.token_history = replay_tokens;
+                drafter.sync_history(state.token_history);
                 state.bos_sent = is_lfm3;
                 state.has_assistant_turn = false;
                 char ok_buf[192];
@@ -2236,7 +2451,7 @@ void run_stdio_json_loop(mxw::InferenceEngine& engine,
                 sampling.seed = static_cast<uint64_t>(seed_it->second.num);
             }
 
-            run_stdio_json_turn(engine, tok, opts, sid, active_system_prompt,
+            run_stdio_json_turn(engine, tok, opts, sid, drafter, active_system_prompt,
                                 /*is_tool_response=*/(cmd == "tool_response"),
                                 content_it->second.str, think_enabled, max_tokens, think_budget, sampling, state);
             continue;
@@ -2355,14 +2570,19 @@ int main(int argc, char** argv) {
 
     ReplState state;
     TurnStats last_stats;
+    mxw::PromptLookupDrafter drafter;
+    drafter.reserve(opts.max_seq);
+    if (!opts.no_specdec && engine->supports_verify_batch()) {
+        drafter.init_ambiguous_tokens(hdr.vocab_size, [&](uint32_t id) { return tok.decode_token(id); });
+    }
 
     if (opts.stdio_json) {
-        run_stdio_json_loop(*engine, tok, opts, sid);
+        run_stdio_json_loop(*engine, tok, opts, sid, drafter);
         return 0;
     }
 
     if (opts.has_prompt) {
-        if (!run_turn(*engine, tok, opts, sid, opts.prompt, state, last_stats)) {
+        if (!run_turn(*engine, tok, opts, sid, drafter, opts.prompt, state, last_stats)) {
             return 1;
         }
         if (opts.show_stats) {
@@ -2394,6 +2614,7 @@ int main(int argc, char** argv) {
         if (line == "/reset") {
             engine->reset_kv_cache();
             state = ReplState{};
+            drafter.reset();
             last_stats = TurnStats{};
             std::printf("[KV-Cache zurückgesetzt: pos=0/%u]\n", opts.max_seq);
             std::fflush(stdout);
@@ -2404,7 +2625,7 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        if (!run_turn(*engine, tok, opts, sid, line, state, last_stats)) {
+        if (!run_turn(*engine, tok, opts, sid, drafter, line, state, last_stats)) {
             return 1;
         }
         if (opts.show_stats) {

@@ -1,100 +1,408 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace mxw {
 
-/* Lightweight, deterministic CPU N-gram prompt-lookup drafter for lossless
+/* K620-calibrated, static hash-chain N-gram prompt-lookup drafter for lossless
  * speculative decoding on Quadro K620 (sm_50).
  *
- * Adaptive verify batch sizes matched to measured K620 verify costs
- * (B=2: 1.07x, B=3: 1.38x, B=4: 1.62x vs B=1):
- *   - n == 4 match -> up to 3 draft tokens (B = 4)
- *   - n == 3 match -> up to 2 draft tokens (B = 3)
- *   - n == 2 match -> at most 1 draft token (B = 2)
+ * Measured K620 verify costs:
+ *   B=1: 39.61 ms (1.000x)
+ *   B=2: 42.53 ms (1.074x, +2.92 ms -> break-even at ~7.4% accept rate)
+ *   B=3: 54.48 ms (1.375x, +11.95 ms cliff)
+ *   B=4: 64.23 ms (1.622x, +9.75 ms)
  *
- * Searches backwards over at most the last kDefaultWindow tokens so the most
- * recent context wins with < 20 us latency and zero heap allocation per token.
+ * Design:
+ * - O(1) incremental push & exact LIFO truncate over the full context (up to max_seq).
+ * - Static hash tables (head1/head2, 16384 buckets) + pre-reserved prev1/prev2 chains:
+ *   zero heap allocations on the decode hot path.
+ * - Top-K (K=8) most recent match voting with backward LCP depth up to 12.
+ * - Poison-suffix fix: stops at stop/special tokens and continues walking older
+ *   chain entries instead of aborting on the first blocked suffix.
+ * - Unigram consensus fallback (lcp=1 -> B=2 when c0 >= 0.50f and last token is
+ *   not ambiguous whitespace/single punctuation).
+ * - K620-calibrated batch sizing with accept_streak escalation.
  */
 class PromptLookupDrafter {
 public:
     static constexpr size_t kMaxDrafts = 3;
-    static constexpr size_t kDefaultWindow = 4096;
+    static constexpr size_t kHashSize = 16384;
+    static constexpr size_t kHashMask = kHashSize - 1;
+    static constexpr int kMaxCandidates = 8;
+    static constexpr int kMaxProbeSteps = 64;
+    static constexpr size_t kMaxLcp = 12;
 
     struct StopTokens {
-        uint32_t eos = UINT32_MAX;
-        uint32_t eot = UINT32_MAX;
-        uint32_t im_end = UINT32_MAX;
+        uint32_t eos             = UINT32_MAX;
+        uint32_t eot             = UINT32_MAX;
+        uint32_t im_end          = UINT32_MAX;
+        uint32_t im_start        = UINT32_MAX;
+        uint32_t bos             = UINT32_MAX;
+        uint32_t think_start     = UINT32_MAX;
+        uint32_t think_end       = UINT32_MAX;
+        uint32_t tool_call_start = UINT32_MAX;
+        uint32_t tool_call_end   = UINT32_MAX;
 
         bool is_stop(uint32_t tok) const {
-            return tok == eos || tok == eot || tok == im_end;
+            return tok == eos || tok == eot || tok == im_end ||
+                   tok == im_start || tok == bos ||
+                   tok == think_start || tok == think_end ||
+                   tok == tool_call_start || tok == tool_call_end;
         }
     };
 
-    /* Propose up to min(max_drafts, kMaxDrafts) draft tokens that follow the
-     * most recent occurrence of the current suffix of history[0..len-1].
+    PromptLookupDrafter() {
+        head1_.fill(-1);
+        head2_.fill(-1);
+    }
+
+    /* Pre-allocate internal chains up to max_seq (zero allocs during decode). */
+    void reserve(size_t max_seq) {
+        if (tokens_.capacity() < max_seq) tokens_.reserve(max_seq);
+        if (prev1_.capacity() < max_seq) prev1_.reserve(max_seq);
+        if (prev2_.capacity() < max_seq) prev2_.reserve(max_seq);
+    }
+
+    /* Precompute per-token ambiguity flags once at startup (pure whitespace or
+     * single common punctuation char) so the unigram fallback avoids noisy tokens. */
+    template <typename DecodeFn>
+    void init_ambiguous_tokens(uint32_t vocab_size, DecodeFn&& decode_token) {
+        ambiguous_.assign(vocab_size, 0);
+        for (uint32_t id = 0; id < vocab_size; ++id) {
+            const std::string piece = decode_token(id);
+            if (is_ambiguous_piece(piece)) {
+                ambiguous_[id] = 1;
+            }
+        }
+    }
+
+    void reset() {
+        head1_.fill(-1);
+        head2_.fill(-1);
+        tokens_.clear();
+        prev1_.clear();
+        prev2_.clear();
+        indexed_len_ = 0;
+    }
+
+    size_t indexed_len() const { return indexed_len_; }
+
+    /* O(1) append of a committed token into both unigram and bigram hash chains. */
+    void push(uint32_t tok) {
+        const size_t p = indexed_len_;
+        tokens_.push_back(tok);
+
+        const uint32_t h1 = hash1(tok);
+        prev1_.push_back(head1_[h1]);
+        head1_[h1] = static_cast<int32_t>(p);
+
+        if (p >= 1) {
+            const uint32_t h2 = hash2(tokens_[p - 1], tok);
+            prev2_.push_back(head2_[h2]);
+            head2_[h2] = static_cast<int32_t>(p);
+        } else {
+            prev2_.push_back(-1);
+        }
+
+        ++indexed_len_;
+    }
+
+    /* Exact LIFO rollback to new_len so head1_/head2_ never contain stale indices. */
+    void truncate(size_t new_len) {
+        if (new_len >= indexed_len_) return;
+        while (indexed_len_ > new_len) {
+            const size_t p = indexed_len_ - 1;
+            const uint32_t h1 = hash1(tokens_[p]);
+            if (head1_[h1] == static_cast<int32_t>(p)) {
+                head1_[h1] = prev1_[p];
+            }
+            if (p >= 1) {
+                const uint32_t h2 = hash2(tokens_[p - 1], tokens_[p]);
+                if (head2_[h2] == static_cast<int32_t>(p)) {
+                    head2_[h2] = prev2_[p];
+                }
+            }
+            --indexed_len_;
+        }
+        tokens_.resize(new_len);
+        prev1_.resize(new_len);
+        prev2_.resize(new_len);
+    }
+
+    /* Synchronize internal hash chains with an external token history vector.
+     * Fast path is O(delta) for normal decode appends; handles rewinds, resets,
+     * think-stripping, and history replay cleanly without stale pointers. */
+    void sync_history(const std::vector<uint32_t>& history) {
+        const size_t hlen = history.size();
+        if (hlen >= indexed_len_) {
+            bool prefix_ok = true;
+            if (indexed_len_ > 0) {
+                if (tokens_[0] != history[0] ||
+                    tokens_[indexed_len_ - 1] != history[indexed_len_ - 1]) {
+                    prefix_ok = false;
+                }
+            }
+            if (prefix_ok) {
+                for (size_t i = indexed_len_; i < hlen; ++i) {
+                    push(history[i]);
+                }
+                return;
+            }
+        }
+        size_t common = 0;
+        const size_t min_len = (hlen < indexed_len_) ? hlen : indexed_len_;
+        while (common < min_len && tokens_[common] == history[common]) {
+            ++common;
+        }
+        truncate(common);
+        for (size_t i = common; i < hlen; ++i) {
+            push(history[i]);
+        }
+    }
+
+    /* Propose 0..min(max_drafts, kMaxDrafts) draft tokens following pending_tok
+     * (the last sampled token not yet pushed into tokens_).
      *
-     * Returns the number of drafts written to out_drafts (0..3).
-     * Never writes a stop token or any token following a stop token.
-     */
-    static int draft(const uint32_t* history,
-                     size_t len,
-                     const StopTokens& stops,
-                     int max_drafts,
-                     uint32_t out_drafts[kMaxDrafts],
-                     size_t search_window = kDefaultWindow) {
-        if (!history || !out_drafts || max_drafts <= 0 || len < 3) {
+     * Never writes a stop/special token or any token following one. */
+    int draft_next(uint32_t pending_tok,
+                   const StopTokens& stops,
+                   int max_drafts,
+                   int accept_streak,
+                   bool greedy_like,
+                   uint32_t out_drafts[kMaxDrafts]) const {
+        if (!out_drafts || max_drafts <= 0 || indexed_len_ == 0) {
             return 0;
         }
         const int cap = (max_drafts > static_cast<int>(kMaxDrafts))
                             ? static_cast<int>(kMaxDrafts)
                             : max_drafts;
 
-        const size_t window_start = (len > search_window) ? (len - search_window) : 0;
-        const uint32_t last_tok = history[len - 1];
+        // Logical query sequence is tokens_[0..indexed_len_-1] followed by pending_tok.
+        const size_t qlen = indexed_len_ + 1;
+        auto query_at = [&](size_t idx) -> uint32_t {
+            return (idx < indexed_len_) ? tokens_[idx] : pending_tok;
+        };
 
-        // Try n = 4 (up to 3 drafts, B=4), then n = 3 (up to 2 drafts, B=3),
-        // then n = 2 (up to 1 draft, B=2).
-        for (size_t n = 4; n >= 2; --n) {
-            if (len < n + 1) continue;
-            const int n_cap = static_cast<int>(n - 1);
-            const int target_drafts = (n_cap < cap) ? n_cap : cap;
-            if (target_drafts <= 0) continue;
+        const uint32_t last_tok = pending_tok;
+        if (stops.is_stop(last_tok)) {
+            return 0;
+        }
 
-            const size_t suffix_pos = len - n;
-            // Latest possible start s so that s + n < len (at least 1 follow token).
-            size_t s = len - n - 1;
-            for (;;) {
-                if (history[s + n - 1] == last_tok) {
-                    bool match = true;
-                    for (size_t k = 0; k < n - 1; ++k) {
-                        if (history[s + k] != history[suffix_pos + k]) {
-                            match = false;
-                            break;
-                        }
-                    }
-                    if (match) {
-                        const size_t follow_start = s + n;
-                        int count = 0;
-                        for (int d = 0; d < target_drafts; ++d) {
-                            if (follow_start + static_cast<size_t>(d) >= len) break;
-                            const uint32_t cand = history[follow_start + static_cast<size_t>(d)];
-                            if (stops.is_stop(cand)) break;
-                            out_drafts[count++] = cand;
-                        }
-                        // Return immediately on the most recent match of length n
-                        // (even if followed by a stop token, fall back to B=1).
-                        if (count > 0) return count;
-                        break;
-                    }
+        VoteSlot votes[kMaxDrafts][kMaxCandidates];
+        int vote_count[kMaxDrafts] = {0, 0, 0};
+        float total_w[kMaxDrafts] = {0.0f, 0.0f, 0.0f};
+
+        size_t best_lcp = 0;
+
+        // --- Stage 1: Bigram hash chain (lcp >= 2) ---
+        if (qlen >= 3) {
+            const uint32_t prev_tok = query_at(qlen - 2);
+            int32_t cur = head2_[hash2(prev_tok, last_tok)];
+            int found = 0;
+            int probed = 0;
+
+            while (cur >= 1 && found < kMaxCandidates && probed < kMaxProbeSteps) {
+                ++probed;
+                const size_t p = static_cast<size_t>(cur);
+                cur = prev2_[p];
+
+                // Candidate must be strictly before pending_tok (p < indexed_len_),
+                // which guarantees at least 1 follow token inside tokens_ or pending_tok.
+                if (p >= indexed_len_) continue;
+                if (tokens_[p] != last_tok || tokens_[p - 1] != prev_tok) continue;
+
+                // First follow token must be allowed (Poison-Suffix-Fix: skip, do NOT break!).
+                const uint32_t f0 = query_at(p + 1);
+                if (stops.is_stop(f0)) continue;
+
+                // Exact backward LCP depth in [2, kMaxLcp].
+                size_t lcp = 2;
+                while (lcp < kMaxLcp && lcp <= p && lcp < qlen) {
+                    if (tokens_[p - lcp] != query_at(qlen - 1 - lcp)) break;
+                    ++lcp;
                 }
-                if (s <= window_start) break;
-                --s;
+                if (lcp > best_lcp) best_lcp = lcp;
+
+                const float w = lcp_weight(lcp) * recency_decay(found);
+                for (size_t d = 0; d < static_cast<size_t>(cap); ++d) {
+                    const size_t fpos = p + 1 + d;
+                    if (fpos >= qlen) break;
+                    const uint32_t cand = query_at(fpos);
+                    if (stops.is_stop(cand)) break;
+                    add_vote(votes[d], vote_count[d], total_w[d], cand, w);
+                }
+                ++found;
             }
         }
-        return 0;
+
+        // --- Stage 2: Unigram consensus fallback (lcp == 1 -> B=2) ---
+        if (best_lcp == 0 && !is_ambiguous(last_tok)) {
+            int32_t cur = head1_[hash1(last_tok)];
+            int found = 0;
+            int probed = 0;
+
+            while (cur >= 0 && found < kMaxCandidates && probed < kMaxProbeSteps) {
+                ++probed;
+                const size_t p = static_cast<size_t>(cur);
+                cur = prev1_[p];
+
+                if (p >= indexed_len_) continue;
+                if (tokens_[p] != last_tok) continue;
+
+                const uint32_t f0 = query_at(p + 1);
+                if (stops.is_stop(f0)) continue;
+
+                const float w = recency_decay(found);
+                add_vote(votes[0], vote_count[0], total_w[0], f0, w);
+                ++found;
+            }
+            if (found > 0) {
+                best_lcp = 1;
+            }
+        }
+
+        if (best_lcp == 0 || vote_count[0] == 0) {
+            return 0;
+        }
+
+        // Pick top token and consensus share c_d = W_top / W_total for each position.
+        uint32_t top_tok[kMaxDrafts] = {0, 0, 0};
+        float consensus[kMaxDrafts] = {0.0f, 0.0f, 0.0f};
+        int available = 0;
+
+        for (int d = 0; d < cap; ++d) {
+            if (vote_count[d] == 0 || total_w[d] <= 0.0f) break;
+            int best_idx = 0;
+            for (int i = 1; i < vote_count[d]; ++i) {
+                if (votes[d][i].weight > votes[d][best_idx].weight) {
+                    best_idx = i;
+                }
+            }
+            top_tok[d] = votes[d][best_idx].tok;
+            consensus[d] = votes[d][best_idx].weight / total_w[d];
+            ++available;
+        }
+
+        if (available == 0) {
+            return 0;
+        }
+
+        // K620-calibrated dynamic draft count (B = want + 1).
+        const float c0 = consensus[0];
+        const float c1 = (available >= 2) ? consensus[1] : 0.0f;
+        const float c2 = (available >= 3) ? consensus[2] : 0.0f;
+
+        int want = 0;
+        if (best_lcp >= 6 ||
+            (best_lcp >= 4 && (accept_streak >= 1 || (greedy_like && c2 >= 0.75f) || c2 >= 0.90f))) {
+            want = 3;
+        } else if (best_lcp >= 4 ||
+                   (best_lcp == 3 && (accept_streak >= 1 || (greedy_like && c1 >= 0.75f) || c1 >= 0.90f))) {
+            want = 2;
+        } else if (best_lcp >= 2 || (best_lcp == 1 && c0 >= 0.50f)) {
+            want = 1;
+        }
+
+        if (want > available) want = available;
+        if (want > cap) want = cap;
+
+        for (int d = 0; d < want; ++d) {
+            out_drafts[d] = top_tok[d];
+        }
+        return want;
     }
+
+private:
+    struct VoteSlot {
+        uint32_t tok = 0;
+        float weight = 0.0f;
+    };
+
+    static uint32_t hash1(uint32_t a) {
+        return ((a * 2654435761u) >> 18) & static_cast<uint32_t>(kHashMask);
+    }
+
+    static uint32_t hash2(uint32_t a, uint32_t b) {
+        uint32_t x = (a * 2654435761u) ^ (b * 2246822519u);
+        x ^= (x >> 16);
+        return x & static_cast<uint32_t>(kHashMask);
+    }
+
+    static float lcp_weight(size_t lcp) {
+        const float f = static_cast<float>(lcp);
+        return f * f;
+    }
+
+    static float recency_decay(int rank) {
+        return 1.0f / (1.0f + 0.15f * static_cast<float>(rank));
+    }
+
+    static void add_vote(VoteSlot slots[kMaxCandidates],
+                         int& count,
+                         float& total_w,
+                         uint32_t tok,
+                         float w) {
+        total_w += w;
+        for (int i = 0; i < count; ++i) {
+            if (slots[i].tok == tok) {
+                slots[i].weight += w;
+                return;
+            }
+        }
+        if (count < kMaxCandidates) {
+            slots[count].tok = tok;
+            slots[count].weight = w;
+            ++count;
+        }
+    }
+
+    static bool is_ambiguous_piece(const std::string& piece) {
+        if (piece.empty()) return true;
+        bool all_ws = true;
+        for (unsigned char c : piece) {
+            if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+                all_ws = false;
+                break;
+            }
+        }
+        if (all_ws) return true;
+        if (piece.size() == 1) {
+            switch (piece[0]) {
+                case '.':
+                case ',':
+                case ':':
+                case ';':
+                case '-':
+                case '(':
+                case ')':
+                case '[':
+                case ']':
+                case '{':
+                case '}':
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
+    bool is_ambiguous(uint32_t tok) const {
+        return tok < ambiguous_.size() && ambiguous_[tok] != 0;
+    }
+
+    std::array<int32_t, kHashSize> head1_{};
+    std::array<int32_t, kHashSize> head2_{};
+    std::vector<uint32_t> tokens_;
+    std::vector<int32_t> prev1_;
+    std::vector<int32_t> prev2_;
+    std::vector<uint8_t> ambiguous_;
+    size_t indexed_len_ = 0;
 };
 
 } /* namespace mxw */
