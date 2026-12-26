@@ -436,12 +436,14 @@ public:
                                            : 0;
             verify_act = v_conv_ring +
                          A((size_t)4 * (size_t)V_ * sizeof(float)) +
-                         A((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCands * sizeof(float)) +
-                         A((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCands * sizeof(int)) +
-                         A(256);
+                         A((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCandStride * sizeof(float)) +
+                         A((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCandStride * sizeof(int)) +
+                         A((size_t)4 * (size_t)mxw_cuda::kLmHeadStage2Blocks * sizeof(float)) +
+                         A((size_t)4 * (size_t)mxw_cuda::kLmHeadStage2Blocks * sizeof(int)) +
+                         A(256) + A(256);
         }
         const size_t act = (use_sandwich_ ? 3 : 2) * A(H_ * 4) + A(qkv_n * 4) + A((size_t)nH_ * D_ * 4) +
-                           (has_attn_gate_ ? A((size_t)nH_ * sizeof(float)) : 0) +
+                           (has_attn_gate_ ? A((size_t)4 * (size_t)nH_ * sizeof(float)) : 0) +
                            A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) + inv_freq_bytes +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
                            A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) +
@@ -499,7 +501,7 @@ public:
         d_op_out_ = use_sandwich_ ? arena_.alloc_n<float>(H_) : nullptr;
         d_qkv_ = arena_.alloc_n<float>(qkv_n);
         d_attn_ = arena_.alloc_n<float>((size_t)nH_ * D_);
-        d_gate_ = has_attn_gate_ ? arena_.alloc_n<float>((size_t)nH_) : nullptr;
+        d_gate_ = has_attn_gate_ ? arena_.alloc_n<float>((size_t)4 * (size_t)nH_) : nullptr;
         d_act_ = arena_.alloc_n<float>(act_n);
         d_cs_ = arena_.alloc_n<float>(D_);
         d_cs_local_ = (num_swa_attn_ > 0) ? arena_.alloc_n<float>(D_) : nullptr;
@@ -545,6 +547,9 @@ public:
         d_vlogits_ = nullptr;
         d_vcand_val_ = nullptr;
         d_vcand_idx_ = nullptr;
+        d_vs2_bval_ = nullptr;
+        d_vs2_bidx_ = nullptr;
+        d_vdone_cnt_ = nullptr;
         d_vsample_ = nullptr;
         bool verify_ok = true;
         if (can_verify_batch_) {
@@ -552,10 +557,14 @@ public:
                 d_verify_conv_ring_ = arena_.alloc_n<float>((size_t)num_conv_ * (size_t)(conv_hist_ + 4) * (size_t)H_);
             }
             d_vlogits_   = arena_.alloc_n<float>((size_t)4 * (size_t)V_);
-            d_vcand_val_ = arena_.alloc_n<float>((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCands);
-            d_vcand_idx_ = arena_.alloc_n<int>((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCands);
+            d_vcand_val_ = arena_.alloc_n<float>((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCandStride);
+            d_vcand_idx_ = arena_.alloc_n<int>((size_t)4 * (size_t)mxw_cuda::kLmHeadPlanarCandStride);
+            d_vs2_bval_  = arena_.alloc_n<float>((size_t)4 * (size_t)mxw_cuda::kLmHeadStage2Blocks);
+            d_vs2_bidx_  = arena_.alloc_n<int>((size_t)4 * (size_t)mxw_cuda::kLmHeadStage2Blocks);
+            d_vdone_cnt_ = arena_.alloc_n<int>(4);
             d_vsample_   = arena_.alloc_n<int>(4);
-            if ((num_conv_ > 0 && !d_verify_conv_ring_) || !d_vlogits_ || !d_vcand_val_ || !d_vcand_idx_ || !d_vsample_) {
+            if ((num_conv_ > 0 && !d_verify_conv_ring_) || !d_vlogits_ || !d_vcand_val_ || !d_vcand_idx_ ||
+                !d_vs2_bval_ || !d_vs2_bidx_ || !d_vdone_cnt_ || !d_vsample_) {
                 verify_ok = false;
             }
         }
@@ -599,6 +608,9 @@ public:
         if (head_dt_ == MXW_DTYPE_Q8_SP_F16 && d_bidx_) {
             CK(cudaMemsetAsync(d_bidx_ + mxw_cuda::kLmHeadPlanarCands + mxw_cuda::kLmHeadStage2Blocks,
                                0, sizeof(int), stream_), "zero s2 done_cnt");
+        }
+        if (d_vdone_cnt_) {
+            CK(cudaMemsetAsync(d_vdone_cnt_, 0, 4 * sizeof(int), stream_), "zero verify s2 done_cnt");
         }
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
@@ -1154,8 +1166,18 @@ public:
         int* src = d_argmax_;
         if (p.temperature > 0.f && p.top_k != 1) {
             if (p.seed != last_seed_) { last_seed_ = p.seed; sample_counter_ = 0; }
-            if (K::sample_logits(d_logits_, V_, p.temperature, (int)p.top_k, p.top_p, p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
-                return kInvalidToken;
+            const bool use_cand_sample = (!penalties_active && head_dt_ == MXW_DTYPE_Q8_SP_F16 &&
+                                          (int)p.top_k <= K::kLmHeadPlanarCands);
+            if (use_cand_sample) {
+                if (K::sample_candidates(d_bval_, d_bidx_, K::kLmHeadPlanarCands, K::kLmHeadPlanarCands,
+                                         V_, 1, p.temperature, (int)p.top_k, p.top_p,
+                                         p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
+                    return kInvalidToken;
+            } else {
+                if (K::sample_logits(d_logits_, V_, p.temperature, (int)p.top_k, p.top_p,
+                                     p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
+                    return kInvalidToken;
+            }
             src = d_sample_;
         } else if (penalties_applied) {
             if (K::argmax_logits(d_logits_, V_, d_sample_, stream_) != cudaSuccess)
@@ -1196,12 +1218,15 @@ public:
         }
         const bool penalties_active = (sp.presence_penalty != 0.0f || sp.repetition_penalty != 1.0f);
         const bool stochastic = (sp.temperature > 0.0f && sp.top_k != 1);
+        const bool use_cand_sample = (stochastic && !penalties_active && head_dt_ == MXW_DTYPE_Q8_SP_F16 &&
+                                      (int)sp.top_k <= mxw_cuda::kLmHeadPlanarCands);
         const bool want_argmax = (!stochastic && !penalties_active);
+        const bool write_logits = (penalties_active || (stochastic && !use_cand_sample));
 
         bool ok = false;
-        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, want_argmax, /*mark_pending=*/true, err);
-        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, want_argmax, /*mark_pending=*/true, err);
-        else ok = forward_verify_batch_impl<4>(tokens, pos, want_argmax, /*mark_pending=*/true, err);
+        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, want_argmax, write_logits, /*mark_pending=*/true, err);
+        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, want_argmax, write_logits, /*mark_pending=*/true, err);
+        else ok = forward_verify_batch_impl<4>(tokens, pos, want_argmax, write_logits, /*mark_pending=*/true, err);
         if (!ok) return false;
 
         namespace K = mxw_cuda;
@@ -1287,9 +1312,16 @@ public:
         if (stochastic) {
             if (sp.seed != last_seed_) { last_seed_ = sp.seed; sample_counter_ = 0; }
             verify_base_counter_ = sample_counter_;
-            for (int b = 0; b < B; ++b) {
-                CK(K::sample_logits(d_vlogits_ + (size_t)b * (size_t)V_, V_, sp.temperature, (int)sp.top_k, sp.top_p,
-                                    sp.seed, sample_counter_++, d_vsample_ + b, st), "verify sample_logits");
+            if (use_cand_sample) {
+                CK(K::sample_candidates(d_vcand_val_, d_vcand_idx_, K::kLmHeadPlanarMaxCands,
+                                        K::kLmHeadPlanarCandStride, V_, B, sp.temperature, (int)sp.top_k, sp.top_p,
+                                        sp.seed, verify_base_counter_, d_vsample_, st), "verify sample_candidates");
+                sample_counter_ += (uint64_t)B;
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    CK(K::sample_logits(d_vlogits_ + (size_t)b * (size_t)V_, V_, sp.temperature, (int)sp.top_k, sp.top_p,
+                                        sp.seed, sample_counter_++, d_vsample_ + b, st), "verify sample_logits");
+                }
             }
         } else {
             verify_base_counter_ = sample_counter_;
@@ -1336,9 +1368,9 @@ public:
         if (pos < 0 || pos + B > max_seq_) { set_err(err, "verify pos out of range"); return false; }
 
         bool ok = false;
-        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, false, /*mark_pending=*/false, err);
-        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, false, /*mark_pending=*/false, err);
-        else ok = forward_verify_batch_impl<4>(tokens, pos, false, /*mark_pending=*/false, err);
+        if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, false, /*write_logits=*/true, /*mark_pending=*/false, err);
+        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, false, /*write_logits=*/true, /*mark_pending=*/false, err);
+        else ok = forward_verify_batch_impl<4>(tokens, pos, false, /*write_logits=*/true, /*mark_pending=*/false, err);
         if (!ok) return false;
 
         verify_pending_ = false;
@@ -1350,7 +1382,8 @@ public:
 
 private:
     template <int B>
-    bool forward_verify_batch_impl(const uint32_t* tokens, int pos, bool want_argmax, bool mark_pending, std::string* err) {
+    bool forward_verify_batch_impl(const uint32_t* tokens, int pos, bool want_argmax, bool write_logits,
+                                   bool mark_pending, std::string* err) {
         for (int b = 0; b < B; ++b) {
             if (tokens[b] >= (uint32_t)V_) { set_err(err, "verify token out of range"); return false; }
         }
@@ -1373,9 +1406,11 @@ private:
                        : K::gemm_q4_f32(qs, static_cast<const float*>(sc), x, y, resid, M, B, K_dim, st);
         };
 
-        std::memcpy(h_tokens_, tokens, (size_t)B * sizeof(uint32_t));
-        CK(cudaMemcpyAsync(d_ptok_, h_tokens_, (size_t)B * sizeof(uint32_t), cudaMemcpyHostToDevice, st), "H2D verify tokens");
-        CK(K::embed_lookup_batched(embed_dt_, embed_qs_, embed_sc_, d_ptok_, d_px_, B, H_, st, V_), "verify embed");
+        const uint32_t t0 = tokens[0];
+        const uint32_t t1 = (B > 1) ? tokens[1] : 0u;
+        const uint32_t t2 = (B > 2) ? tokens[2] : 0u;
+        const uint32_t t3 = (B > 3) ? tokens[3] : 0u;
+        CK(K::embed_lookup_verify(embed_dt_, embed_qs_, embed_sc_, t0, t1, t2, t3, d_px_, B, H_, st, V_), "verify embed");
         if (num_full_attn_ > 0) {
             CK(K::rope_table_batched(pos, B, d_inv_freq_global_, D_, d_pcs_, st, rotary_pairs_global_), "verify rope_global");
         }
@@ -1414,9 +1449,23 @@ private:
                 const int ring_sz   = is_swa ? swa_ring_size_ : 0;
                 const int kv_cap    = is_swa ? swa_ring_size_ : max_seq_;
 
-                CK(call_gemv_multi(w.qs[W_Q], w.sc[W_Q], w.sc_f16[W_Q], d_pxn_, d_pq_, nH_ * D_, H_), "verify q_proj");
-                CK(call_gemv_multi(w.qs[W_K], w.sc[W_K], w.sc_f16[W_K], d_pxn_, d_pk_, nKV_ * D_, H_), "verify k_proj");
-                CK(call_gemv_multi(w.qs[W_V], w.sc[W_V], w.sc_f16[W_V], d_pxn_, d_pv_, nKV_ * D_, H_), "verify v_proj");
+                const float* gate_w   = w.attn_gate_proj;
+                float*       gate_out = gate_w ? d_gate_ : nullptr;
+                const int    n_gate   = gate_w ? nH_ : 0;
+                const uint32_t* qs3[3] = {w.qs[W_Q], w.qs[W_K], w.qs[W_V]};
+                if (w.sc_f16[W_Q]) {
+                    const uint16_t* sc3[3] = {static_cast<const uint16_t*>(w.sc[W_Q]),
+                                              static_cast<const uint16_t*>(w.sc[W_K]),
+                                              static_cast<const uint16_t*>(w.sc[W_V])};
+                    CK(K::qkv_fused_q4_multi(qs3, sc3, d_pxn_, d_pq_, d_pk_, d_pv_, nH_ * D_, nKV_ * D_, H_, B, st,
+                                             gate_w, gate_out, n_gate), "verify qkv_fused");
+                } else {
+                    const float* sc3[3] = {static_cast<const float*>(w.sc[W_Q]),
+                                           static_cast<const float*>(w.sc[W_K]),
+                                           static_cast<const float*>(w.sc[W_V])};
+                    CK(K::qkv_fused_q4_multi(qs3, sc3, d_pxn_, d_pq_, d_pk_, d_pv_, nH_ * D_, nKV_ * D_, H_, B, st,
+                                             gate_w, gate_out, n_gate), "verify qkv_fused");
+                }
 
                 if (is_i8) {
                     int8_t* kc   = is_swa ? (swa_kc_i8_ + w.kv_idx * swa_kv_layer)       : (kc_i8_ + w.kv_idx * full_kv_layer);
@@ -1429,7 +1478,7 @@ private:
                                                     rot_pairs, ring_sz), "verify qknorm_kv_i8");
                     CK(K::attention_prefill_i8(d_pq_, kc, kc_s, vc, vc_s, d_pattn_,
                                                pos, B, kv_cap, nH_, nKV_, st,
-                                               swa_win, ring_sz), "verify attn_i8");
+                                               swa_win, ring_sz, gate_out), "verify attn_i8");
                 } else {
                     float* kc = is_swa ? (swa_kc_f32_ + w.kv_idx * swa_kv_layer) : (kc_f32_ + w.kv_idx * full_kv_layer);
                     float* vc = is_swa ? (swa_vc_f32_ + w.kv_idx * swa_kv_layer) : (vc_f32_ + w.kv_idx * full_kv_layer);
@@ -1438,10 +1487,7 @@ private:
                                                  rot_pairs, ring_sz), "verify qknorm_kv");
                     CK(K::attention_prefill(d_pq_, kc, vc, d_pattn_,
                                             pos, B, kv_cap, nH_, nKV_, st,
-                                            swa_win, ring_sz), "verify attn");
-                }
-                if (w.attn_gate_proj) {
-                    CK(K::attn_gate_mul_prefill(w.attn_gate_proj, d_pxn_, d_pattn_, B, nH_, D_, H_, st), "verify attn_gate");
+                                            swa_win, ring_sz, gate_out), "verify attn");
                 }
                 if (w.post_operator_norm) {
                     CK(call_gemv_multi(w.qs[W_O], w.sc[W_O], w.sc_f16[W_O], d_pattn_, d_pop_, H_, nH_ * D_), "verify o_proj");
@@ -1484,20 +1530,17 @@ private:
             CK(K::rmsnorm_batched(d_px_, final_norm_, d_pxn_, B, H_, eps_, st), "verify final_norm");
         }
         const uint16_t* hsc = static_cast<const uint16_t*>(head_sc_);
-        float* s2_bval = d_bval_ + K::kLmHeadPlanarCands;
-        int*   s2_bidx = d_bidx_ + K::kLmHeadPlanarCands;
-        int*   done_cnt = d_bidx_ + K::kLmHeadPlanarCands + K::kLmHeadStage2Blocks;
-        CK(K::lmhead_planar_s1_multi(head_qs_, hsc, d_pxn_, d_vlogits_, d_vcand_val_, d_vcand_idx_, V_, H_, B, st, done_cnt), "verify lmhead_s1");
-        for (int b = 0; b < B; ++b) {
-            CK(K::lmhead_planar_s2(head_qs_, hsc,
-                                   d_pxn_ + (size_t)b * (size_t)H_,
-                                   d_vcand_val_ + (size_t)b * (size_t)K::kLmHeadPlanarCands,
-                                   d_vcand_idx_ + (size_t)b * (size_t)K::kLmHeadPlanarCands,
-                                   d_vlogits_ + (size_t)b * (size_t)V_,
-                                   s2_bval, s2_bidx, done_cnt,
-                                   want_argmax ? (d_vsample_ + b) : nullptr,
-                                   V_, H_, st), "verify lmhead_s2");
-        }
+        const int d0 = (B > 1) ? static_cast<int>(tokens[1]) : -1;
+        const int d1 = (B > 2) ? static_cast<int>(tokens[2]) : -1;
+        const int d2 = (B > 3) ? static_cast<int>(tokens[3]) : -1;
+        float* vlogits_ptr = write_logits ? d_vlogits_ : nullptr;
+        CK(K::lmhead_planar_s1_multi(head_qs_, hsc, d_pxn_, vlogits_ptr, d_vcand_val_, d_vcand_idx_,
+                                     V_, H_, B, st, d_vdone_cnt_, write_logits,
+                                     K::kLmHeadPlanarCandStride, d0, d1, d2), "verify lmhead_s1");
+        CK(K::lmhead_planar_s2_multi(head_qs_, hsc, d_pxn_, d_vcand_val_, d_vcand_idx_,
+                                     vlogits_ptr, d_vs2_bval_, d_vs2_bidx_, d_vdone_cnt_,
+                                     want_argmax ? d_vsample_ : nullptr,
+                                     V_, H_, B, K::kLmHeadPlanarCandStride, d0, d1, d2, st), "verify lmhead_s2");
 
         if (mark_pending) {
             verify_B_ = B;
@@ -1578,10 +1621,10 @@ private:
     float *d_px_ = nullptr, *d_pxn_ = nullptr, *d_pop_ = nullptr, *d_pq_ = nullptr, *d_pk_ = nullptr,
           *d_pv_ = nullptr, *d_pattn_ = nullptr, *d_pgate_ = nullptr, *d_pup_ = nullptr,
           *d_pbcx_ = nullptr, *d_pconvy_ = nullptr, *d_pcs_ = nullptr, *d_pcs_local_ = nullptr;
-    float *d_verify_conv_ring_ = nullptr, *d_vlogits_ = nullptr, *d_vcand_val_ = nullptr;
+    float *d_verify_conv_ring_ = nullptr, *d_vlogits_ = nullptr, *d_vcand_val_ = nullptr, *d_vs2_bval_ = nullptr;
     uint32_t *d_ptok_ = nullptr, *d_pen_tokens_ = nullptr;
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
-    int *d_vcand_idx_ = nullptr, *d_vsample_ = nullptr;
+    int *d_vcand_idx_ = nullptr, *d_vs2_bidx_ = nullptr, *d_vdone_cnt_ = nullptr, *d_vsample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
     uint64_t snapshot_sample_counter_ = 0, snapshot_last_seed_ = ~0ull;
     uint64_t verify_base_counter_ = 0;
