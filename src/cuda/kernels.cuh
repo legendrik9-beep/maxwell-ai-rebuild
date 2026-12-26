@@ -74,10 +74,10 @@ cudaError_t gateup_swiglu_q4(const uint32_t* gq, const uint16_t* gs, const uint3
                              const float* x, const float* norm_w, float* out, int M, int K, float eps, cudaStream_t st);
 // F6: final RMSNorm (1 block, xn -> scratch, K <= 4096) then LM head (Q4_S/Q8_S/Q4_S_F16/Q8_S_F16/Q8_SP_F16)
 //     reading xn + logit write + per-block argmax partials (or direct out_argmax[0] in Stage 2 for Q8_SP_F16).
-static constexpr int kLmHeadPlanarBlocks = 132;
-static constexpr int kLmHeadPlanarTopM   = 16;
-static constexpr int kLmHeadPlanarCands  = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2112
-static constexpr int kLmHeadStage2Blocks = 24;
+static constexpr int kLmHeadPlanarBlocks     = 132;
+static constexpr int kLmHeadPlanarTopM       = 16;
+static constexpr int kLmHeadPlanarCands      = kLmHeadPlanarBlocks * kLmHeadPlanarTopM; // 2112 (16B-aligned)
+static constexpr int kLmHeadStage2Blocks     = 24;
 
 cudaError_t final_rms_norm(const float* x, const float* norm_w, float* xn, int K, float eps, cudaStream_t st);
 int         lmhead_num_blocks(int M);
@@ -94,6 +94,12 @@ cudaError_t argmax_logits(const float* logits, int V, int* out_idx, cudaStream_t
 // GPU sampling (temperature / top-k / top-p), single block; result token written to out[0].
 cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
                           uint64_t seed, uint64_t counter, int* out, cudaStream_t st);
+// Stage-2-only candidate GPU sampler (gridDim.x = B, 1 block x 256 threads per slot, 0 B spill):
+// Samples directly over exact Stage-2 refined candidates (cand_val, cand_idx) for B=1 and B=2..4.
+// Slot b uses RNG counter (base_counter + b) and writes sampled token ID to out[b].
+cudaError_t sample_candidates(const float* cand_val, const int* cand_idx, int n_cands, int cand_stride,
+                              int V, int B, float temperature, int top_k, float top_p,
+                              uint64_t seed, uint64_t base_counter, int* out, cudaStream_t st);
 void fused_print_attrs();
 int  planar_lmhead_max_spill_bytes();
 
@@ -138,6 +144,10 @@ int gemm_prefill_min_blocks_per_smm();
 // For dtype == 5 (planar Q8_SP_F16), pass V = total rows in embed.
 cudaError_t embed_lookup_batched(int dtype, const void* qs, const void* scales,
                                  const uint32_t* tokens, float* x, int C, int H, cudaStream_t st, int V = 0);
+// By-value verify embedding lookup for B <= 4 (eliminates H2D token memcpy).
+cudaError_t embed_lookup_verify(int dtype, const void* qs, const void* scales,
+                                uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
+                                float* x, int B, int H, cudaStream_t st, int V = 0);
 // Batched RoPE cos/sin table for positions start_pos .. start_pos+C-1 (computed in double using host-precomputed inv_freq).
 // cs layout: [C, D] where [c, 0..D/2) = cos, [c, D/2..D) = sin. rotary_pairs < 0 defaults to D/2.
 cudaError_t rope_table_batched(int start_pos, int C, const double* inv_freq, int D, float* cs, cudaStream_t st,
@@ -165,6 +175,13 @@ cudaError_t attention_prefill_i8(const float* q, const int8_t* kc, const float* 
                                  const int8_t* vc, const float* vc_sc, float* out,
                                  int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
                                  int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
+// Split-K GQA-4:1 Verify Attention for SpecDec B=2..4 (D == 128, INT8 KV, 1x KV-cache read across all B tokens).
+// part_o: [B * nH * kAttnMaxSplits * D], part_m/part_l: [B * nH * kAttnMaxSplits]; attn_gate: raw dot [B, nH].
+cudaError_t attention_verify_i8(const float* q, const int8_t* kc, const float* kc_sc,
+                                const int8_t* vc, const float* vc_sc, float* out,
+                                float* part_o, float* part_m, float* part_l,
+                                int start_pos, int B, int max_seq, int nH, int nKV, cudaStream_t st,
+                                int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
 // Batched in-place SwiGLU: gate[i] = silu(gate[i]) * up[i] for i in 0..n_elems-1.
 cudaError_t swiglu_batched(float* gate, const float* up, int n_elems, cudaStream_t st);
 
@@ -210,19 +227,40 @@ cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const float* gs, const ui
 cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const uint16_t* gs, const uint32_t* uq, const uint16_t* us,
                                    const float* x, float* out, int M, int K, int B, cudaStream_t st = 0);
 
+// Fused multi-vector Q/K/V (+ optional attention gate raw dot product) for SpecDec verify (B = 2, 3, 4):
+cudaError_t qkv_fused_q4_multi(const uint32_t* const qs[3], const float* const sc[3],
+                               const float* x, float* y_q, float* y_k, float* y_v,
+                               int Mq, int Mk, int K, int B, cudaStream_t st = 0,
+                               const float* gate_proj = nullptr, float* gate_out = nullptr, int n_gate = 0);
+cudaError_t qkv_fused_q4_multi(const uint32_t* const qs[3], const uint16_t* const sc[3],
+                               const float* x, float* y_q, float* y_k, float* y_v,
+                               int Mq, int Mk, int K, int B, cudaStream_t st = 0,
+                               const float* gate_proj = nullptr, float* gate_out = nullptr, int n_gate = 0);
+
 // Planar Q8_SP_F16 Stage-1 coarse scan:
 // B == 1 dispatches v2.3 k_lmhead_planar_s1 (cand_idx must have >= lmhead_scratch_elems(M) ints).
-// B == 2, 3, 4 dispatches k_lmhead_planar_s1_multi<B> (cand_val/cand_idx: [B, kLmHeadPlanarCands]).
+// B == 2, 3, 4 dispatches k_lmhead_planar_s1_multi<B, WRITE_COARSE> (cand_val/cand_idx: [B, kLmHeadPlanarCands]).
 cudaError_t lmhead_planar_s1_multi(const void* hi_qs, const uint16_t* scales, const float* xn,
                                    float* logits, float* cand_val, int* cand_idx,
-                                   int M, int K, int B, cudaStream_t st = 0, int* done_cnt = nullptr);
+                                   int M, int K, int B, cudaStream_t st = 0, int* done_cnt = nullptr,
+                                   bool write_coarse = true);
 
 // Planar Q8_SP_F16 Stage-2 exact FP32 refinement for a single slot (2112 candidates + optional argmax):
 cudaError_t lmhead_planar_s2(const void* qs, const uint16_t* scales, const float* xn,
-                             const float* cand_val, const int* cand_idx,
+                             float* cand_val, const int* cand_idx,
                              float* logits, float* s2_bval, int* s2_bidx,
                              int* done_cnt, int* out_argmax,
                              int M, int K, cudaStream_t st = 0);
+
+// Batched Planar Q8_SP_F16 Stage-2 exact FP32 refinement across all B slots in 1 launch (gridDim.y = B),
+// with optional logits write (logits == nullptr skips global scatter).
+// Updates cand_val[b * kLmHeadPlanarCands + c] in-place with exact Q8 logits for k_sample_candidates.
+cudaError_t lmhead_planar_s2_multi(const void* qs, const uint16_t* scales, const float* xn,
+                                   float* cand_val, const int* cand_idx,
+                                   float* logits, float* s2_bval, int* s2_bidx,
+                                   int* done_cnt, int* out_argmax,
+                                   int M, int K, int B,
+                                   cudaStream_t st = 0);
 
 // SpecDec ShortConv verify (non-mutating on conv_state; writes [conv_hist + B, D] to conv_ring):
 cudaError_t shortconv_verify(const float* bcx, const float* conv_w, const float* conv_bias,

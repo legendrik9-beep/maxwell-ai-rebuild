@@ -3014,21 +3014,38 @@ static int run_v30_specdec_gate(bool run_ab = false) {
             if (!ok) ++local_fails;
         }
 
-        // Timing B=1..4
+        // Timing B=1..4 (write_coarse=true and write_coarse=false)
         const int WARM = 6, ITERS = 20;
+        double t_lmhead_nc[5] = {0, 0, 0, 0, 0};
         for (int B = 1; B <= 4; ++B) {
             for (int i = 0; i < WARM; ++i)
                 CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, d_log_got, d_cv_got,
-                                                    B == 1 ? d_ci_ref : d_ci_got, M, K, B, 0));
+                                                    B == 1 ? d_ci_ref : d_ci_got, M, K, B, 0, nullptr, true));
             CK(cudaDeviceSynchronize());
             CK(cudaEventRecord(e0));
             for (int i = 0; i < ITERS; ++i)
                 CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, d_log_got, d_cv_got,
-                                                    B == 1 ? d_ci_ref : d_ci_got, M, K, B, 0));
+                                                    B == 1 ? d_ci_ref : d_ci_got, M, K, B, 0, nullptr, true));
             CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
             float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
             t_lmhead[B] = (double)ms / (double)ITERS;
+
+            if (B >= 2) {
+                for (int i = 0; i < WARM; ++i)
+                    CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, nullptr, d_cv_got,
+                                                        d_ci_got, M, K, B, 0, nullptr, false));
+                CK(cudaDeviceSynchronize());
+                CK(cudaEventRecord(e0));
+                for (int i = 0; i < ITERS; ++i)
+                    CK(mxw_cuda::lmhead_planar_s1_multi(d_hi, d_sc, d_xn, nullptr, d_cv_got,
+                                                        d_ci_got, M, K, B, 0, nullptr, false));
+                CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+                ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+                t_lmhead_nc[B] = (double)ms / (double)ITERS;
+            }
         }
+        printf("  lmhead_s1_multi WRITE_COARSE=false | B=2: %.3f ms | B=3: %.3f ms | B=4: %.3f ms\n",
+               t_lmhead_nc[2], t_lmhead_nc[3], t_lmhead_nc[4]);
 
         cudaFree(d_hi); cudaFree(d_sc); cudaFree(d_xn);
         cudaFree(d_log_ref); cudaFree(d_log_got);
