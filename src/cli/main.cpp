@@ -1679,10 +1679,26 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     bool think_forced = false;
     constexpr uint32_t kDefaultThinkSafetyLimit = 1024u;
     constexpr uint32_t kNoThinkSafetyLimit = 128u;
-    const uint32_t effective_think_limit =
+    constexpr uint32_t kMinAnswerReserve = 256u;
+    const std::vector<uint32_t> force_close_nl_tokens = tok.encode("\n");
+    const uint32_t close_overhead = static_cast<uint32_t>(force_close_nl_tokens.size()) + 4u;
+    const uint32_t requested_think_limit =
         !think_enabled ? kNoThinkSafetyLimit
                        : ((think_budget > 0) ? think_budget : kDefaultThinkSafetyLimit);
-    const std::vector<uint32_t> force_close_nl_tokens = tok.encode("\n");
+    uint32_t effective_think_limit = requested_think_limit;
+    if (think_enabled) {
+        const uint32_t remaining_ctx =
+            (base_opts.max_seq > state.current_pos + 1u)
+                ? (base_opts.max_seq - state.current_pos - 1u)
+                : 0u;
+        const uint32_t answer_reserve =
+            (max_tokens < kMinAnswerReserve ? max_tokens : kMinAnswerReserve) + close_overhead;
+        const uint32_t max_safe_think =
+            (remaining_ctx > answer_reserve) ? (remaining_ctx - answer_reserve) : 0u;
+        if (effective_think_limit > max_safe_think) {
+            effective_think_limit = max_safe_think;
+        }
+    }
     const size_t total_gen_limit =
         static_cast<size_t>(max_tokens) + static_cast<size_t>(effective_think_limit) +
         force_close_nl_tokens.size() + 4u;
@@ -1690,7 +1706,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     std::vector<uint32_t> generated_ids;
     if (think_enabled) {
         const size_t reserve_n = static_cast<size_t>(max_tokens) +
-                                 static_cast<size_t>(think_budget > 0 ? think_budget : 256u) + 2u;
+                                 static_cast<size_t>(effective_think_limit) + 2u;
         generated_ids.reserve(reserve_n);
     }
 

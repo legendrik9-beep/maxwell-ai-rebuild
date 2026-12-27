@@ -5,12 +5,18 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <random>
 #include <vector>
 
 namespace mxw {
 
 namespace {
+
+inline uint64_t splitmix64_cpu(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
 
 inline float rms_norm_scale(const float* x, uint32_t n, float eps) {
     double ss = 0.0;
@@ -596,6 +602,10 @@ public:
         kv_bytes += 2ull * conv_slots * sizeof(float);
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
+        snapshot_sample_counter_ = 0;
+        snapshot_last_seed_ = ~0ull;
+        sample_counter_ = 0;
+        last_seed_ = ~0ull;
 
         mem_.weights_bytes = file_.file_size() - h.data_offset;
         mem_.kv_cache_bytes = kv_bytes;
@@ -612,12 +622,15 @@ public:
         std::fill(conv_state_.begin(), conv_state_.end(), 0.0f);
         std::fill(history_.begin(), history_.end(), kInvalidToken);
         history_len_ = 0;
+        sample_counter_ = 0;
+        last_seed_ = ~0ull;
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
+        snapshot_sample_counter_ = 0;
+        snapshot_last_seed_ = ~0ull;
     }
 
     bool save_state_snapshot() override {
-        if (num_conv_ == 0 && num_swa_attn_ == 0) return true;
         if (!conv_state_.empty()) {
             std::memcpy(conv_state_snap_.data(), conv_state_.data(), conv_state_.size() * sizeof(float));
         }
@@ -625,13 +638,14 @@ public:
             swa_kv_snap_.copy_from(swa_kv_);
         }
         snapshot_history_len_ = history_len_;
+        snapshot_sample_counter_ = sample_counter_;
+        snapshot_last_seed_ = last_seed_;
         snapshot_valid_ = true;
         return true;
     }
 
     bool restore_state_snapshot() override {
-        if (num_conv_ == 0 && num_swa_attn_ == 0) return true;
-        if (!snapshot_valid_) return false;
+        if (!snapshot_valid_) return (num_conv_ == 0 && num_swa_attn_ == 0);
         if (!conv_state_.empty()) {
             std::memcpy(conv_state_.data(), conv_state_snap_.data(), conv_state_.size() * sizeof(float));
         }
@@ -639,6 +653,8 @@ public:
             swa_kv_.copy_from(swa_kv_snap_);
         }
         history_len_ = snapshot_history_len_;
+        sample_counter_ = snapshot_sample_counter_;
+        last_seed_ = snapshot_last_seed_;
         return true;
     }
 
@@ -880,7 +896,9 @@ public:
     uint32_t sample_next_token(const SamplingParams& params) override {
         const size_t V = logits_.size();
         if (V == 0) return kInvalidToken;
-        if (!(params.repetition_penalty > 0.0f) ||
+        if (!std::isfinite(params.temperature) || params.temperature < 0.0f ||
+            !std::isfinite(params.top_p) || params.top_p < 0.0f || params.top_p > 1.0f ||
+            !(params.repetition_penalty > 0.0f) ||
             !std::isfinite(params.repetition_penalty) ||
             !std::isfinite(params.presence_penalty)) {
             return kInvalidToken;
@@ -909,35 +927,99 @@ public:
 
         if (params.temperature <= 0.0f || params.top_k == 1) {
             uint32_t best = 0;
-            float best_val = logits_[0];
-            for (size_t i = 1; i < V; ++i) {
-                if (logits_[i] > best_val) {
-                    best_val = logits_[i];
+            float best_val = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < V; ++i) {
+                const float v = logits_[i];
+                if (std::isfinite(v) && v > best_val) {
+                    best_val = v;
                     best = static_cast<uint32_t>(i);
                 }
             }
             return best;
         }
 
-        // Non-greedy fallback sampling (no allocation? keep simple deterministic argmax-like path)
-        float max_l = logits_[0];
-        for (size_t i = 1; i < V; ++i) {
-            if (logits_[i] > max_l) max_l = logits_[i];
+        if (params.seed != last_seed_) {
+            last_seed_ = params.seed;
+            sample_counter_ = 0;
         }
-        const float inv_t = 1.0f / params.temperature;
-        std::mt19937_64 rng(params.seed);
-        std::uniform_real_distribution<double> dist(0.0, 1.0);
-        double sum = 0.0;
+        const uint64_t counter = sample_counter_++;
+
+        struct Cand {
+            float val;
+            uint32_t idx;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(V);
         for (size_t i = 0; i < V; ++i) {
-            sum += std::exp(static_cast<double>((logits_[i] - max_l) * inv_t));
+            const float v = logits_[i];
+            if (std::isfinite(v)) {
+                cands.push_back(Cand{v, static_cast<uint32_t>(i)});
+            }
         }
-        double target = dist(rng) * sum;
+        if (cands.empty()) return 0u;
+
+        const auto better = [](const Cand& a, const Cand& b) {
+            return (a.val > b.val) || (a.val == b.val && a.idx < b.idx);
+        };
+
+        const size_t n_finite = cands.size();
+        size_t k_eff = n_finite;
+        bool sorted = false;
+        if (params.top_k > 0 && static_cast<size_t>(params.top_k) < n_finite) {
+            k_eff = static_cast<size_t>(params.top_k);
+            std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k_eff), cands.end(), better);
+            cands.resize(k_eff);
+            sorted = true;
+        } else if (params.top_p < 1.0f) {
+            std::sort(cands.begin(), cands.end(), better);
+            sorted = true;
+        }
+
+        if (params.top_p <= 0.0f || k_eff == 1) {
+            if (!sorted) {
+                auto it = std::min_element(cands.begin(), cands.end(), better);
+                return it->idx;
+            }
+            return cands[0].idx;
+        }
+
+        float max_l = cands[0].val;
+        if (!sorted) {
+            for (size_t i = 1; i < k_eff; ++i) {
+                if (cands[i].val > max_l) max_l = cands[i].val;
+            }
+        }
+
+        const double inv_t = 1.0 / static_cast<double>(params.temperature);
+        std::vector<double> cdf(k_eff);
         double acc = 0.0;
-        for (size_t i = 0; i < V; ++i) {
-            acc += std::exp(static_cast<double>((logits_[i] - max_l) * inv_t));
-            if (acc >= target) return static_cast<uint32_t>(i);
+        for (size_t i = 0; i < k_eff; ++i) {
+            acc += std::exp(static_cast<double>(cands[i].val - max_l) * inv_t);
+            cdf[i] = acc;
         }
-        return static_cast<uint32_t>(V - 1);
+
+        size_t m = k_eff;
+        if (params.top_p < 1.0f && acc > 0.0) {
+            const double target = static_cast<double>(params.top_p) * acc;
+            size_t l = 0, r = k_eff - 1;
+            while (l < r) {
+                const size_t mid = (l + r) >> 1;
+                if (cdf[mid] >= target) r = mid;
+                else l = mid + 1;
+            }
+            m = l + 1;
+        }
+
+        const double u01 = static_cast<double>(splitmix64_cpu(params.seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) *
+                           (1.0 / 16777216.0);
+        const double u = u01 * cdf[m - 1];
+        size_t l = 0, r = m - 1;
+        while (l < r) {
+            const size_t mid = (l + r) >> 1;
+            if (cdf[mid] > u) r = mid;
+            else l = mid + 1;
+        }
+        return cands[l].idx;
     }
 
     bool copy_logits(float* out_logits, size_t vocab_size) const override {
@@ -983,6 +1065,10 @@ private:
     std::vector<float> conv_state_snap_;
     bool snapshot_valid_ = false;
     size_t snapshot_history_len_ = 0;
+    uint64_t sample_counter_ = 0;
+    uint64_t last_seed_ = ~0ull;
+    uint64_t snapshot_sample_counter_ = 0;
+    uint64_t snapshot_last_seed_ = ~0ull;
 
     std::vector<uint32_t> history_;
     std::vector<uint32_t> seen_stamp_;

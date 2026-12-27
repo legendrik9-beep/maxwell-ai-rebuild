@@ -89,11 +89,27 @@ cudaError_t argmax_final(const float* blk_val, const int* blk_idx, int n, int* o
 // In-place presence & repetition penalties on deduplicated token IDs.
 cudaError_t apply_penalties(float* logits, int V, const uint32_t* unique_tokens, int n_tokens,
                             float presence_penalty, float repetition_penalty, cudaStream_t st);
+// In-place presence & repetition penalties on Stage-2 refined candidates (B=1..4, 0 B spill).
+cudaError_t apply_penalties_candidates(float* cand_val, const int* cand_idx, int n_cands, int cand_stride,
+                                       int B, const uint32_t* unique_tokens,
+                                       int n0, int n1, int n2, int n3,
+                                       float presence_penalty, float repetition_penalty, cudaStream_t st);
 // Direct argmax over logits[0..V) (used for greedy decode when penalties invalidate F6 argmax).
 cudaError_t argmax_logits(const float* logits, int V, int* out_idx, cudaStream_t st);
-// GPU sampling (temperature / top-k / top-p), single block; result token written to out[0].
+// Per-engine device scratch for sample_logits (zeroed on load / reset_kv_cache).
+static constexpr int kSampleBlocks = 24;
+static constexpr int kSampleTopK   = 64;
+struct SampleScratch {
+    float m[kSampleBlocks];
+    float z[kSampleBlocks];
+    float val[kSampleBlocks][kSampleTopK];
+    int   idx[kSampleBlocks][kSampleTopK];
+    int   done;
+    int   need_fb;
+};
+// GPU sampling (temperature / top-k / top-p), 24 blocks + conditional fallback; result token written to out[0].
 cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
-                          uint64_t seed, uint64_t counter, int* out, cudaStream_t st);
+                          uint64_t seed, uint64_t counter, int* out, SampleScratch* scratch, cudaStream_t st);
 // Stage-2-only candidate GPU sampler (gridDim.x = B, 1 block x 256 threads per slot, 0 B spill):
 // Samples directly over exact Stage-2 refined candidates (cand_val, cand_idx) for B=1 and B=2..4.
 // Slot b uses RNG counter (base_counter + b) and writes sampled token ID to out[b].
@@ -176,7 +192,7 @@ cudaError_t attention_prefill_i8(const float* q, const int8_t* kc, const float* 
                                  int start_pos, int C, int max_seq, int nH, int nKV, cudaStream_t st,
                                  int sliding_window = 0, int kv_ring_size = 0, const float* attn_gate = nullptr);
 // Split-K GQA-4:1 Verify Attention for SpecDec B=2..4 (D == 128, INT8 KV, 1x KV-cache read across all B tokens).
-// part_o: [B * nH * kAttnMaxSplits * D], part_m/part_l: [B * nH * kAttnMaxSplits]; attn_gate: raw dot [B, nH].
+// part_o: [B * nH * kAttnMaxSplits * D], part_m/part_l: [B * nH * kAttnMaxSplits]; attn_gate: pre-sigmoided [B, nH].
 cudaError_t attention_verify_i8(const float* q, const int8_t* kc, const float* kc_sc,
                                 const int8_t* vc, const float* vc_sc, float* out,
                                 float* part_o, float* part_m, float* part_l,
@@ -227,7 +243,7 @@ cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const float* gs, const ui
 cudaError_t gateup_swiglu_q4_multi(const uint32_t* gq, const uint16_t* gs, const uint32_t* uq, const uint16_t* us,
                                    const float* x, float* out, int M, int K, int B, cudaStream_t st = 0);
 
-// Fused multi-vector Q/K/V (+ optional attention gate raw dot product) for SpecDec verify (B = 2, 3, 4):
+// Fused multi-vector Q/K/V (+ optional pre-sigmoided attention gate) for SpecDec verify (B = 2, 3, 4):
 cudaError_t qkv_fused_q4_multi(const uint32_t* const qs[3], const float* const sc[3],
                                const float* x, float* y_q, float* y_k, float* y_v,
                                int Mq, int Mk, int K, int B, cudaStream_t st = 0,

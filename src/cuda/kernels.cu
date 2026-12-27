@@ -613,7 +613,7 @@ __device__ __forceinline__ void write_kv_i8(const float vals[4], int8_t* dst_q, 
     }
 }
 
-template <bool INT8>
+template <bool INT8, bool HAS_QKNORM>
 __global__ void __launch_bounds__(128)
 k_qknorm_rope_kv(float* qkv, const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ cs,
                  void* kc, float* kc_sc, void* vc, float* vc_sc,
@@ -640,14 +640,23 @@ k_qknorm_rope_kv(float* qkv, const float* __restrict__ qn, const float* __restri
     }
     const bool isq = u < nH;
     float* p = qkv + (size_t)u * D;           // q heads first, k heads right after
-    const float* nwt = isq ? qn : kn;
-    float v[4]; float ss = 0.f;
+    float v[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { v[i] = p[lane + 32 * i]; ss = fmaf(v[i], v[i], ss); }
-    ss = warp_sum(ss);
-    const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+    for (int i = 0; i < 4; ++i) v[i] = p[lane + 32 * i];
+    if constexpr (HAS_QKNORM) {
+        const float* nwt = isq ? qn : kn;
+        if (nwt) {
+            float ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = v[i] * inv * __ldg(&nwt[lane + 32 * i]);
+            for (int i = 0; i < 4; ++i) ss = fmaf(v[i], v[i], ss);
+            ss = warp_sum(ss);
+            const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = v[i] * inv * __ldg(&nwt[lane + 32 * i]);
+        }
+    } else {
+        (void)qn; (void)kn; (void)eps;
+    }
     float o[4];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -685,8 +694,13 @@ cudaError_t qknorm_rope_kv(float* qkv, const float* q_norm, const float* k_norm,
     const int kv_stride = (kv_ring_size > 0) ? kv_ring_size : max_seq;
     const int kv_slot   = (kv_ring_size > 0) ? (pos % kv_ring_size) : pos;
     const int units = nH + 2 * nKV;
-    k_qknorm_rope_kv<false><<<(units + 3) / 4, 128, 0, st>>>(qkv, q_norm, k_norm, cs, kc, nullptr, vc, nullptr,
-                                                             kv_slot, kv_stride, nH, nKV, rotary_pairs, eps);
+    if (q_norm != nullptr || k_norm != nullptr) {
+        k_qknorm_rope_kv<false, true><<<(units + 3) / 4, 128, 0, st>>>(qkv, q_norm, k_norm, cs, kc, nullptr, vc, nullptr,
+                                                                       kv_slot, kv_stride, nH, nKV, rotary_pairs, eps);
+    } else {
+        k_qknorm_rope_kv<false, false><<<(units + 3) / 4, 128, 0, st>>>(qkv, nullptr, nullptr, cs, kc, nullptr, vc, nullptr,
+                                                                        kv_slot, kv_stride, nH, nKV, rotary_pairs, eps);
+    }
     return cudaGetLastError();
 }
 cudaError_t qknorm_rope_kv_i8(float* qkv, const float* q_norm, const float* k_norm, const float* cs,
@@ -700,8 +714,13 @@ cudaError_t qknorm_rope_kv_i8(float* qkv, const float* q_norm, const float* k_no
     const int kv_stride = (kv_ring_size > 0) ? kv_ring_size : max_seq;
     const int kv_slot   = (kv_ring_size > 0) ? (pos % kv_ring_size) : pos;
     const int units = nH + 2 * nKV;
-    k_qknorm_rope_kv<true><<<(units + 3) / 4, 128, 0, st>>>(qkv, q_norm, k_norm, cs, kc, kc_sc, vc, vc_sc,
-                                                            kv_slot, kv_stride, nH, nKV, rotary_pairs, eps);
+    if (q_norm != nullptr || k_norm != nullptr) {
+        k_qknorm_rope_kv<true, true><<<(units + 3) / 4, 128, 0, st>>>(qkv, q_norm, k_norm, cs, kc, kc_sc, vc, vc_sc,
+                                                                      kv_slot, kv_stride, nH, nKV, rotary_pairs, eps);
+    } else {
+        k_qknorm_rope_kv<true, false><<<(units + 3) / 4, 128, 0, st>>>(qkv, nullptr, nullptr, cs, kc, kc_sc, vc, vc_sc,
+                                                                       kv_slot, kv_stride, nH, nKV, rotary_pairs, eps);
+    }
     return cudaGetLastError();
 }
 
@@ -1777,6 +1796,70 @@ cudaError_t apply_penalties(float* logits, int V, const uint32_t* unique_tokens,
     return cudaGetLastError();
 }
 
+// ---- In-place presence & repetition penalties on Stage-2 exact candidates (B=1..4, 0 B spill) ----
+__global__ void __launch_bounds__(256, 4)
+k_apply_penalties_candidates(float* __restrict__ cand_val, const int* __restrict__ cand_idx,
+                             int n_cands, int cand_stride,
+                             const uint32_t* __restrict__ unique_tokens,
+                             int n0, int n1, int n2, int n3,
+                             float presence_penalty, float repetition_penalty) {
+    __shared__ uint32_t s_tok[256];
+    const int b_slot = blockIdx.y;
+    const int n_tok = (b_slot == 0) ? n0 : ((b_slot == 1) ? n1 : ((b_slot == 2) ? n2 : n3));
+    if (n_tok <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int c = blockIdx.x * 256 + tid;
+    const int* __restrict__ ci = cand_idx + (size_t)b_slot * cand_stride;
+    const int r = (c < n_cands) ? ci[c] : -1;
+    const uint32_t ur = (r >= 0) ? (uint32_t)r : 0xffffffffu;
+
+    bool found = false;
+    for (int base = 0; base < n_tok; base += 256) {
+        const int lim = min(256, n_tok - base);
+        if (tid < lim) s_tok[tid] = __ldg(&unique_tokens[base + tid]);
+        __syncthreads();
+        if (!found && r >= 0) {
+            for (int j = 0; j < lim; ++j) {
+                if (s_tok[j] == ur) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (found) {
+        float* __restrict__ cv = cand_val + (size_t)b_slot * cand_stride;
+        float l = cv[c];
+        if (repetition_penalty != 1.0f) {
+            l = (l > 0.0f) ? (l / repetition_penalty) : (l * repetition_penalty);
+        }
+        if (presence_penalty != 0.0f) {
+            l -= presence_penalty;
+        }
+        cv[c] = l;
+    }
+}
+
+cudaError_t apply_penalties_candidates(float* cand_val, const int* cand_idx, int n_cands, int cand_stride,
+                                       int B, const uint32_t* unique_tokens,
+                                       int n0, int n1, int n2, int n3,
+                                       float presence_penalty, float repetition_penalty, cudaStream_t st) {
+    if (!cand_val || !cand_idx || n_cands <= 0 || cand_stride < n_cands || B < 1 || B > 4 ||
+        !(repetition_penalty > 0.0f))
+        return cudaErrorInvalidValue;
+    const int max_n = max(max(n0, n1), max(n2, n3));
+    if (max_n <= 0 || (presence_penalty == 0.0f && repetition_penalty == 1.0f)) return cudaSuccess;
+    if (!unique_tokens) return cudaErrorInvalidValue;
+    const dim3 grid((n_cands + 255) / 256, B);
+    k_apply_penalties_candidates<<<grid, 256, 0, st>>>(
+        cand_val, cand_idx, n_cands, cand_stride, unique_tokens, n0, n1, n2, n3,
+        presence_penalty, repetition_penalty);
+    return cudaGetLastError();
+}
+
 // ---- Direct argmax over logits[0..V) (recomputes greedy token after penalties) ----
 __global__ void __launch_bounds__(1024, 1)
 k_argmax_logits(const float* __restrict__ logits, int V, int* __restrict__ out) {
@@ -1860,16 +1943,6 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t z) {
 __device__ __forceinline__ bool cand_better(float va, int ia, float vb, int ib) {
     return (va > vb) || (va == vb && ia < ib);
 }
-static constexpr int kSampleBlocks = 24;
-static constexpr int kSampleTopK   = 64;
-// Single-stream sampler scratch shared between k_sample and k_sample_fallback
-// (serialized on one CUDA stream; intentionally static to avoid extra pointer args / spill).
-__device__ float d_sample_m[kSampleBlocks];
-__device__ float d_sample_z[kSampleBlocks];
-__device__ float d_sample_val[kSampleBlocks][kSampleTopK];
-__device__ int   d_sample_idx[kSampleBlocks][kSampleTopK];
-__device__ int   d_sample_done    = 0;
-__device__ int   d_sample_need_fb = 0;
 
 __device__ __forceinline__ void online_softmax_add(float l, float inv_t, float& m, float& z) {
     if (!isfinite(l)) return;
@@ -1969,7 +2042,7 @@ __device__ __forceinline__ void warp_top64_try_lane_val(float val, int idx,
 // and the last block reduces globally and samples directly when top_k <= 64 or top_p nucleus fits in Top-64.
 __global__ void __launch_bounds__(256, 4)
 k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float top_p,
-         uint64_t seed, uint64_t counter, int* __restrict__ out) {
+         uint64_t seed, uint64_t counter, int* __restrict__ out, SampleScratch* __restrict__ scratch) {
     __shared__ float w_val[8][kSampleTopK];
     __shared__ int   w_idx[8][kSampleTopK];
     __shared__ float w_m[8];
@@ -2055,8 +2128,8 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
             online_softmax_merge(om, oz, inv_t, bm, bz);
         }
         if (lane == 0) {
-            d_sample_m[bid] = bm;
-            d_sample_z[bid] = bz;
+            scratch->m[bid] = bm;
+            scratch->z[bid] = bz;
         }
 
         int ptr = 0;
@@ -2073,8 +2146,8 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
             }
             bw = __shfl_sync(0xffffffffu, bw, 0);
             if (lane == 0) {
-                d_sample_val[bid][k] = bv;
-                d_sample_idx[bid][k] = bi;
+                scratch->val[bid][k] = bv;
+                scratch->idx[bid][k] = bi;
             }
             if (lane == bw && bi != 0x7fffffff) ++ptr;
         }
@@ -2083,7 +2156,7 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
 
     if (tid == 0) {
         __threadfence();
-        is_last_blk = (atomicAdd(&d_sample_done, 1) == kSampleBlocks - 1);
+        is_last_blk = (atomicAdd(&scratch->done, 1) == kSampleBlocks - 1);
     }
     __syncthreads();
     if (!is_last_blk) return;
@@ -2091,8 +2164,8 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
     // Last block: global reduction across all kSampleBlocks blocks on warp 0
     if (warp == 0) {
         static_assert(kSampleBlocks <= 32, "kSampleBlocks must fit in one warp");
-        float gm = (lane < kSampleBlocks) ? static_cast<volatile const float*>(d_sample_m)[lane] : -INFINITY;
-        float gz = (lane < kSampleBlocks) ? static_cast<volatile const float*>(d_sample_z)[lane] : 0.0f;
+        float gm = (lane < kSampleBlocks) ? static_cast<volatile const float*>(scratch->m)[lane] : -INFINITY;
+        float gz = (lane < kSampleBlocks) ? static_cast<volatile const float*>(scratch->z)[lane] : 0.0f;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float om = __shfl_xor_sync(0xffffffffu, gm, o);
@@ -2104,10 +2177,10 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
         int ptr = 0;
         for (int k = 0; k < kSampleTopK; ++k) {
             float bv = (lane < kSampleBlocks && ptr < kSampleTopK)
-                           ? static_cast<volatile const float*>(d_sample_val[lane])[ptr]
+                           ? static_cast<volatile const float*>(scratch->val[lane])[ptr]
                            : -INFINITY;
             int   bi = (lane < kSampleBlocks && ptr < kSampleTopK)
-                           ? static_cast<volatile const int*>(d_sample_idx[lane])[ptr]
+                           ? static_cast<volatile const int*>(scratch->idx[lane])[ptr]
                            : 0x7fffffff;
             int   bb = lane;
 #pragma unroll
@@ -2126,10 +2199,10 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
         }
 
         if (lane == 0) {
-            d_sample_done = 0;
+            scratch->done = 0;
             if (!isfinite(gm)) {
                 out[0] = 0;
-                d_sample_need_fb = 0;
+                scratch->need_fb = 0;
                 return;
             }
             int n_valid = 0;
@@ -2142,12 +2215,12 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
             }
             if (n_valid == 0) {
                 out[0] = 0;
-                d_sample_need_fb = 0;
+                scratch->need_fb = 0;
                 return;
             }
             if (top_p <= 0.0f || top_k == 1 || n_valid == 1) {
                 out[0] = g_idx[0];
-                d_sample_need_fb = 0;
+                scratch->need_fb = 0;
                 return;
             }
 
@@ -2181,10 +2254,10 @@ k_sample(const float* __restrict__ logits, int V, float inv_t, int top_k, float 
                     else l = mid + 1;
                 }
                 out[0] = g_idx[l];
-                d_sample_need_fb = 0;
+                scratch->need_fb = 0;
             } else {
-                d_sample_m[0] = gm;
-                d_sample_need_fb = 1;
+                scratch->m[0] = gm;
+                scratch->need_fb = 1;
             }
         }
     }
@@ -2215,8 +2288,8 @@ __device__ __forceinline__ float block_red_256(float v, int op, float* sm) {
 // Early-exits immediately when k_sample already handled the draw.
 __global__ void __launch_bounds__(256, 4)
 k_sample_fallback(const float* __restrict__ logits, int V, float inv_t, int top_k, float top_p,
-                  uint64_t seed, uint64_t counter, int* __restrict__ out) {
-    if (d_sample_need_fb == 0) return;
+                  uint64_t seed, uint64_t counter, int* __restrict__ out, SampleScratch* __restrict__ scratch) {
+    if (scratch->need_fb == 0) return;
 
     __shared__ float sm[8];
     __shared__ float scan[256];
@@ -2224,9 +2297,9 @@ k_sample_fallback(const float* __restrict__ logits, int V, float inv_t, int top_
     __shared__ int   res;
 
     const int tid = threadIdx.x;
-    const float mx = d_sample_m[0];
+    const float mx = scratch->m[0];
     if (!isfinite(mx)) {
-        if (tid == 0) { out[0] = 0; d_sample_need_fb = 0; }
+        if (tid == 0) { out[0] = 0; scratch->need_fb = 0; }
         return;
     }
 
@@ -2379,24 +2452,24 @@ k_sample_fallback(const float* __restrict__ logits, int V, float inv_t, int top_
             int c = reinterpret_cast<int*>(sm)[0];
             for (int w = 1; w < 8; ++w) c = min(c, reinterpret_cast<int*>(sm)[w]);
             out[0] = (c < V) ? c : 0;
-            d_sample_need_fb = 0;
+            scratch->need_fb = 0;
         }
     } else if (tid == 0) {
         out[0] = res;
-        d_sample_need_fb = 0;
+        scratch->need_fb = 0;
     }
 }
 
 cudaError_t sample_logits(const float* logits, int V, float temperature, int top_k, float top_p,
-                          uint64_t seed, uint64_t counter, int* out, cudaStream_t st) {
-    if (!logits || !out || V <= 0 || !std::isfinite(temperature) || temperature <= 0.f ||
+                          uint64_t seed, uint64_t counter, int* out, SampleScratch* scratch, cudaStream_t st) {
+    if (!logits || !out || !scratch || V <= 0 || !std::isfinite(temperature) || temperature <= 0.f ||
         !std::isfinite(top_p) || top_p < 0.f || top_p > 1.f || top_k < 0)
         return cudaErrorInvalidValue;
     const float inv_t = 1.0f / temperature;
-    k_sample<<<kSampleBlocks, 256, 0, st>>>(logits, V, inv_t, top_k, top_p, seed, counter, out);
+    k_sample<<<kSampleBlocks, 256, 0, st>>>(logits, V, inv_t, top_k, top_p, seed, counter, out, scratch);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return e;
-    k_sample_fallback<<<1, 256, 0, st>>>(logits, V, inv_t, top_k, top_p, seed, counter, out);
+    k_sample_fallback<<<1, 256, 0, st>>>(logits, V, inv_t, top_k, top_p, seed, counter, out, scratch);
     return cudaGetLastError();
 }
 
@@ -2540,8 +2613,10 @@ void fused_print_attrs() {
         {"qkv_gate_f32",         (const void*)k_qkv_fused<float, true, true>},
         {"qkv_gate_f16",         (const void*)k_qkv_fused<uint16_t, true, true>},
         {"qkv_nonorm_gate_f16",  (const void*)k_qkv_fused<uint16_t, false, true>},
-        {"qknorm_kv_f32",        (const void*)k_qknorm_rope_kv<false>},
-        {"qknorm_kv_i8",         (const void*)k_qknorm_rope_kv<true>},
+        {"qknorm_kv_f32",        (const void*)k_qknorm_rope_kv<false, true>},
+        {"qknorm_kv_i8",         (const void*)k_qknorm_rope_kv<true, true>},
+        {"rope_kv_f32",          (const void*)k_qknorm_rope_kv<false, false>},
+        {"rope_kv_i8",           (const void*)k_qknorm_rope_kv<true, false>},
         {"attn_splitk_f32",      (const void*)k_attention_splitk<false, false>},
         {"attn_splitk_i8",       (const void*)k_attention_splitk<true, false>},
         {"attn_splitk_gqa4_f32", (const void*)k_attention_splitk_gqa4<false, false>},
@@ -2563,7 +2638,8 @@ void fused_print_attrs() {
         {"embed_q8sp",         (const void*)k_embed_q8sp_f16},
         {"sample",             (const void*)k_sample},
         {"sample_fallback",    (const void*)k_sample_fallback},
-        {"sample_candidates",  (const void*)k_sample_candidates}};
+        {"sample_candidates",  (const void*)k_sample_candidates},
+        {"pen_candidates",     (const void*)k_apply_penalties_candidates}};
     for (auto& k : e) {
         cudaFuncAttributes a; cudaFuncGetAttributes(&a, k.f);
         printf("  [attrs] %-18s regs=%d static_smem=%zu local(spill)=%zu B\n", k.n, a.numRegs,
@@ -3806,7 +3882,7 @@ cudaError_t rmsnorm_batched(const float* x, const float* norm_w, float* out, int
 }
 
 // ---- Batched per-head QK-RMSNorm + RoPE (in-place on q) + KV write (FP32 or INT8, Zero-Tail + Ring support) ----
-template <bool INT8>
+template <bool INT8, bool HAS_QKNORM>
 __global__ void __launch_bounds__(128)
 k_qknorm_rope_kv_batched(float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                          const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ cs,
@@ -3840,15 +3916,24 @@ k_qknorm_rope_kv_batched(float* __restrict__ q, const float* __restrict__ k, con
 
     const bool isq = u < nH;
     const float* src = isq ? (q + ((size_t)c * nH + u) * D) : (k + ((size_t)c * nKV + (u - nH)) * D);
-    const float* nwt = isq ? qn : kn;
     const float* csc = cs + (size_t)c * D;
-    float vv[4]; float ss = 0.f;
+    float vv[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { vv[i] = src[lane + 32 * i]; ss = fmaf(vv[i], vv[i], ss); }
-    ss = warp_sum(ss);
-    const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+    for (int i = 0; i < 4; ++i) vv[i] = src[lane + 32 * i];
+    if constexpr (HAS_QKNORM) {
+        const float* nwt = isq ? qn : kn;
+        if (nwt) {
+            float ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) vv[i] = vv[i] * inv * __ldg(&nwt[lane + 32 * i]);
+            for (int i = 0; i < 4; ++i) ss = fmaf(vv[i], vv[i], ss);
+            ss = warp_sum(ss);
+            const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) vv[i] = vv[i] * inv * __ldg(&nwt[lane + 32 * i]);
+        }
+    } else {
+        (void)qn; (void)kn; (void)eps;
+    }
     float o[4];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -3890,9 +3975,15 @@ cudaError_t qknorm_rope_kv_batched(float* q, const float* k, const float* v,
     const int kv_stride = (kv_ring_size > 0) ? kv_ring_size : max_seq;
     const int ring_mask = (kv_ring_size > 0 && (kv_ring_size & (kv_ring_size - 1)) == 0) ? (kv_ring_size - 1) : -1;
     const dim3 grid((nH + 2 * nKV + 3) / 4, C);
-    k_qknorm_rope_kv_batched<false><<<grid, 128, 0, st>>>(q, k, v, q_norm, k_norm, cs, kc, nullptr, vc, nullptr,
-                                                          start_pos, kv_stride, kv_ring_size, ring_mask,
-                                                          nH, nKV, rotary_pairs, eps);
+    if (q_norm != nullptr || k_norm != nullptr) {
+        k_qknorm_rope_kv_batched<false, true><<<grid, 128, 0, st>>>(q, k, v, q_norm, k_norm, cs, kc, nullptr, vc, nullptr,
+                                                                    start_pos, kv_stride, kv_ring_size, ring_mask,
+                                                                    nH, nKV, rotary_pairs, eps);
+    } else {
+        k_qknorm_rope_kv_batched<false, false><<<grid, 128, 0, st>>>(q, k, v, nullptr, nullptr, cs, kc, nullptr, vc, nullptr,
+                                                                     start_pos, kv_stride, kv_ring_size, ring_mask,
+                                                                     nH, nKV, rotary_pairs, eps);
+    }
     return cudaGetLastError();
 }
 cudaError_t qknorm_rope_kv_batched_i8(float* q, const float* k, const float* v,
@@ -3908,9 +3999,15 @@ cudaError_t qknorm_rope_kv_batched_i8(float* q, const float* k, const float* v,
     const int kv_stride = (kv_ring_size > 0) ? kv_ring_size : max_seq;
     const int ring_mask = (kv_ring_size > 0 && (kv_ring_size & (kv_ring_size - 1)) == 0) ? (kv_ring_size - 1) : -1;
     const dim3 grid((nH + 2 * nKV + 3) / 4, C);
-    k_qknorm_rope_kv_batched<true><<<grid, 128, 0, st>>>(q, k, v, q_norm, k_norm, cs, kc, kc_sc, vc, vc_sc,
-                                                         start_pos, kv_stride, kv_ring_size, ring_mask,
-                                                         nH, nKV, rotary_pairs, eps);
+    if (q_norm != nullptr || k_norm != nullptr) {
+        k_qknorm_rope_kv_batched<true, true><<<grid, 128, 0, st>>>(q, k, v, q_norm, k_norm, cs, kc, kc_sc, vc, vc_sc,
+                                                                   start_pos, kv_stride, kv_ring_size, ring_mask,
+                                                                   nH, nKV, rotary_pairs, eps);
+    } else {
+        k_qknorm_rope_kv_batched<true, false><<<grid, 128, 0, st>>>(q, k, v, nullptr, nullptr, cs, kc, kc_sc, vc, vc_sc,
+                                                                    start_pos, kv_stride, kv_ring_size, ring_mask,
+                                                                    nH, nKV, rotary_pairs, eps);
+    }
     return cudaGetLastError();
 }
 
@@ -4051,7 +4148,7 @@ k_attention_prefill(const float* __restrict__ q, const void* __restrict__ kc, co
             if (g0 + j < G) {
                 const size_t ch = (size_t)c * nH + h_base + j;
                 float s = (l[j] > 0.f) ? (1.0f / l[j]) : 0.f;
-                if (attn_gate) s *= 1.0f / (1.0f + expf(-__ldg(&attn_gate[ch])));
+                if (attn_gate) s *= __ldg(&attn_gate[ch]);
                 reinterpret_cast<float4*>(out + ch * D)[lane] =
                     make_float4(o[j][0] * s, o[j][1] * s, o[j][2] * s, o[j][3] * s);
             }
@@ -4243,7 +4340,7 @@ k_attention_verify_gqa4_i8(const float* __restrict__ q, const int8_t* __restrict
             const size_t bh = (size_t)warp * nH + (h_base + g);
             if (num_splits == 1) {
                 float s = (lg > 0.f) ? (1.0f / lg) : 0.f;
-                if (attn_gate) s *= 1.0f / (1.0f + expf(-__ldg(&attn_gate[bh])));
+                if (attn_gate) s *= __ldg(&attn_gate[bh]);
                 reinterpret_cast<float4*>(out + bh * D)[lane] = make_float4(x0 * s, x1 * s, x2 * s, x3 * s);
             } else {
                 reinterpret_cast<float4*>(part_o + (bh * num_splits + split) * D)[lane] = make_float4(x0, x1, x2, x3);
@@ -4284,7 +4381,7 @@ k_attention_combine_verify(const float* __restrict__ part_o, const float* __rest
         }
     }
     float val = (lt > 0.f) ? (ot / lt) : 0.f;
-    if (attn_gate) val *= 1.0f / (1.0f + expf(-__ldg(&attn_gate[bh])));
+    if (attn_gate) val *= __ldg(&attn_gate[bh]);
     out[bh * D + d] = val;
 }
 
@@ -4665,10 +4762,14 @@ void lfm3_print_attrs() {
         {"sandwich_next_norm",  (const void*)k_sandwich_next_norm},
         {"rope_table",          (const void*)k_rope_table},
         {"rope_table_batched",  (const void*)k_rope_table_batched},
-        {"qknorm_kv_f32",       (const void*)k_qknorm_rope_kv<false>},
-        {"qknorm_kv_i8",        (const void*)k_qknorm_rope_kv<true>},
-        {"qknorm_kv_bat_f32",   (const void*)k_qknorm_rope_kv_batched<false>},
-        {"qknorm_kv_bat_i8",    (const void*)k_qknorm_rope_kv_batched<true>},
+        {"qknorm_kv_f32",       (const void*)k_qknorm_rope_kv<false, true>},
+        {"qknorm_kv_i8",        (const void*)k_qknorm_rope_kv<true, true>},
+        {"rope_kv_f32",         (const void*)k_qknorm_rope_kv<false, false>},
+        {"rope_kv_i8",          (const void*)k_qknorm_rope_kv<true, false>},
+        {"qknorm_kv_bat_f32",   (const void*)k_qknorm_rope_kv_batched<false, true>},
+        {"qknorm_kv_bat_i8",    (const void*)k_qknorm_rope_kv_batched<true, true>},
+        {"rope_kv_bat_f32",     (const void*)k_qknorm_rope_kv_batched<false, false>},
+        {"rope_kv_bat_i8",      (const void*)k_qknorm_rope_kv_batched<true, false>},
         {"qkv_nonorm_gate_f16", (const void*)k_qkv_fused<uint16_t, false, true>},
         {"attn_dec_f32_full",   (const void*)k_attention_splitk<false, false>},
         {"attn_dec_f32_ring",   (const void*)k_attention_splitk<false, true>},
@@ -4722,6 +4823,17 @@ int attn_qkv_max_spill_bytes() {
         (const void*)k_attention_verify_gqa4_i8<false>,
         (const void*)k_attention_verify_gqa4_i8<true>,
         (const void*)k_attention_combine_verify,
+        (const void*)k_qknorm_rope_kv<false, true>,
+        (const void*)k_qknorm_rope_kv<true, true>,
+        (const void*)k_qknorm_rope_kv<false, false>,
+        (const void*)k_qknorm_rope_kv<true, false>,
+        (const void*)k_qknorm_rope_kv_batched<false, true>,
+        (const void*)k_qknorm_rope_kv_batched<true, true>,
+        (const void*)k_qknorm_rope_kv_batched<false, false>,
+        (const void*)k_qknorm_rope_kv_batched<true, false>,
+        (const void*)k_sample,
+        (const void*)k_sample_fallback,
+        (const void*)k_apply_penalties_candidates,
     };
     size_t max_spill = 0;
     for (const void* fn : fns) {
@@ -5230,7 +5342,7 @@ k_qkv_fused_multi(const uint4* __restrict__ q_qs, const ScaleT* __restrict__ q_s
 #pragma unroll
             for (int v = 0; v < B; ++v) {
                 gacc[v] = warp_sum(gacc[v]);
-                if (lane == 0) gate_out[(size_t)v * n_gate + h] = gacc[v];
+                if (lane == 0) gate_out[(size_t)v * n_gate + h] = 1.0f / (1.0f + expf(-gacc[v]));
             }
         }
     } else {

@@ -9,10 +9,14 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Hard constraint (AGENTS.md): Host CPU is Intel i5-2500K (Sandy Bridge: SSE4.2 + AVX).
+# Hard constraint (AGENTS.md): Host CPU is Intel i5-2500K (Sandy Bridge: SSE4.2 + AVX1 + POPCNT + AES).
 # NEVER pass -mavx2, -mfma, or -mbmi2.
+set(MXW_HOST_ARCH "sandybridge" CACHE STRING "Host CPU -march target (default: sandybridge; no AVX2/FMA)")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-O3>  $<$<COMPILE_LANGUAGE:C,CXX>:-Wall> $<$<COMPILE_LANGUAGE:C,CXX>:-Wextra> $<$<COMPILE_LANGUAGE:C,CXX>:-Wpedantic>)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-O3> $<$<COMPILE_LANGUAGE:C,CXX>:-Wall> $<$<COMPILE_LANGUAGE:C,CXX>:-Wextra> $<$<COMPILE_LANGUAGE:C,CXX>:-Wpedantic>)
+    if(MXW_HOST_ARCH)
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=${MXW_HOST_ARCH}>)
+    endif()
 endif()
 
 add_library(mxw_common STATIC
@@ -60,7 +64,6 @@ if(CMAKE_CUDA_COMPILER)
     target_link_libraries(test_cuda_engine PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
     add_executable(test_lfm3_cuda tests/test_lfm3_cuda.cpp)
     target_link_libraries(test_lfm3_cuda PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
-    target_link_libraries(test_lfm3_cpu PRIVATE mxw_cuda_engine CUDA::cudart)
 endif()
 
 # ---- Phase 5B: lightweight Chat & Inference CLI

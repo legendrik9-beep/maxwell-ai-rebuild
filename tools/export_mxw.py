@@ -93,6 +93,114 @@ def align256(n: int) -> int:
     return (n + MXW_ALIGNMENT - 1) & ~(MXW_ALIGNMENT - 1)
 
 
+def resolve_special_token_ids(model_dir: Path, cfg: dict, is_lfm3: bool) -> Dict[str, int]:
+    """Resolve special token IDs dynamically from tokenizer.json / tokenizer_config.json / config.json.
+
+    Falls back to legacy hardcoded IDs with an explicit warning only if tokenizer files
+    do not provide a given token.
+    """
+    defaults = (
+        {
+            "bos": 124894,
+            "eos": 124900,
+            "eot": 124895,
+            "pad": 124893,
+            "im_start": 124899,
+            "im_end": 124900,
+            "think_start": 124901,
+            "think_end": 124902,
+        }
+        if is_lfm3
+        else {
+            "bos": 151643,
+            "eos": 151645,
+            "eot": 151643,
+            "pad": 151643,
+            "im_start": 151644,
+            "im_end": 151645,
+            "think_start": 151667,
+            "think_end": 151668,
+        }
+    )
+
+    token_to_id: Dict[str, int] = {}
+    tok_cfg: dict = {}
+
+    tok_json_path = model_dir / "tokenizer.json"
+    if tok_json_path.exists():
+        tok_data = json.loads(tok_json_path.read_text(encoding="utf-8"))
+        vocab = tok_data.get("model", {}).get("vocab")
+        if isinstance(vocab, dict):
+            for content, tid in vocab.items():
+                if isinstance(content, str) and isinstance(tid, int):
+                    token_to_id[content] = tid
+        for entry in tok_data.get("added_tokens", []):
+            if isinstance(entry, dict) and isinstance(entry.get("content"), str) and isinstance(entry.get("id"), int):
+                token_to_id[entry["content"]] = int(entry["id"])
+
+    tok_cfg_path = model_dir / "tokenizer_config.json"
+    if tok_cfg_path.exists():
+        tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        decoder = tok_cfg.get("added_tokens_decoder")
+        if isinstance(decoder, dict):
+            for tid_str, entry in decoder.items():
+                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                    try:
+                        token_to_id.setdefault(entry["content"], int(tid_str))
+                    except ValueError:
+                        pass
+
+    def _cfg_int(key: str) -> int | None:
+        val = cfg.get(key)
+        if isinstance(val, list) and val:
+            val = val[0]
+        return int(val) if isinstance(val, int) else None
+
+    def _tok_str(key: str) -> str | None:
+        val = tok_cfg.get(key)
+        if isinstance(val, dict):
+            val = val.get("content")
+        return val if isinstance(val, str) and val else None
+
+    fallbacks: List[str] = []
+
+    def _pick(name: str, cfg_val: int | None, candidates: List[str | None]) -> int:
+        if cfg_val is not None:
+            return cfg_val
+        for tok in candidates:
+            if tok and tok in token_to_id:
+                return token_to_id[tok]
+        fallbacks.append(f"{name}={defaults[name]}")
+        return defaults[name]
+
+    bos_id = _pick("bos", _cfg_int("bos_token_id"), [_tok_str("bos_token"), "<|startoftext|>", "<|endoftext|>"])
+    eos_id = _pick("eos", _cfg_int("eos_token_id"), [_tok_str("eos_token"), "<|im_end|>", "<|endoftext|>"])
+    eot_id = _pick("eot", None, ["<|endoftext|>", _tok_str("eos_token")])
+    pad_id = _pick("pad", _cfg_int("pad_token_id"), [_tok_str("pad_token"), "<|pad|>", "<|endoftext|>"])
+    im_start_id = _pick("im_start", None, ["<|im_start|>"])
+    im_end_id = _pick("im_end", None, ["<|im_end|>"])
+    think_start_id = _pick("think_start", None, ["<think>"])
+    think_end_id = _pick("think_end", None, ["</think>"])
+
+    if fallbacks:
+        print(
+            f"[WARN] Special token fallback(s) used for {model_dir} (missing in tokenizer files): "
+            + ", ".join(fallbacks),
+            file=sys.stderr,
+        )
+
+    return {
+        "bos": bos_id,
+        "eos": eos_id,
+        "eot": eot_id,
+        "pad": pad_id,
+        "im_start": im_start_id,
+        "im_end": im_end_id,
+        "think_start": think_start_id,
+        "think_end": think_end_id,
+    }
+
+
 def bf16_to_fp32(raw_u16: np.ndarray) -> np.ndarray:
     u32 = raw_u16.astype(np.uint32) << np.uint32(16)
     return u32.view(np.float32)
@@ -368,13 +476,14 @@ def export_model(
         if conv_bias:
             flags |= MXW_FLAG_CONV_BIAS
 
-        bos_id = int(cfg.get("bos_token_id", 124894))
-        eos_id = int(cfg.get("eos_token_id", 124900))
-        pad_id = int(cfg.get("pad_token_id", 124893))
-        im_start_id = 124899
-        im_end_id = 124900
-        think_start_id = 124901
-        think_end_id = 124902
+        special = resolve_special_token_ids(model_dir, cfg, is_lfm3=True)
+        bos_id = special["bos"]
+        eos_id = special["eos"]
+        pad_id = special["pad"]
+        im_start_id = special["im_start"]
+        im_end_id = special["im_end"]
+        think_start_id = special["think_start"]
+        think_end_id = special["think_end"]
 
         v2_ext_bytes = V2_EXT_STRUCT.pack(
             sliding_window,
@@ -439,13 +548,14 @@ def export_model(
         if attn_bias:
             flags |= MXW_FLAG_ATTENTION_BIAS
 
-        bos_id = int(cfg.get("bos_token_id", 151643))
-        eos_id = int(cfg.get("eos_token_id", 151645))
-        pad_id = 151643
-        im_start_id = 151644
-        im_end_id = 151645
-        think_start_id = 151667
-        think_end_id = 151668
+        special = resolve_special_token_ids(model_dir, cfg, is_lfm3=False)
+        bos_id = special["bos"]
+        eos_id = special["eos"]
+        pad_id = special["pad"]
+        im_start_id = special["im_start"]
+        im_end_id = special["im_end"]
+        think_start_id = special["think_start"]
+        think_end_id = special["think_end"]
         v2_ext_bytes = b"\x00" * 136
 
         for l in range(num_layers):
@@ -870,13 +980,14 @@ def export_lfm3_from_gguf(
     if conv_bias:
         flags |= MXW_FLAG_CONV_BIAS
 
-    bos_id = int(cfg.get("bos_token_id", 124894))
-    eos_id = int(cfg.get("eos_token_id", 124900))
-    pad_id = int(cfg.get("pad_token_id", 124893))
-    im_start_id = 124899
-    im_end_id = 124900
-    think_start_id = 124901
-    think_end_id = 124902
+    special = resolve_special_token_ids(model_dir, cfg, is_lfm3=True)
+    bos_id = special["bos"]
+    eos_id = special["eos"]
+    pad_id = special["pad"]
+    im_start_id = special["im_start"]
+    im_end_id = special["im_end"]
+    think_start_id = special["think_start"]
+    think_end_id = special["think_end"]
 
     v2_ext_bytes = V2_EXT_STRUCT.pack(
         sliding_window,
