@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import ipaddress
 import os
 import re
 import socket
 import sys
 from typing import Any
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
@@ -29,7 +30,7 @@ MAX_SEARCH_CHARS = _env_int("MXW_MAX_SEARCH_CHARS", 1100)
 MAX_FETCH_CHARS = _env_int("MXW_MAX_FETCH_CHARS", 1300)
 MAX_FETCH_BYTES = 512 * 1024
 HTTP_TIMEOUT_S = 8.0
-MAX_REDIRECTS = 3
+MAX_REDIRECTS = 5
 
 _QUERY_STOPWORDS = frozenset(
     {
@@ -251,7 +252,58 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
-def _validate_url_sync(url: str) -> str:
+@dataclass(frozen=True)
+class ResolvedPublicURL:
+    """Validated public URL pinned to a single resolved public IP address."""
+
+    url: str
+    scheme: str
+    hostname: str
+    port: int
+    ip: str
+    pinned_url: str
+    host_header: str
+    sni_hostname: str | None
+
+
+def _build_resolved_url(
+    parsed: Any,
+    *,
+    scheme: str,
+    hostname: str,
+    hostname_ascii: str,
+    port: int,
+    pinned_ip: str,
+) -> ResolvedPublicURL:
+    default_port = 443 if scheme == "https" else 80
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{ip_host}:{port}" if port != default_port else ip_host
+    pinned_url = urlunparse(
+        (
+            scheme,
+            pinned_netloc,
+            parsed.path or "/",
+            parsed.params,
+            parsed.query,
+            "",
+        )
+    )
+    host_display = f"[{hostname_ascii}]" if ":" in hostname_ascii else hostname_ascii
+    host_header = f"{host_display}:{port}" if port != default_port else host_display
+    sni_hostname = hostname_ascii if scheme == "https" else None
+    return ResolvedPublicURL(
+        url=parsed.geturl(),
+        scheme=scheme,
+        hostname=hostname,
+        port=port,
+        ip=pinned_ip,
+        pinned_url=pinned_url,
+        host_header=host_header,
+        sni_hostname=sni_hostname,
+    )
+
+
+def _resolve_public_url_sync(url: str) -> ResolvedPublicURL:
     parsed = urlparse((url or "").strip())
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
@@ -264,25 +316,44 @@ def _validate_url_sync(url: str) -> str:
     if hostname in ("localhost", "localhost.localdomain") or hostname.endswith((".localhost", ".local")):
         raise SSRFBlockedError(f"Disallowed local hostname: {hostname}")
 
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port or default_port
+
     # Direct IP literal check first.
     try:
-        ipaddress.ip_address(hostname)
+        ip_obj = ipaddress.ip_address(hostname)
     except ValueError:
-        pass
-    else:
+        ip_obj = None
+
+    if ip_obj is not None:
         if _is_forbidden_ip(hostname):
             raise SSRFBlockedError(f"Disallowed private/loopback IP: {hostname}")
-        return parsed.geturl()
+        return _build_resolved_url(
+            parsed,
+            scheme=scheme,
+            hostname=hostname,
+            hostname_ascii=hostname,
+            port=port,
+            pinned_ip=str(ip_obj),
+        )
 
-    # Resolve DNS and verify all returned addresses are public.
     try:
-        infos = socket.getaddrinfo(hostname, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+        hostname_ascii = hostname.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise SSRFBlockedError(f"Invalid hostname: {hostname}") from exc
+
+    # Resolve DNS once and verify ALL returned addresses are public.
+    try:
+        infos = socket.getaddrinfo(hostname_ascii, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError(f"DNS resolution failed for {hostname}: {exc}") from exc
 
     if not infos:
         raise ValueError(f"No DNS records found for {hostname}")
 
+    v4_ips: list[str] = []
+    v6_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
@@ -290,13 +361,41 @@ def _validate_url_sync(url: str) -> str:
         ip_str = sockaddr[0]
         if _is_forbidden_ip(ip_str):
             raise SSRFBlockedError(f"Host {hostname} resolved to disallowed IP: {ip_str}")
+        if ip_str in seen:
+            continue
+        seen.add(ip_str)
+        if ":" in ip_str:
+            v6_ips.append(ip_str)
+        else:
+            v4_ips.append(ip_str)
 
-    return parsed.geturl()
+    ordered_ips = v4_ips + v6_ips
+    if not ordered_ips:
+        raise ValueError(f"No usable DNS records found for {hostname}")
+
+    return _build_resolved_url(
+        parsed,
+        scheme=scheme,
+        hostname=hostname,
+        hostname_ascii=hostname_ascii,
+        port=port,
+        pinned_ip=ordered_ips[0],
+    )
+
+
+def _validate_url_sync(url: str) -> str:
+    return _resolve_public_url_sync(url).url
+
+
+async def resolve_public_url(url: str) -> ResolvedPublicURL:
+    """Resolve and validate a public HTTP(S) URL once, pinning it to a verified public IP."""
+    return await asyncio.to_thread(_resolve_public_url_sync, url)
 
 
 async def validate_public_url(url: str) -> str:
     """Validate that a URL is public HTTP(S) and does not point to private/loopback networks."""
-    return await asyncio.to_thread(_validate_url_sync, url)
+    resolved = await resolve_public_url(url)
+    return resolved.url
 
 
 def _format_search_results(query: str, sources: list[dict[str, str]]) -> str:
@@ -527,6 +626,27 @@ async def web_search(query: str, max_results: int = 3) -> dict[str, Any]:
     }
 
 
+def _flatten_tables(soup: BeautifulSoup) -> None:
+    """Convert HTML <table> elements into compact row-wise text before get_text() and axis stripping."""
+    tables = soup.find_all("table")
+    for table in reversed(tables):
+        if table.parent is None:
+            continue
+        rows: list[str] = []
+        for tr in table.find_all("tr"):
+            cells: list[str] = []
+            for cell in tr.find_all(["th", "td"]):
+                txt = re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+                if txt:
+                    cells.append(txt)
+            if cells:
+                rows.append(" | ".join(cells))
+        if rows:
+            table.replace_with(NavigableString("\n" + "\n".join(rows) + "\n"))
+        else:
+            table.decompose()
+
+
 def _extract_readable_text(html: str) -> tuple[str, str]:
     soup = BeautifulSoup(html, "html.parser")
     title = ""
@@ -557,6 +677,8 @@ def _extract_readable_text(html: str) -> tuple[str, str]:
         ]
     ):
         tag.decompose()
+
+    _flatten_tables(soup)
 
     root = soup.find("main") or soup.find("article") or soup.body or soup
     raw_text = root.get_text("\n", strip=True)
@@ -603,8 +725,9 @@ def _blocked_page_result(url: str, title: str = "") -> dict[str, Any]:
 
 
 async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
-    """Fetch a public web page safely (SSRF-checked, <= 512 KiB download, <= MAX_FETCH_CHARS chars text)."""
-    current_url = await validate_public_url(url)
+    """Fetch a public web page safely (IP-pinned SSRF check, <= 512 KiB download, <= MAX_FETCH_CHARS text)."""
+    resolved = await resolve_public_url(url)
+    current_url = resolved.url
     final_url = current_url
     content_bytes = bytearray()
     content_type = ""
@@ -617,15 +740,28 @@ async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
             "Accept-Language": ACCEPT_LANGUAGE,
         },
         follow_redirects=False,
+        limits=httpx.Limits(max_keepalive_connections=0),
     ) as client:
         for _ in range(MAX_REDIRECTS + 1):
-            async with client.stream("GET", current_url) as resp:
+            req_headers = {"Host": resolved.host_header}
+            req_extensions = (
+                {"sni_hostname": resolved.sni_hostname}
+                if resolved.sni_hostname is not None
+                else {}
+            )
+            async with client.stream(
+                "GET",
+                resolved.pinned_url,
+                headers=req_headers,
+                extensions=req_extensions,
+            ) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("location")
                     if not loc:
                         resp.raise_for_status()
                     next_url = urljoin(current_url, loc)
-                    current_url = await validate_public_url(next_url)
+                    resolved = await resolve_public_url(next_url)
+                    current_url = resolved.url
                     final_url = current_url
                     continue
 

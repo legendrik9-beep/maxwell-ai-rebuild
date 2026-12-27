@@ -66,6 +66,8 @@ class MxwWorker:
         self.active_web_search: bool | None = None
         self.ctx_pos: int = 0
         self.reset_count: int = 0
+        self._turn_in_flight: bool = False
+        self._reset_in_flight: bool = False
 
     @property
     def busy(self) -> bool:
@@ -194,6 +196,8 @@ class MxwWorker:
         self.active_chat_id = None
         self.active_web_search = None
         self.ctx_pos = 0
+        self._turn_in_flight = False
+        self._reset_in_flight = False
 
         proc = self._proc
         self._proc = None
@@ -242,6 +246,71 @@ class MxwWorker:
             return True
         except ProcessLookupError:
             return False
+
+    async def abort_and_drain(self, timeout: float = 5.0) -> bool:
+        """Abort an in-flight turn/reset and drain stdout until its terminal event.
+
+        If draining times out, hits EOF, or encounters a protocol error, restart the
+        worker process cleanly so the next request never reads orphaned NDJSON events.
+        Returns True if drained cleanly in-place, False if the worker was restarted
+        (or no in-flight operation needed draining).
+        """
+        if not self._turn_in_flight and not self._reset_in_flight:
+            return True
+
+        was_turn = self._turn_in_flight
+        was_reset = self._reset_in_flight
+
+        if not self._is_alive():
+            self._turn_in_flight = False
+            self._reset_in_flight = False
+            await self._restart_after_desync("worker exited during disconnect")
+            return False
+
+        if was_turn:
+            self.abort()
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, float(timeout))
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError("Timed out draining mxw_chat stdout pipe")
+                ev = await asyncio.wait_for(self._read_event(), timeout=remaining)
+                ev_type = ev.get("type")
+                if was_turn and ev_type == "done":
+                    self.ctx_pos = int(ev.get("ctx", self.ctx_pos))
+                    self._turn_in_flight = False
+                    return True
+                if was_reset and ev_type == "reset_ok":
+                    self.ctx_pos = int(ev.get("ctx", self.ctx_pos))
+                    self.active_chat_id = None
+                    self.active_web_search = None
+                    self._reset_in_flight = False
+                    return True
+                if ev_type == "error":
+                    self._turn_in_flight = False
+                    self._reset_in_flight = False
+                    if was_reset:
+                        self.active_chat_id = None
+                        self.active_web_search = None
+                    return True
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            logger.warning("mxw_chat pipe drain failed (%s); restarting worker", reason)
+            self._turn_in_flight = False
+            self._reset_in_flight = False
+            await self._restart_after_desync(reason)
+            return False
+
+    async def _restart_after_desync(self, reason: str) -> None:
+        logger.warning("Restarting mxw_chat worker to recover clean pipe state: %s", reason)
+        await self._cleanup_proc()
+        try:
+            await self.start()
+        except Exception as restart_exc:
+            logger.error("Worker restart after desync failed: %s", restart_exc)
 
     async def _send_cmd(self, payload: dict[str, Any]) -> None:
         if not self._is_alive() or self._proc is None or self._proc.stdin is None:
@@ -315,6 +384,7 @@ class MxwWorker:
 
         for attempt in range(4):
             try:
+                self._reset_in_flight = True
                 await self._send_cmd(
                     {
                         "cmd": "reset",
@@ -323,7 +393,9 @@ class MxwWorker:
                     }
                 )
                 ev = await self._read_event()
+                self._reset_in_flight = False
             except WorkerError:
+                self._reset_in_flight = False
                 # Auto-recover on unexpected crash during reset.
                 await self.start()
                 if attempt == 3:
@@ -389,19 +461,23 @@ class MxwWorker:
             payload["seed"] = int(seed)
 
         try:
+            self._turn_in_flight = True
             await self._send_cmd(payload)
             while True:
                 ev = await self._read_event()
                 ev_type = ev.get("type")
                 if ev_type == "done":
+                    self._turn_in_flight = False
                     self.ctx_pos = int(ev.get("ctx", self.ctx_pos))
                     yield ev
                     return
                 if ev_type == "error":
+                    self._turn_in_flight = False
                     yield ev
                     return
                 yield ev
         except WorkerError:
+            self._turn_in_flight = False
             # Child process died mid-turn: trigger clean recovery for subsequent requests.
             await self._cleanup_proc()
             try:
