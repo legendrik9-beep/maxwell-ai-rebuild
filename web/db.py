@@ -12,6 +12,17 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_DB_PATH = os.environ.get("MXW_DB_PATH", "web/data/chat.db")
+MAX_FOLDER_NAME_LEN = 60
+_UNSET = object()
+
+
+def _clean_folder_name(name: str) -> str:
+    clean = re.sub(r"\s+", " ", (name or "").strip())
+    if not clean:
+        raise ValueError("Folder name must not be empty")
+    if len(clean) > MAX_FOLDER_NAME_LEN:
+        raise ValueError(f"Folder name must be at most {MAX_FOLDER_NAME_LEN} characters")
+    return clean
 
 
 def _utc_now_iso() -> str:
@@ -42,13 +53,21 @@ def _connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> None:
-    """Initialize SQLite schema if not present."""
+    """Initialize SQLite schema and apply backwards-compatible migrations."""
     with _connect(db_path) as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS chats (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                folder_id TEXT DEFAULT NULL REFERENCES folders(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -70,6 +89,14 @@ def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> None:
                 ON messages(chat_id, id);
             """
         )
+
+        # Safe migration for existing databases created before custom folders existed.
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(chats)").fetchall()}
+        if "folder_id" not in cols:
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN folder_id TEXT DEFAULT NULL REFERENCES folders(id) ON DELETE SET NULL"
+            )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chats_folder_id ON chats(folder_id)")
 
 
 def _safe_json_loads(raw: str | None, default: Any) -> Any:
@@ -95,12 +122,98 @@ def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def list_folders(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+    """Return all custom folders ordered alphabetically with chat counts."""
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT f.id, f.name, f.created_at, f.updated_at,
+                   COUNT(c.id) AS chat_count
+            FROM folders f
+            LEFT JOIN chats c ON c.folder_id = f.id
+            GROUP BY f.id
+            ORDER BY LOWER(f.name) ASC, f.created_at ASC
+            """
+        ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+            "chat_count": r["chat_count"],
+        }
+        for r in rows
+    ]
+
+
+def create_folder(name: str, db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
+    """Create a new custom folder."""
+    clean_name = _clean_folder_name(name)
+    folder_id = uuid.uuid4().hex[:16]
+    now = _utc_now_iso()
+    with _connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO folders (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (folder_id, clean_name, now, now),
+        )
+    return {
+        "id": folder_id,
+        "name": clean_name,
+        "created_at": now,
+        "updated_at": now,
+        "chat_count": 0,
+    }
+
+
+def rename_folder(folder_id: str, name: str, db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    """Rename an existing folder."""
+    clean_name = _clean_folder_name(name)
+    now = _utc_now_iso()
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE folders SET name = ?, updated_at = ? WHERE id = ?",
+            (clean_name, now, folder_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            """
+            SELECT f.id, f.name, f.created_at, f.updated_at,
+                   COUNT(c.id) AS chat_count
+            FROM folders f
+            LEFT JOIN chats c ON c.folder_id = f.id
+            WHERE f.id = ?
+            GROUP BY f.id
+            """,
+            (folder_id,),
+        ).fetchone()
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "chat_count": row["chat_count"],
+    }
+
+
+def delete_folder(folder_id: str, db_path: str | Path = DEFAULT_DB_PATH) -> bool:
+    """Delete a folder and safely move all contained chats back to root (folder_id = NULL)."""
+    with _connect(db_path) as conn:
+        exists = conn.execute("SELECT 1 FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        if exists is None:
+            return False
+        conn.execute("UPDATE chats SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
+        cur = conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+        return cur.rowcount > 0
+
+
 def list_chats(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
     """Return all chats ordered newest-updated first."""
     with _connect(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT c.id, c.title, c.created_at, c.updated_at,
+            SELECT c.id, c.title, c.folder_id, c.created_at, c.updated_at,
                    COUNT(m.id) AS message_count
             FROM chats c
             LEFT JOIN messages m ON m.chat_id = c.id
@@ -112,6 +225,7 @@ def list_chats(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
         {
             "id": r["id"],
             "title": r["title"],
+            "folder_id": r["folder_id"],
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
             "message_count": r["message_count"],
@@ -120,19 +234,30 @@ def list_chats(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
     ]
 
 
-def create_chat(title: str = "New Chat", db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
-    """Create a new chat and return its representation."""
+def create_chat(
+    title: str = "New Chat",
+    *,
+    folder_id: str | None = None,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    """Create a new chat (optionally inside a folder) and return its representation."""
     chat_id = uuid.uuid4().hex[:16]
     now = _utc_now_iso()
     clean_title = (title or "New Chat").strip() or "New Chat"
+    clean_folder_id = folder_id.strip() if isinstance(folder_id, str) and folder_id.strip() else None
     with _connect(db_path) as conn:
+        if clean_folder_id is not None:
+            row = conn.execute("SELECT 1 FROM folders WHERE id = ?", (clean_folder_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Folder not found: {clean_folder_id}")
         conn.execute(
-            "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (chat_id, clean_title, now, now),
+            "INSERT INTO chats (id, title, folder_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, clean_title, clean_folder_id, now, now),
         )
     return {
         "id": chat_id,
         "title": clean_title,
+        "folder_id": clean_folder_id,
         "created_at": now,
         "updated_at": now,
         "messages": [],
@@ -143,7 +268,7 @@ def get_chat(chat_id: str, db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, A
     """Load a chat including all messages ordered chronologically."""
     with _connect(db_path) as conn:
         chat_row = conn.execute(
-            "SELECT id, title, created_at, updated_at FROM chats WHERE id = ?",
+            "SELECT id, title, folder_id, created_at, updated_at FROM chats WHERE id = ?",
             (chat_id,),
         ).fetchone()
         if chat_row is None:
@@ -161,35 +286,76 @@ def get_chat(chat_id: str, db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, A
     return {
         "id": chat_row["id"],
         "title": chat_row["title"],
+        "folder_id": chat_row["folder_id"],
         "created_at": chat_row["created_at"],
         "updated_at": chat_row["updated_at"],
         "messages": [_row_to_message(r) for r in msg_rows],
     }
 
 
-def rename_chat(chat_id: str, title: str, db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any] | None:
-    """Rename an existing chat."""
-    clean_title = re.sub(r"\s+", " ", (title or "").strip())
-    if not clean_title:
-        return None
-    now = _utc_now_iso()
+def update_chat(
+    chat_id: str,
+    *,
+    title: Any = _UNSET,
+    folder_id: Any = _UNSET,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> dict[str, Any] | None:
+    """Update a chat's title and/or folder assignment."""
+    updates: list[str] = []
+    params: list[Any] = []
+
+    if title is not _UNSET:
+        clean_title = re.sub(r"\s+", " ", (title or "").strip())
+        if not clean_title:
+            raise ValueError("Chat title must not be empty")
+        updates.append("title = ?")
+        params.append(clean_title)
+        updates.append("updated_at = ?")
+        params.append(_utc_now_iso())
+
+    clean_folder_id: str | None = None
+    has_folder_update = folder_id is not _UNSET
+    if has_folder_update:
+        if folder_id is None:
+            clean_folder_id = None
+        else:
+            stripped = str(folder_id).strip()
+            clean_folder_id = stripped or None
+        updates.append("folder_id = ?")
+        params.append(clean_folder_id)
+
+    if not updates:
+        raise ValueError("No fields to update")
+
     with _connect(db_path) as conn:
-        cur = conn.execute(
-            "UPDATE chats SET title = ?, updated_at = ? WHERE id = ?",
-            (clean_title, now, chat_id),
-        )
+        if has_folder_update and clean_folder_id is not None:
+            f_row = conn.execute("SELECT 1 FROM folders WHERE id = ?", (clean_folder_id,)).fetchone()
+            if f_row is None:
+                raise KeyError(f"Folder not found: {clean_folder_id}")
+
+        params.append(chat_id)
+        cur = conn.execute(f"UPDATE chats SET {', '.join(updates)} WHERE id = ?", params)
         if cur.rowcount == 0:
             return None
         row = conn.execute(
-            "SELECT id, title, created_at, updated_at FROM chats WHERE id = ?",
+            "SELECT id, title, folder_id, created_at, updated_at FROM chats WHERE id = ?",
             (chat_id,),
         ).fetchone()
     return {
         "id": row["id"],
         "title": row["title"],
+        "folder_id": row["folder_id"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def rename_chat(chat_id: str, title: str, db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    """Rename an existing chat."""
+    try:
+        return update_chat(chat_id, title=title, db_path=db_path)
+    except ValueError:
+        return None
 
 
 def delete_chat(chat_id: str, db_path: str | Path = DEFAULT_DB_PATH) -> bool:

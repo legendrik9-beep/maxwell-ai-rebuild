@@ -1,6 +1,7 @@
 #include "engine.h"
 #include "tokenizer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -543,6 +545,84 @@ int main(int argc, char** argv) {
         std::printf("  270-tok SWA wraparound (W=256): finite=%s top1=%u ('%s') seq_vs_prefill_max_diff=%.8f [%s]\n",
                     all_finite ? "yes" : "no", top1_a, tok.decode_token(top1_a).c_str(),
                     max_diff, swa_ok ? "PASS" : "FAIL");
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. CPU Stochastic Sampler Check (advancing sample_counter, top_k, top_p, snapshot)
+    // ------------------------------------------------------------------------
+    std::cout << "\n=== 5. CPU Stochastic Sampler Check ===\n";
+    {
+        auto eng = mxw::create_cpu_engine();
+        mxw::EngineConfig cfg;
+        cfg.max_seq_len = 32;
+        cfg.kv_dtype = mxw::KvCacheDtype::FP32;
+        if (!eng->load(ptq_mxw, cfg, &err)) {
+            std::cerr << "FAIL: sampler test load failed: " << err << "\n";
+            return 1;
+        }
+        if (!eng->forward_token(golden.input_ids[0], 0, true, &err)) {
+            std::cerr << "FAIL: sampler test forward_token failed: " << err << "\n";
+            return 1;
+        }
+        std::vector<float> logits(golden.vocab_size);
+        eng->copy_logits(logits.data(), golden.vocab_size);
+        std::vector<uint32_t> ord(golden.vocab_size);
+        for (uint32_t i = 0; i < golden.vocab_size; ++i) ord[i] = i;
+        std::partial_sort(ord.begin(), ord.begin() + 5, ord.end(), [&](uint32_t a, uint32_t b) {
+            return (logits[a] > logits[b]) || (logits[a] == logits[b] && a < b);
+        });
+        std::set<uint32_t> top3_set(ord.begin(), ord.begin() + 3);
+
+        // 5a) Advancing sample_counter (not repeating identical RNG draw every step) + top_k=3 bound
+        mxw::SamplingParams sp_k3;
+        sp_k3.temperature = 2.0f;
+        sp_k3.top_k = 3;
+        sp_k3.top_p = 1.0f;
+        sp_k3.seed = 42;
+        std::vector<uint32_t> draws1;
+        std::set<uint32_t> unique_draws;
+        bool topk_bound_ok = true;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t t = eng->sample_next_token(sp_k3);
+            draws1.push_back(t);
+            unique_draws.insert(t);
+            if (top3_set.find(t) == top3_set.end()) topk_bound_ok = false;
+        }
+        const bool counter_advances = (unique_draws.size() > 1);
+
+        // 5b) Determinism after reset_kv_cache()
+        eng->reset_kv_cache();
+        eng->forward_token(golden.input_ids[0], 0, true, &err);
+        bool reset_det_ok = true;
+        for (int i = 0; i < 32; ++i) {
+            if (eng->sample_next_token(sp_k3) != draws1[static_cast<size_t>(i)]) reset_det_ok = false;
+        }
+
+        // 5c) Snapshot save/restore preserves sample_counter_
+        eng->save_state_snapshot();
+        const uint32_t snap_a = eng->sample_next_token(sp_k3);
+        const uint32_t snap_b = eng->sample_next_token(sp_k3);
+        eng->restore_state_snapshot();
+        const bool snap_ok = (eng->sample_next_token(sp_k3) == snap_a) &&
+                             (eng->sample_next_token(sp_k3) == snap_b);
+
+        // 5d) top_p nucleus truncation (tiny top_p=1e-4 must always select top-1)
+        mxw::SamplingParams sp_p;
+        sp_p.temperature = 1.0f;
+        sp_p.top_k = 40;
+        sp_p.top_p = 1e-4f;
+        sp_p.seed = 99;
+        bool topp_ok = true;
+        for (int i = 0; i < 16; ++i) {
+            if (eng->sample_next_token(sp_p) != ord[0]) topp_ok = false;
+        }
+
+        const bool samp_ok = topk_bound_ok && counter_advances && reset_det_ok && snap_ok && topp_ok;
+        if (!samp_ok) all_ok = false;
+        std::printf("  CPU sampler: topk_bound=%s counter_div=%zu reset_det=%s snap=%s topp=%s [%s]\n",
+                    topk_bound_ok ? "ok" : "FAIL", unique_draws.size(),
+                    reset_det_ok ? "ok" : "FAIL", snap_ok ? "ok" : "FAIL",
+                    topp_ok ? "ok" : "FAIL", samp_ok ? "PASS" : "FAIL");
     }
 
     std::cout << "\nOVERALL: " << (all_ok ? "ALL PASSED" : "FAILED") << "\n";

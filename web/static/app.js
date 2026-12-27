@@ -10,6 +10,7 @@
     sidebarBackdrop: $("sidebar-backdrop"),
     sidebarToggle: $("sidebar-toggle"),
     newChatBtn: $("new-chat-btn"),
+    newFolderBtn: $("new-folder-btn"),
     chatList: $("chat-list"),
     chatTitle: $("chat-title"),
     themeToggle: $("theme-toggle"),
@@ -28,6 +29,7 @@
     scrollBottomBtn: $("scroll-bottom-btn"),
     promptInput: $("prompt-input"),
     toggleThink: $("toggle-think"),
+    thinkEffort: $("think-effort"),
     toggleWeb: $("toggle-web"),
     paramsBtn: $("params-btn"),
     paramsSummary: $("params-summary"),
@@ -35,6 +37,11 @@
     paramTemp: $("param-temp"),
     paramTempVal: $("param-temp-val"),
     paramMaxTokens: $("param-max-tokens"),
+    paramTopK: $("param-top-k"),
+    paramRepPenalty: $("param-rep-penalty"),
+    paramRepPenaltyVal: $("param-rep-penalty-val"),
+    paramPresPenalty: $("param-pres-penalty"),
+    paramPresPenaltyVal: $("param-pres-penalty-val"),
     sendBtn: $("send-btn"),
     sendIcon: $("send-icon"),
     stopIcon: $("stop-icon"),
@@ -43,18 +50,30 @@
     modalTitle: $("modal-title"),
     modalDesc: $("modal-desc"),
     modalInput: $("modal-input"),
+    modalSelect: $("modal-select"),
     modalCancel: $("modal-cancel"),
     modalConfirm: $("modal-confirm"),
   };
 
+  const VALID_THINK_EFFORTS = new Set(["fast", "standard", "long", "very_long"]);
+  const MAX_FOLDER_NAME_LEN = 60;
+
   const state = {
+    folders: [],
+    collapsedFolders: {},
     chats: [],
     activeChatId: null,
+    pendingFolderId: null,
+    dragChatId: null,
     generating: false,
     thinkEnabled: true,
+    thinkEffort: "standard",
     webSearchEnabled: true,
     temp: 0.2,
     maxTokens: 1024,
+    topK: 40,
+    repetitionPenalty: 1.0,
+    presencePenalty: 0.0,
     autoScroll: true,
     statusTimer: null,
   };
@@ -175,7 +194,7 @@
   });
 
   // --- Modal helper ---
-  function openModal({ title, desc, inputValue, confirmText, danger }) {
+  function openModal({ title, desc, inputValue, inputMaxLength, selectOptions, selectValue, confirmText, danger }) {
     return new Promise((resolve) => {
       el.modalTitle.textContent = title;
       if (desc) {
@@ -185,11 +204,28 @@
         el.modalDesc.hidden = true;
       }
       const hasInput = typeof inputValue === "string";
+      const hasSelect = Array.isArray(selectOptions);
       if (hasInput) {
+        el.modalInput.maxLength = inputMaxLength || 200;
         el.modalInput.value = inputValue;
         el.modalInput.hidden = false;
       } else {
         el.modalInput.hidden = true;
+      }
+      if (hasSelect) {
+        el.modalSelect.innerHTML = "";
+        for (const opt of selectOptions) {
+          const o = document.createElement("option");
+          o.value = opt.value;
+          o.textContent = opt.label;
+          if (opt.value === (selectValue ?? "")) {
+            o.selected = true;
+          }
+          el.modalSelect.appendChild(o);
+        }
+        el.modalSelect.hidden = false;
+      } else {
+        el.modalSelect.hidden = true;
       }
       el.modalConfirm.textContent = confirmText || "OK";
       el.modalConfirm.className = "modal-btn " + (danger ? "danger" : "primary");
@@ -198,6 +234,8 @@
       if (hasInput) {
         el.modalInput.focus();
         el.modalInput.select();
+      } else if (hasSelect) {
+        el.modalSelect.focus();
       } else {
         el.modalConfirm.focus();
       }
@@ -215,14 +253,20 @@
         cleanup(null);
       }
       function onConfirm() {
-        cleanup(hasInput ? el.modalInput.value.trim() : true);
+        if (hasInput) {
+          cleanup(el.modalInput.value.trim());
+        } else if (hasSelect) {
+          cleanup(el.modalSelect.value);
+        } else {
+          cleanup(true);
+        }
       }
       function onBackdrop(ev) {
         if (ev.target === el.modalOverlay) cleanup(null);
       }
       function onKey(ev) {
         if (ev.key === "Escape") cleanup(null);
-        if (ev.key === "Enter" && hasInput) {
+        if (ev.key === "Enter" && (hasInput || hasSelect)) {
           ev.preventDefault();
           onConfirm();
         }
@@ -281,10 +325,268 @@
     }
   }
 
-  // --- Sidebar & Chats ---
+  // --- Sidebar, Folders & Chats ---
+  function loadCollapsedFolders() {
+    try {
+      const raw = localStorage.getItem("mxw_collapsed_folders");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_err) {
+      return {};
+    }
+  }
+
+  function saveCollapsedFolders() {
+    try {
+      localStorage.setItem("mxw_collapsed_folders", JSON.stringify(state.collapsedFolders));
+    } catch (_err) {}
+  }
+
+  function getFolderById(folderId) {
+    if (!folderId) return null;
+    return state.folders.find((f) => f.id === folderId) || null;
+  }
+
+  async function moveChatToFolder(chatId, targetFolderId) {
+    if (state.generating) {
+      showToast("Bitte warte oder stoppe zuerst die laufende Antwort.", "warn");
+      return;
+    }
+    const chat = state.chats.find((c) => c.id === chatId);
+    const normalizedTarget = targetFolderId || null;
+    if (chat && (chat.folder_id || null) === normalizedTarget) return;
+    try {
+      await apiJson("/api/chats/" + encodeURIComponent(chatId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder_id: normalizedTarget }),
+      });
+      if (normalizedTarget && state.collapsedFolders[normalizedTarget]) {
+        delete state.collapsedFolders[normalizedTarget];
+        saveCollapsedFolders();
+      }
+      await refreshChats();
+    } catch (err) {
+      showToast("Verschieben fehlgeschlagen: " + err.message, "error");
+    }
+  }
+
+  async function handleMoveChat(chat) {
+    const options = [{ value: "", label: "Kein Ordner (Hauptliste)" }];
+    for (const folder of state.folders) {
+      options.push({ value: folder.id, label: folder.name });
+    }
+    const chosen = await openModal({
+      title: "In Ordner verschieben",
+      desc: 'Zielordner für „' + (chat.title || "Neuer Chat") + '“ wählen:',
+      selectOptions: options,
+      selectValue: chat.folder_id || "",
+      confirmText: "Verschieben",
+    });
+    if (chosen === null) return;
+    await moveChatToFolder(chat.id, chosen || null);
+  }
+
+  async function handleCreateFolder() {
+    const name = await openModal({
+      title: "Neuer Ordner",
+      desc: "Ordnername (max. 60 Zeichen):",
+      inputValue: "",
+      inputMaxLength: MAX_FOLDER_NAME_LEN,
+      confirmText: "Erstellen",
+    });
+    if (name === null) return;
+    const clean = name.replace(/\s+/g, " ").trim();
+    if (!clean) {
+      showToast("Bitte gib einen Ordnernamen ein.", "warn");
+      return;
+    }
+    if (clean.length > MAX_FOLDER_NAME_LEN) {
+      showToast("Ordnername darf maximal 60 Zeichen lang sein.", "warn");
+      return;
+    }
+    try {
+      await apiJson("/api/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: clean }),
+      });
+      await refreshChats();
+    } catch (err) {
+      showToast("Ordner konnte nicht erstellt werden: " + err.message, "error");
+    }
+  }
+
+  async function handleRenameFolder(folder) {
+    const newName = await openModal({
+      title: "Ordner umbenennen",
+      inputValue: folder.name || "",
+      inputMaxLength: MAX_FOLDER_NAME_LEN,
+      confirmText: "Speichern",
+    });
+    if (newName === null) return;
+    const clean = newName.replace(/\s+/g, " ").trim();
+    if (!clean || clean === folder.name) return;
+    if (clean.length > MAX_FOLDER_NAME_LEN) {
+      showToast("Ordnername darf maximal 60 Zeichen lang sein.", "warn");
+      return;
+    }
+    try {
+      await apiJson("/api/folders/" + encodeURIComponent(folder.id), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: clean }),
+      });
+      await refreshChats();
+      if (!state.activeChatId && state.pendingFolderId === folder.id) {
+        el.chatTitle.textContent = "Neuer Chat · " + clean;
+      }
+    } catch (err) {
+      showToast("Ordner umbenennen fehlgeschlagen: " + err.message, "error");
+    }
+  }
+
+  async function handleDeleteFolder(folder) {
+    const ok = await openModal({
+      title: "Ordner löschen?",
+      desc:
+        'Ordner „' +
+        folder.name +
+        '“ entfernen? Enthaltene Chats werden nicht gelöscht, sondern in die Hauptliste verschoben.',
+      confirmText: "Ordner löschen",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await apiJson("/api/folders/" + encodeURIComponent(folder.id), { method: "DELETE" });
+      delete state.collapsedFolders[folder.id];
+      saveCollapsedFolders();
+      if (state.pendingFolderId === folder.id) {
+        state.pendingFolderId = null;
+        if (!state.activeChatId) el.chatTitle.textContent = "Neuer Chat";
+      }
+      await refreshChats();
+    } catch (err) {
+      showToast("Ordner löschen fehlgeschlagen: " + err.message, "error");
+    }
+  }
+
+  function createChatItemEl(chat) {
+    const item = document.createElement("div");
+    item.className = "chat-item" + (chat.id === state.activeChatId ? " active" : "");
+    item.setAttribute("role", "listitem");
+    item.draggable = true;
+
+    item.addEventListener("dragstart", (ev) => {
+      if (state.generating) {
+        ev.preventDefault();
+        return;
+      }
+      state.dragChatId = chat.id;
+      item.classList.add("dragging");
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", chat.id);
+      }
+    });
+
+    item.addEventListener("dragend", () => {
+      state.dragChatId = null;
+      item.classList.remove("dragging");
+      document.querySelectorAll(".drag-over").forEach((n) => n.classList.remove("drag-over"));
+    });
+
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "chat-item-title";
+    titleSpan.textContent = chat.title || "Neuer Chat";
+    titleSpan.title = chat.title || "Neuer Chat";
+    item.appendChild(titleSpan);
+
+    const actions = document.createElement("div");
+    actions.className = "chat-item-actions";
+
+    if (state.folders.length > 0 || chat.folder_id) {
+      const moveBtn = document.createElement("button");
+      moveBtn.type = "button";
+      moveBtn.className = "chat-action-btn";
+      moveBtn.title = "In Ordner verschieben";
+      moveBtn.setAttribute("aria-label", "In Ordner verschieben");
+      moveBtn.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 11 15 14 12 17"></polyline><line x1="9" y1="14" x2="15" y2="14"></line></svg>';
+      moveBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        handleMoveChat(chat);
+      });
+      actions.appendChild(moveBtn);
+    }
+
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "chat-action-btn";
+    renameBtn.title = "Umbenennen";
+    renameBtn.setAttribute("aria-label", "Umbenennen");
+    renameBtn.innerHTML =
+      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>';
+    renameBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleRenameChat(chat);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "chat-action-btn danger";
+    delBtn.title = "Löschen";
+    delBtn.setAttribute("aria-label", "Löschen");
+    delBtn.innerHTML =
+      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>';
+    delBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleDeleteChat(chat);
+    });
+
+    actions.appendChild(renameBtn);
+    actions.appendChild(delBtn);
+    item.appendChild(actions);
+
+    item.addEventListener("click", () => {
+      if (state.generating) {
+        showToast("Bitte warte oder stoppe zuerst die laufende Antwort.", "warn");
+        return;
+      }
+      selectChat(chat.id);
+      if (isMobile()) closeMobileSidebar();
+    });
+
+    return item;
+  }
+
+  function attachDropHandlers(targetEl, targetFolderId) {
+    targetEl.addEventListener("dragover", (ev) => {
+      if (!state.dragChatId) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      targetEl.classList.add("drag-over");
+    });
+    targetEl.addEventListener("dragleave", (ev) => {
+      if (!targetEl.contains(ev.relatedTarget)) {
+        targetEl.classList.remove("drag-over");
+      }
+    });
+    targetEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      targetEl.classList.remove("drag-over");
+      const chatId = state.dragChatId || (ev.dataTransfer && ev.dataTransfer.getData("text/plain"));
+      state.dragChatId = null;
+      if (chatId) {
+        moveChatToFolder(chatId, targetFolderId);
+      }
+    });
+  }
+
   function renderChatList() {
     el.chatList.innerHTML = "";
-    if (!state.chats.length) {
+    if (!state.chats.length && !state.folders.length) {
       const empty = document.createElement("div");
       empty.className = "chat-list-empty";
       empty.textContent = "Noch keine Chats";
@@ -292,63 +594,181 @@
       return;
     }
 
+    const folderIds = new Set(state.folders.map((f) => f.id));
+    const chatsByFolder = new Map();
+    const rootChats = [];
     for (const chat of state.chats) {
-      const item = document.createElement("div");
-      item.className = "chat-item" + (chat.id === state.activeChatId ? " active" : "");
-      item.setAttribute("role", "listitem");
+      if (chat.folder_id && folderIds.has(chat.folder_id)) {
+        if (!chatsByFolder.has(chat.folder_id)) chatsByFolder.set(chat.folder_id, []);
+        chatsByFolder.get(chat.folder_id).push(chat);
+      } else {
+        rootChats.push(chat);
+      }
+    }
 
-      const titleSpan = document.createElement("span");
-      titleSpan.className = "chat-item-title";
-      titleSpan.textContent = chat.title || "Neuer Chat";
-      titleSpan.title = chat.title || "Neuer Chat";
-      item.appendChild(titleSpan);
+    for (const folder of state.folders) {
+      const folderChats = chatsByFolder.get(folder.id) || [];
+      const isCollapsed = Boolean(state.collapsedFolders[folder.id]);
 
-      const actions = document.createElement("div");
-      actions.className = "chat-item-actions";
+      const group = document.createElement("div");
+      group.className = "folder-group" + (isCollapsed ? "" : " open");
+      attachDropHandlers(group, folder.id);
 
-      const renameBtn = document.createElement("button");
-      renameBtn.type = "button";
-      renameBtn.className = "chat-action-btn";
-      renameBtn.title = "Umbenennen";
-      renameBtn.innerHTML =
-        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>';
-      renameBtn.addEventListener("click", (ev) => {
+      const header = document.createElement("div");
+      header.className = "folder-header";
+      header.setAttribute("role", "button");
+      header.setAttribute("aria-expanded", String(!isCollapsed));
+      header.tabIndex = 0;
+
+      const chev = document.createElement("span");
+      chev.className = "folder-chevron";
+      chev.innerHTML =
+        '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>';
+
+      const icon = document.createElement("span");
+      icon.className = "folder-icon";
+      icon.innerHTML =
+        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "folder-name";
+      nameSpan.textContent = folder.name;
+      nameSpan.title = folder.name;
+
+      const countSpan = document.createElement("span");
+      countSpan.className = "folder-count";
+      countSpan.textContent = String(folderChats.length);
+
+      const fActions = document.createElement("div");
+      fActions.className = "folder-actions";
+
+      const addChatBtn = document.createElement("button");
+      addChatBtn.type = "button";
+      addChatBtn.className = "chat-action-btn";
+      addChatBtn.title = "Neuer Chat in diesem Ordner";
+      addChatBtn.setAttribute("aria-label", "Neuer Chat in diesem Ordner");
+      addChatBtn.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>';
+      addChatBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        handleRenameChat(chat);
-      });
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "chat-action-btn danger";
-      delBtn.title = "Löschen";
-      delBtn.innerHTML =
-        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>';
-      delBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        handleDeleteChat(chat);
-      });
-
-      actions.appendChild(renameBtn);
-      actions.appendChild(delBtn);
-      item.appendChild(actions);
-
-      item.addEventListener("click", () => {
         if (state.generating) {
           showToast("Bitte warte oder stoppe zuerst die laufende Antwort.", "warn");
           return;
         }
-        selectChat(chat.id);
+        state.activeChatId = null;
+        state.pendingFolderId = folder.id;
+        delete state.collapsedFolders[folder.id];
+        saveCollapsedFolders();
+        showEmptyState();
         if (isMobile()) closeMobileSidebar();
+        el.promptInput.focus();
       });
 
-      el.chatList.appendChild(item);
+      const fRenameBtn = document.createElement("button");
+      fRenameBtn.type = "button";
+      fRenameBtn.className = "chat-action-btn";
+      fRenameBtn.title = "Ordner umbenennen";
+      fRenameBtn.setAttribute("aria-label", "Ordner umbenennen");
+      fRenameBtn.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>';
+      fRenameBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        handleRenameFolder(folder);
+      });
+
+      const fDelBtn = document.createElement("button");
+      fDelBtn.type = "button";
+      fDelBtn.className = "chat-action-btn danger";
+      fDelBtn.title = "Ordner löschen";
+      fDelBtn.setAttribute("aria-label", "Ordner löschen");
+      fDelBtn.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>';
+      fDelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        handleDeleteFolder(folder);
+      });
+
+      fActions.appendChild(addChatBtn);
+      fActions.appendChild(fRenameBtn);
+      fActions.appendChild(fDelBtn);
+
+      header.appendChild(chev);
+      header.appendChild(icon);
+      header.appendChild(nameSpan);
+      header.appendChild(countSpan);
+      header.appendChild(fActions);
+
+      const toggleFolder = () => {
+        if (state.collapsedFolders[folder.id]) {
+          delete state.collapsedFolders[folder.id];
+        } else {
+          state.collapsedFolders[folder.id] = true;
+        }
+        saveCollapsedFolders();
+        renderChatList();
+      };
+
+      header.addEventListener("click", toggleFolder);
+      header.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleFolder();
+        }
+      });
+
+      const chatsWrap = document.createElement("div");
+      chatsWrap.className = "folder-chats";
+      chatsWrap.hidden = isCollapsed;
+
+      if (!folderChats.length) {
+        const fEmpty = document.createElement("div");
+        fEmpty.className = "folder-empty";
+        fEmpty.textContent = "Leer";
+        chatsWrap.appendChild(fEmpty);
+      } else {
+        for (const chat of folderChats) {
+          chatsWrap.appendChild(createChatItemEl(chat));
+        }
+      }
+
+      group.appendChild(header);
+      group.appendChild(chatsWrap);
+      el.chatList.appendChild(group);
     }
+
+    const rootZone = document.createElement("div");
+    rootZone.className = "root-drop-zone";
+    attachDropHandlers(rootZone, null);
+
+    if (state.folders.length > 0) {
+      const rootLabel = document.createElement("div");
+      rootLabel.className = "root-section-label";
+      rootLabel.textContent = "Hauptliste";
+      rootZone.appendChild(rootLabel);
+    }
+
+    if (!rootChats.length && state.folders.length > 0) {
+      const rootEmpty = document.createElement("div");
+      rootEmpty.className = "folder-empty";
+      rootEmpty.textContent = "Keine Chats in der Hauptliste";
+      rootZone.appendChild(rootEmpty);
+    } else {
+      for (const chat of rootChats) {
+        rootZone.appendChild(createChatItemEl(chat));
+      }
+    }
+
+    el.chatList.appendChild(rootZone);
   }
 
   async function refreshChats() {
     try {
-      const data = await apiJson("/api/chats");
-      state.chats = data.chats || [];
+      const [chatsData, foldersData] = await Promise.all([
+        apiJson("/api/chats"),
+        apiJson("/api/folders"),
+      ]);
+      state.chats = chatsData.chats || [];
+      state.folders = foldersData.folders || [];
       renderChatList();
     } catch (err) {
       showToast("Chats konnten nicht geladen werden: " + err.message, "error");
@@ -399,7 +819,8 @@
   }
 
   function showEmptyState() {
-    el.chatTitle.textContent = "Neuer Chat";
+    const pendingFolder = getFolderById(state.pendingFolderId);
+    el.chatTitle.textContent = pendingFolder ? "Neuer Chat · " + pendingFolder.name : "Neuer Chat";
     el.messagesList.innerHTML = "";
     el.emptyState.hidden = false;
     el.scrollBottomBtn.hidden = true;
@@ -410,6 +831,7 @@
     try {
       const chat = await apiJson("/api/chats/" + encodeURIComponent(chatId));
       state.activeChatId = chat.id;
+      state.pendingFolderId = null;
       el.chatTitle.textContent = chat.title || "Neuer Chat";
       el.messagesList.innerHTML = "";
 
@@ -691,25 +1113,74 @@
       scrollToBottom(false);
     }
 
+    const RENDER_INTERVAL_MS = 65;
+    let renderTimer = null;
+    let renderRaf = null;
+    let lastRenderTs = 0;
+    let renderDirty = false;
+
     function renderMarkdownContent() {
       contentEl.innerHTML = window.MxwMarkdown.render(rawContent);
       scrollToBottom(false);
+    }
+
+    function flushMarkdownRender() {
+      if (renderTimer !== null) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+      if (renderRaf !== null) {
+        cancelAnimationFrame(renderRaf);
+        renderRaf = null;
+      }
+      renderDirty = false;
+      lastRenderTs = performance.now();
+      renderMarkdownContent();
+    }
+
+    function scheduleMarkdownRender() {
+      renderDirty = true;
+      if (renderTimer !== null || renderRaf !== null) {
+        return;
+      }
+      const elapsed = performance.now() - lastRenderTs;
+      if (elapsed >= RENDER_INTERVAL_MS) {
+        renderRaf = requestAnimationFrame(() => {
+          renderRaf = null;
+          if (renderDirty) flushMarkdownRender();
+        });
+      } else {
+        renderTimer = setTimeout(() => {
+          renderTimer = null;
+          renderRaf = requestAnimationFrame(() => {
+            renderRaf = null;
+            if (renderDirty) flushMarkdownRender();
+          });
+        }, Math.max(0, RENDER_INTERVAL_MS - elapsed));
+      }
     }
 
     function appendContent(chunk) {
       if (!chunk) return;
       finishThinking();
       rawContent += chunk;
-      renderMarkdownContent();
+      scheduleMarkdownRender();
     }
 
     function setContent(fullText) {
       rawContent = fullText || "";
-      renderMarkdownContent();
+      flushMarkdownRender();
+    }
+
+    function flushContent() {
+      if (renderDirty) {
+        flushMarkdownRender();
+      }
     }
 
     function setStats(stats) {
       finishThinking();
+      flushContent();
       const line = formatTelemetry(stats);
       telemetryEl.textContent = line;
       footer.hidden = !rawContent && !line;
@@ -725,6 +1196,7 @@
       setSources,
       appendContent,
       setContent,
+      flushContent,
       setStats,
       getRawContent: () => rawContent,
     };
@@ -772,12 +1244,17 @@
     // Auto-create chat if none selected
     if (!state.activeChatId) {
       try {
+        const createBody = { title: "New Chat" };
+        if (state.pendingFolderId) {
+          createBody.folder_id = state.pendingFolderId;
+        }
         const created = await apiJson("/api/chats", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: "New Chat" }),
+          body: JSON.stringify(createBody),
         });
         state.activeChatId = created.id;
+        state.pendingFolderId = null;
         await refreshChats();
       } catch (err) {
         showToast("Chat konnte nicht erstellt werden: " + err.message, "error");
@@ -807,9 +1284,13 @@
           body: JSON.stringify({
             content: text,
             think: state.thinkEnabled,
+            think_effort: state.thinkEffort,
             web_search: state.webSearchEnabled,
             temp: state.temp,
             max_tokens: state.maxTokens,
+            top_k: state.topK,
+            repetition_penalty: state.repetitionPenalty,
+            presence_penalty: state.presencePenalty,
           }),
         }
       );
@@ -878,6 +1359,7 @@
         } else if (evName === "content") {
           asst.appendContent(data.text || "");
         } else if (evName === "done") {
+          asst.flushContent();
           if (currentToolChip) asst.markLastToolDone(currentToolChip);
           if (Array.isArray(data.sources)) asst.setSources(data.sources);
           if (!asst.getRawContent() && data.finish_reason === "aborted") {
@@ -888,6 +1370,7 @@
             el.chatTitle.textContent = data.title;
           }
         } else if (evName === "error") {
+          asst.flushContent();
           asst.finishThinking();
           showToast("Engine-Fehler: " + (data.message || "Unbekannter Fehler"), "error");
         }
@@ -907,7 +1390,9 @@
       if (buffer.trim()) {
         handleSseBlock(buffer);
       }
+      asst.flushContent();
     } catch (err) {
+      asst.flushContent();
       asst.finishThinking();
       showToast("Fehler beim Senden: " + err.message, "error");
     } finally {
@@ -933,8 +1418,50 @@
   }
 
   function updateParamsSummary() {
+    el.paramTemp.value = String(state.temp);
     el.paramTempVal.textContent = state.temp.toFixed(2).replace(/0$/, "");
+    el.paramMaxTokens.value = String(state.maxTokens);
+    el.paramTopK.value = String(state.topK);
+    el.paramRepPenalty.value = String(state.repetitionPenalty);
+    el.paramRepPenaltyVal.textContent = state.repetitionPenalty.toFixed(2);
+    el.paramPresPenalty.value = String(state.presencePenalty);
+    el.paramPresPenaltyVal.textContent = state.presencePenalty.toFixed(2);
     el.paramsSummary.textContent = "T " + el.paramTempVal.textContent + " · " + state.maxTokens;
+  }
+
+  function saveSamplingParams() {
+    try {
+      localStorage.setItem("mxw_temp", String(state.temp));
+      localStorage.setItem("mxw_max_tokens", String(state.maxTokens));
+      localStorage.setItem("mxw_top_k", String(state.topK));
+      localStorage.setItem("mxw_repetition_penalty", String(state.repetitionPenalty));
+      localStorage.setItem("mxw_presence_penalty", String(state.presencePenalty));
+    } catch (_err) {}
+  }
+
+  function loadSamplingParams() {
+    try {
+      const savedTemp = parseFloat(localStorage.getItem("mxw_temp"));
+      if (Number.isFinite(savedTemp)) {
+        state.temp = Math.max(0, Math.min(2, savedTemp));
+      }
+      const savedMax = parseInt(localStorage.getItem("mxw_max_tokens"), 10);
+      if (Number.isFinite(savedMax)) {
+        state.maxTokens = Math.max(64, Math.min(4096, savedMax));
+      }
+      const savedTopK = parseInt(localStorage.getItem("mxw_top_k"), 10);
+      if (Number.isFinite(savedTopK)) {
+        state.topK = Math.max(0, Math.min(500, savedTopK));
+      }
+      const savedRep = parseFloat(localStorage.getItem("mxw_repetition_penalty"));
+      if (Number.isFinite(savedRep)) {
+        state.repetitionPenalty = Math.max(1.0, Math.min(2.0, savedRep));
+      }
+      const savedPres = parseFloat(localStorage.getItem("mxw_presence_penalty"));
+      if (Number.isFinite(savedPres)) {
+        state.presencePenalty = Math.max(0.0, Math.min(2.0, savedPres));
+      }
+    } catch (_err) {}
   }
 
   function closeMobileSidebar() {
@@ -960,9 +1487,14 @@
       return;
     }
     state.activeChatId = null;
+    state.pendingFolderId = null;
     showEmptyState();
     if (isMobile()) closeMobileSidebar();
     el.promptInput.focus();
+  });
+
+  el.newFolderBtn.addEventListener("click", () => {
+    handleCreateFolder();
   });
 
   el.themeToggle.addEventListener("click", () => {
@@ -970,10 +1502,24 @@
     applyTheme(cur === "dark" ? "light" : "dark");
   });
 
+  function syncThinkEffortUI() {
+    el.thinkEffort.hidden = !state.thinkEnabled;
+    el.thinkEffort.value = state.thinkEffort;
+  }
+
   el.toggleThink.addEventListener("click", () => {
     state.thinkEnabled = !state.thinkEnabled;
     el.toggleThink.classList.toggle("active", state.thinkEnabled);
     el.toggleThink.setAttribute("aria-pressed", String(state.thinkEnabled));
+    syncThinkEffortUI();
+  });
+
+  el.thinkEffort.addEventListener("change", () => {
+    const val = el.thinkEffort.value;
+    state.thinkEffort = VALID_THINK_EFFORTS.has(val) ? val : "standard";
+    try {
+      localStorage.setItem("mxw_think_effort", state.thinkEffort);
+    } catch (_err) {}
   });
 
   el.toggleWeb.addEventListener("click", () => {
@@ -999,13 +1545,35 @@
   el.paramTemp.addEventListener("input", () => {
     state.temp = Math.max(0, Math.min(2, parseFloat(el.paramTemp.value) || 0));
     updateParamsSummary();
+    saveSamplingParams();
   });
 
   el.paramMaxTokens.addEventListener("change", () => {
     const v = parseInt(el.paramMaxTokens.value, 10);
     state.maxTokens = Number.isFinite(v) ? Math.max(64, Math.min(4096, v)) : 1024;
-    el.paramMaxTokens.value = String(state.maxTokens);
     updateParamsSummary();
+    saveSamplingParams();
+  });
+
+  el.paramTopK.addEventListener("change", () => {
+    const v = parseInt(el.paramTopK.value, 10);
+    state.topK = Number.isFinite(v) ? Math.max(0, Math.min(500, v)) : 40;
+    updateParamsSummary();
+    saveSamplingParams();
+  });
+
+  el.paramRepPenalty.addEventListener("input", () => {
+    const v = parseFloat(el.paramRepPenalty.value);
+    state.repetitionPenalty = Number.isFinite(v) ? Math.max(1.0, Math.min(2.0, v)) : 1.0;
+    updateParamsSummary();
+    saveSamplingParams();
+  });
+
+  el.paramPresPenalty.addEventListener("input", () => {
+    const v = parseFloat(el.paramPresPenalty.value);
+    state.presencePenalty = Number.isFinite(v) ? Math.max(0.0, Math.min(2.0, v)) : 0.0;
+    updateParamsSummary();
+    saveSamplingParams();
   });
 
   el.promptInput.addEventListener("input", resizeTextarea);
@@ -1033,10 +1601,16 @@
   // --- Init ---
   async function init() {
     let savedTheme = "dark";
+    let savedEffort = "standard";
     try {
       savedTheme = localStorage.getItem("mxw_theme") || "dark";
+      savedEffort = localStorage.getItem("mxw_think_effort") || "standard";
     } catch (_err) {}
+    state.thinkEffort = VALID_THINK_EFFORTS.has(savedEffort) ? savedEffort : "standard";
+    state.collapsedFolders = loadCollapsedFolders();
+    loadSamplingParams();
     applyTheme(savedTheme);
+    syncThinkEffortUI();
     updateParamsSummary();
     await Promise.all([refreshStatus(), refreshChats()]);
     state.statusTimer = setInterval(() => {

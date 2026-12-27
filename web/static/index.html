@@ -18,10 +18,16 @@
           <span class="brand-name">maxwell-llm</span>
           <span class="brand-tag">K620</span>
         </div>
-        <button id="new-chat-btn" class="new-chat-btn" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-          <span>Neuer Chat</span>
-        </button>
+        <div class="sidebar-actions">
+          <button id="new-chat-btn" class="new-chat-btn" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            <span>Neuer Chat</span>
+          </button>
+          <button id="new-folder-btn" class="new-folder-btn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
+            <span>+ Neuer Ordner</span>
+          </button>
+        </div>
       </div>
 
       <div class="sidebar-list-wrap">
@@ -116,6 +122,13 @@
                 <span>Thinking</span>
               </button>
 
+              <select id="think-effort" class="effort-select" aria-label="Denkaufwand" title="Denkaufwand (Thinking-Budget)">
+                <option value="fast">Schnell</option>
+                <option value="standard" selected>Standard</option>
+                <option value="long">Langes Nachdenken</option>
+                <option value="very_long">Sehr langes Nachdenken</option>
+              </select>
+
               <button id="toggle-web" class="pill-toggle active" type="button" aria-pressed="true" title="Web-Suche ein-/ausschalten">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
                 <span>Web-Suche</span>
@@ -135,6 +148,18 @@
                   <div class="param-row">
                     <label for="param-max-tokens">Max Tokens</label>
                     <input id="param-max-tokens" type="number" min="64" max="4096" step="64" value="1024" />
+                  </div>
+                  <div class="param-row">
+                    <label for="param-top-k">Top-K <span class="param-hint">0 = aus</span></label>
+                    <input id="param-top-k" type="number" min="0" max="500" step="1" value="40" />
+                  </div>
+                  <div class="param-row">
+                    <label for="param-rep-penalty">Repetition Penalty <span id="param-rep-penalty-val" class="param-val">1.00</span></label>
+                    <input id="param-rep-penalty" type="range" min="1" max="1.5" step="0.05" value="1" />
+                  </div>
+                  <div class="param-row">
+                    <label for="param-pres-penalty">Presence Penalty <span id="param-pres-penalty-val" class="param-val">0.00</span></label>
+                    <input id="param-pres-penalty" type="range" min="0" max="2" step="0.05" value="0" />
                   </div>
                 </div>
               </div>
@@ -159,6 +184,7 @@
       <h3 id="modal-title" class="modal-title">Dialog</h3>
       <p id="modal-desc" class="modal-desc" hidden></p>
       <input id="modal-input" class="modal-input" type="text" maxlength="200" hidden />
+      <select id="modal-select" class="modal-select" hidden></select>
       <div class="modal-actions">
         <button id="modal-cancel" class="modal-btn" type="button">Abbrechen</button>
         <button id="modal-confirm" class="modal-btn primary" type="button">OK</button>

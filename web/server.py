@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -38,17 +39,18 @@ def _env_int(name: str, default: int) -> int:
 
 MAX_TOOL_ROUNDS = _env_int("MXW_MAX_TOOL_ROUNDS", 3)
 MAX_FETCH_PAGES = _env_int("MXW_MAX_FETCH_PAGES", 2)
-THINK_BUDGET_CHAT = _env_int("MXW_THINK_BUDGET_CHAT", 512)
-THINK_BUDGET_TOOL = _env_int("MXW_THINK_BUDGET_TOOL", 256)
-THINK_BUDGET_FINAL = _env_int("MXW_THINK_BUDGET_FINAL", 384)
-FETCH_LIMIT_MSG = (
-    "Fetch limit reached (max 2 pages). Do NOT call fetch_page again; "
-    "answer the user now with the search snippets and fetched pages already provided."
-)
-TOOL_LIMIT_SYNTHESIS_PROMPT = (
-    "Tool call limit reached. Do not call any more tools. "
-    "Answer the user's question now using the information gathered so far, "
-    "or state clearly what could not be retrieved."
+THINK_EFFORT_BUDGETS: dict[str, int] = {
+    "fast": 384,
+    "standard": 1024,
+    "long": 2048,
+    "very_long": 3072,
+}
+DEFAULT_THINK_EFFORT = "standard"
+MIN_ANSWER_RESERVE = _env_int("MXW_MIN_ANSWER_RESERVE", 256)
+FINAL_ANSWER_DIRECTIVE = (
+    "Beantworte die Nutzerfrage direkt, knapp und ausschließlich für den Nutzer auf Basis der Quellen. "
+    "Keine Selbstgespräche, kein lautes Abwägen einzelner Suchtreffer, keine Erwähnung von Tools, "
+    "Suchen oder Seitenabrufen. Korrigiere falsche Annahmen des Nutzers klar."
 )
 EMPTY_FALLBACK_CONTENT = (
     "Ich konnte anhand der bisherigen Suchergebnisse leider keine vollständige Antwort "
@@ -57,11 +59,83 @@ EMPTY_FALLBACK_CONTENT = (
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+def clamp_think_budget(
+    requested_budget: int,
+    *,
+    ctx_pos: int,
+    max_seq: int,
+    max_tokens: int,
+    min_answer_reserve: int = MIN_ANSWER_RESERVE,
+) -> int:
+    """Clamp think_budget safely against remaining context, preserving answer reserve."""
+    if requested_budget <= 0:
+        return 0
+    remaining_ctx = max(0, int(max_seq) - int(ctx_pos) - 1)
+    reserve = min(int(max_tokens), int(min_answer_reserve)) + 8
+    max_safe = max(0, remaining_ctx - reserve)
+    return min(int(requested_budget), max_safe)
+
+
+def resolve_round_think(
+    think: bool,
+    think_effort: str,
+    *,
+    forced_synthesis: bool,
+    ctx_pos: int,
+    max_seq: int,
+    max_tokens: int,
+) -> tuple[bool, int]:
+    """Return (round_think_enabled, clamped_think_budget) for the current turn."""
+    if not think or forced_synthesis:
+        return False, 0
+    base_budget = THINK_EFFORT_BUDGETS.get(think_effort, THINK_EFFORT_BUDGETS[DEFAULT_THINK_EFFORT])
+    clamped = clamp_think_budget(
+        base_budget,
+        ctx_pos=ctx_pos,
+        max_seq=max_seq,
+        max_tokens=max_tokens,
+    )
+    if clamped <= 0:
+        return False, 0
+    return True, clamped
+
+
+def format_tool_context(blocks: list[str], *, final: bool) -> str:
+    """Wrap search/page outputs as a neutral context block without mentioning tool limits."""
+    clean_blocks = [b.strip() for b in blocks if b and b.strip()]
+    if final:
+        if clean_blocks:
+            context = "\n\n---\n\n".join(clean_blocks)
+            return f"Quellen-Kontext:\n{context}\n\n{FINAL_ANSWER_DIRECTIVE}"
+        return f"Quellen-Kontext abgeschlossen.\n\n{FINAL_ANSWER_DIRECTIVE}"
+    context = "\n\n---\n\n".join(clean_blocks)
+    return (
+        f"Quellen-Kontext:\n{context}\n\n"
+        f"Falls die Quellen bereits ausreichen: {FINAL_ANSWER_DIRECTIVE}"
+    )
+
+
 def _db_path() -> str:
     return os.environ.get("MXW_DB_PATH", db.DEFAULT_DB_PATH)
 
 
 worker = MxwWorker()
+_active_abort_event: asyncio.Event | None = None
+PIPE_DRAIN_TIMEOUT_S = 5.0
+
+
+async def _await_uninterruptible(coro: Any) -> None:
+    """Await a cleanup coroutine without allowing CancelledError to leave pipes half-drained."""
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Cleanup task failed: %s", exc)
 
 
 @asynccontextmanager
@@ -77,23 +151,34 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="maxwell-llm Web Backend", version="2.1.0", lifespan=lifespan)
 
 
+class CreateFolderRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=db.MAX_FOLDER_NAME_LEN)
+
+
+class RenameFolderRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=db.MAX_FOLDER_NAME_LEN)
+
+
 class CreateChatRequest(BaseModel):
     title: str = "New Chat"
+    folder_id: str | None = None
 
 
-class RenameChatRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=200)
+class UpdateChatRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    folder_id: str | None = None
 
 
 class SendMessageRequest(BaseModel):
     content: str = Field(..., min_length=1)
     think: bool = True
+    think_effort: Literal["fast", "standard", "long", "very_long"] = DEFAULT_THINK_EFFORT
     web_search: bool = True
     temp: float = Field(0.2, ge=0.0, le=2.0)
     max_tokens: int = Field(1024, ge=1, le=8192)
-    top_k: int = Field(20, ge=0, le=500)
+    top_k: int = Field(40, ge=0, le=500)
     top_p: float = Field(0.95, gt=0.0, le=1.0)
-    presence_penalty: float = 0.0
+    presence_penalty: float = Field(0.0, ge=-2.0, le=2.0)
     repetition_penalty: float = Field(1.0, gt=0.0, le=2.0)
     seed: int | None = None
 
@@ -166,6 +251,38 @@ async def api_status() -> dict[str, Any]:
     return worker.status_dict(search_provider=get_search_provider())
 
 
+@app.get("/api/folders")
+async def api_list_folders() -> dict[str, Any]:
+    return {"folders": db.list_folders(_db_path())}
+
+
+@app.post("/api/folders", status_code=201)
+async def api_create_folder(body: CreateFolderRequest) -> dict[str, Any]:
+    try:
+        return db.create_folder(body.name, db_path=_db_path())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/folders/{folder_id}")
+async def api_rename_folder(folder_id: str, body: RenameFolderRequest) -> dict[str, Any]:
+    try:
+        updated = db.rename_folder(folder_id, body.name, db_path=_db_path())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return updated
+
+
+@app.delete("/api/folders/{folder_id}")
+async def api_delete_folder(folder_id: str) -> dict[str, Any]:
+    deleted = db.delete_folder(folder_id, db_path=_db_path())
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return {"deleted": True, "id": folder_id}
+
+
 @app.get("/api/chats")
 async def api_list_chats() -> dict[str, Any]:
     return {"chats": db.list_chats(_db_path())}
@@ -174,7 +291,11 @@ async def api_list_chats() -> dict[str, Any]:
 @app.post("/api/chats", status_code=201)
 async def api_create_chat(body: CreateChatRequest | None = None) -> dict[str, Any]:
     title = body.title if body is not None else "New Chat"
-    return db.create_chat(title=title, db_path=_db_path())
+    folder_id = body.folder_id if body is not None else None
+    try:
+        return db.create_chat(title=title, folder_id=folder_id, db_path=_db_path())
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Folder not found") from exc
 
 
 @app.get("/api/chats/{chat_id}")
@@ -186,8 +307,21 @@ async def api_get_chat(chat_id: str) -> dict[str, Any]:
 
 
 @app.patch("/api/chats/{chat_id}")
-async def api_rename_chat(chat_id: str, body: RenameChatRequest) -> dict[str, Any]:
-    updated = db.rename_chat(chat_id, body.title, db_path=_db_path())
+async def api_update_chat(chat_id: str, body: UpdateChatRequest) -> dict[str, Any]:
+    fields = body.model_fields_set
+    if "title" not in fields and "folder_id" not in fields:
+        raise HTTPException(status_code=400, detail="Provide at least one of 'title' or 'folder_id'")
+    kwargs: dict[str, Any] = {}
+    if "title" in fields:
+        kwargs["title"] = body.title
+    if "folder_id" in fields:
+        kwargs["folder_id"] = body.folder_id
+    try:
+        updated = db.update_chat(chat_id, db_path=_db_path(), **kwargs)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Folder not found") from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     return updated
@@ -204,8 +338,12 @@ async def api_delete_chat(chat_id: str) -> dict[str, Any]:
 
 @app.post("/api/abort")
 async def api_abort() -> dict[str, Any]:
-    aborted = worker.abort()
-    return {"aborted": aborted, "busy": worker.busy}
+    event_set = False
+    if _active_abort_event is not None:
+        _active_abort_event.set()
+        event_set = True
+    sig_sent = worker.abort()
+    return {"aborted": bool(sig_sent or event_set), "busy": worker.busy}
 
 
 @app.post("/api/chats/{chat_id}/messages")
@@ -227,8 +365,12 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
         )
 
     history = db.get_history_for_model(chat_id, db_path=db_file)
+    abort_event = asyncio.Event()
+    global _active_abort_event
+    _active_abort_event = abort_event
 
     async def event_stream() -> AsyncIterator[str]:
+        global _active_abort_event
         thinking_parts: list[str] = []
         content_parts: list[str] = []
         tool_events: list[dict[str, Any]] = []
@@ -240,6 +382,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
         did_reset = False
         last_ctx = worker.ctx_pos
         last_max_seq = worker.max_seq
+        stream_disconnected = False
 
         try:
             yield _sse(
@@ -280,13 +423,18 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             last_search_query = ""
 
             while True:
-                round_think = req.think and not forced_synthesis
-                round_think_budget = 0
-                if round_think:
-                    if req.web_search:
-                        round_think_budget = THINK_BUDGET_FINAL if tool_round >= 1 else THINK_BUDGET_TOOL
-                    else:
-                        round_think_budget = THINK_BUDGET_CHAT
+                if abort_event.is_set():
+                    finish_reason = "aborted"
+                    break
+
+                round_think, round_think_budget = resolve_round_think(
+                    req.think,
+                    req.think_effort,
+                    forced_synthesis=forced_synthesis,
+                    ctx_pos=last_ctx,
+                    max_seq=last_max_seq,
+                    max_tokens=req.max_tokens,
+                )
                 round_done: dict[str, Any] | None = None
                 round_has_think = False
                 async for ev in worker.stream_turn(
@@ -355,6 +503,12 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     }
                 )
 
+                if abort_event.is_set():
+                    finish_reason = "aborted"
+                    if round_done.get("finish_reason") == "tool_call":
+                        worker.invalidate_chat(chat_id)
+                    break
+
                 if finish_reason == "tool_call" and req.web_search:
                     if not forced_synthesis and tool_round < MAX_TOOL_ROUNDS:
                         raw_calls = str(round_done.get("tool_call_raw", ""))
@@ -364,10 +518,21 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
 
                         tool_round += 1
                         response_blocks: list[str] = []
+                        hit_fetch_limit = False
+                        aborted_during_tool = False
 
                         for call in parsed_calls:
+                            if abort_event.is_set():
+                                aborted_during_tool = True
+                                break
+
                             call_name = call["name"]
                             call_args = call["arguments"]
+
+                            if call_name == "fetch_page" and successful_fetches >= MAX_FETCH_PAGES:
+                                hit_fetch_limit = True
+                                continue
+
                             yield _sse(
                                 "tool_call",
                                 {
@@ -377,28 +542,41 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                                 },
                             )
 
-                            if call_name == "fetch_page" and successful_fetches >= MAX_FETCH_PAGES:
-                                url = str(call_args.get("url", "")).strip()
-                                result = {
-                                    "name": call_name,
-                                    "arguments": {"url": url},
-                                    "ok": False,
-                                    "provider": "limit",
-                                    "sources": [],
-                                    "text": FETCH_LIMIT_MSG,
-                                }
-                            else:
-                                result = await _execute_tool(
+                            tool_task = asyncio.create_task(
+                                _execute_tool(
                                     call_name,
                                     call_args,
                                     query_hint=last_search_query or user_content,
                                 )
-                                if call_name == "web_search" and result["ok"]:
-                                    q = str(result["arguments"].get("query", "")).strip()
-                                    if q:
-                                        last_search_query = q
-                                if call_name == "fetch_page" and result["ok"]:
-                                    successful_fetches += 1
+                            )
+                            abort_task = asyncio.create_task(abort_event.wait())
+                            try:
+                                await asyncio.wait(
+                                    {tool_task, abort_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            except BaseException:
+                                tool_task.cancel()
+                                abort_task.cancel()
+                                await asyncio.gather(tool_task, abort_task, return_exceptions=True)
+                                raise
+
+                            if abort_event.is_set():
+                                tool_task.cancel()
+                                await asyncio.gather(tool_task, abort_task, return_exceptions=True)
+                                aborted_during_tool = True
+                                break
+
+                            abort_task.cancel()
+                            await asyncio.gather(abort_task, return_exceptions=True)
+                            result = tool_task.result()
+
+                            if call_name == "web_search" and result["ok"]:
+                                q = str(result["arguments"].get("query", "")).strip()
+                                if q:
+                                    last_search_query = q
+                            if call_name == "fetch_page" and result["ok"]:
+                                successful_fetches += 1
                             for src in result["sources"]:
                                 u = src.get("url", "")
                                 if u and u not in seen_urls:
@@ -429,20 +607,34 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                             )
                             response_blocks.append(result["text"])
 
+                        if aborted_during_tool or abort_event.is_set():
+                            finish_reason = "aborted"
+                            worker.invalidate_chat(chat_id)
+                            break
+
+                        is_final_research = (tool_round >= MAX_TOOL_ROUNDS) or hit_fetch_limit
+                        if hit_fetch_limit and not response_blocks:
+                            forced_synthesis = True
+
                         yield _sse(
                             "status",
                             {
                                 "phase": "tool_response",
                                 "round": tool_round,
+                                "synthesis": is_final_research,
                                 "ctx": last_ctx,
                                 "max_seq": last_max_seq,
                             },
                         )
                         next_cmd = "tool_response"
-                        next_payload = "\n\n---\n\n".join(response_blocks)
+                        next_payload = format_tool_context(response_blocks, final=is_final_research)
                         continue
 
                     if not forced_synthesis:
+                        if abort_event.is_set():
+                            finish_reason = "aborted"
+                            worker.invalidate_chat(chat_id)
+                            break
                         forced_synthesis = True
                         yield _sse(
                             "status",
@@ -455,7 +647,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                             },
                         )
                         next_cmd = "tool_response"
-                        next_payload = TOOL_LIMIT_SYNTHESIS_PROMPT
+                        next_payload = format_tool_context([], final=True)
                         continue
 
                     # Model still emitted a tool_call during the forced synthesis round.
@@ -515,6 +707,10 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     "tool_events": tool_events,
                 },
             )
+        except (asyncio.CancelledError, GeneratorExit):
+            stream_disconnected = True
+            logger.info("SSE client disconnected during stream (chat=%s); draining worker", chat_id)
+            raise
         except WorkerError as exc:
             logger.error("Worker error during stream: %s", exc)
             yield _sse("error", {"message": str(exc)})
@@ -522,7 +718,14 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             logger.exception("Unexpected error during SSE stream")
             yield _sse("error", {"message": str(exc)})
         finally:
-            worker.release()
+            if _active_abort_event is abort_event:
+                _active_abort_event = None
+            try:
+                await _await_uninterruptible(worker.abort_and_drain(timeout=PIPE_DRAIN_TIMEOUT_S))
+                if stream_disconnected:
+                    worker.invalidate_chat(chat_id)
+            finally:
+                worker.release()
 
     return StreamingResponse(
         event_stream(),

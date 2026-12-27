@@ -447,6 +447,7 @@ public:
                            A(act_n * 4) + (num_swa_attn_ > 0 ? 2 : 1) * A(D_ * 4) + inv_freq_bytes +
                            A(part_n * D_ * 4) + A(part_n * 4) + A(part_n * 4) +
                            A((size_t)V_ * 4) + A(nblk * 4) + A(nblk * 4) + A(256) + A(256) +
+                           A(sizeof(mxw_cuda::SampleScratch)) +
                            A((size_t)max_seq_ * sizeof(uint32_t)) + prefill_act + verify_act;
         const size_t total = A(payload) + full_kv_arena + recurrent_arena + act + 4096;
         CK(arena_.init(total), "cudaMalloc(arena)");   // <-- the single cudaMalloc
@@ -515,6 +516,7 @@ public:
         d_bidx_ = arena_.alloc_n<int>(nblk);
         d_argmax_ = arena_.alloc_n<int>(4);
         d_sample_ = arena_.alloc_n<int>(4);
+        d_sample_scratch_ = arena_.alloc_n<mxw_cuda::SampleScratch>(1);
         d_pen_tokens_ = arena_.alloc_n<uint32_t>(max_seq_);
         d_px_ = d_pxn_ = d_pop_ = d_pq_ = d_pk_ = d_pv_ = d_pattn_ = nullptr;
         d_pgate_ = d_pup_ = d_pbcx_ = d_pconvy_ = d_pcs_ = d_pcs_local_ = nullptr;
@@ -577,7 +579,7 @@ public:
             (num_full_attn_ > 0 && !d_inv_freq_global_) ||
             (num_swa_attn_ > 0 && !d_inv_freq_local_) ||
             !d_part_o_ || !d_part_m_ || !d_part_l_ ||
-            !d_logits_ || !d_bval_ || !d_bidx_ || !d_argmax_ || !d_sample_ || !d_pen_tokens_) {
+            !d_logits_ || !d_bval_ || !d_bidx_ || !d_argmax_ || !d_sample_ || !d_sample_scratch_ || !d_pen_tokens_) {
             set_err(err, "arena overflow"); return false;
         }
         // Precompute FP64 RoPE inv_freq tables once on host (0 B spill in k_rope_table / k_rope_table_batched).
@@ -611,6 +613,9 @@ public:
         }
         if (d_vdone_cnt_) {
             CK(cudaMemsetAsync(d_vdone_cnt_, 0, 4 * sizeof(int), stream_), "zero verify s2 done_cnt");
+        }
+        if (d_sample_scratch_) {
+            CK(cudaMemsetAsync(d_sample_scratch_, 0, sizeof(mxw_cuda::SampleScratch), stream_), "zero sample scratch");
         }
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
@@ -713,6 +718,9 @@ public:
     void reset_kv_cache() override {
         if (loaded_ && state_snapshot_bytes_ > 0 && d_state_region_) {
             (void)cudaMemsetAsync(d_state_region_, 0, state_snapshot_bytes_, stream_);
+        }
+        if (loaded_ && d_sample_scratch_) {
+            (void)cudaMemsetAsync(d_sample_scratch_, 0, sizeof(mxw_cuda::SampleScratch), stream_);
         }
         snapshot_valid_ = false;
         snapshot_history_len_ = 0;
@@ -1137,6 +1145,9 @@ public:
             return kInvalidToken;
         namespace K = mxw_cuda;
         const bool penalties_active = (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f);
+        const bool stochastic = (p.temperature > 0.f && p.top_k != 1);
+        const bool use_cand_sample = (stochastic && p.top_k > 0u && p.top_k <= 64u &&
+                                      head_dt_ == MXW_DTYPE_Q8_SP_F16);
         bool penalties_applied = false;
         if (penalties_active && history_len_ > 0) {
             if (pen_dirty_) {
@@ -1165,17 +1176,22 @@ public:
                 pen_synced_count_ = pen_unique_count_;
             }
             if (pen_unique_count_ > 0) {
-                if (K::apply_penalties(d_logits_, V_, d_pen_tokens_, pen_unique_count_,
-                                       p.presence_penalty, p.repetition_penalty, stream_) != cudaSuccess)
-                    return kInvalidToken;
+                if (use_cand_sample) {
+                    if (K::apply_penalties_candidates(d_bval_, d_bidx_, K::kLmHeadPlanarCands, K::kLmHeadPlanarCands,
+                                                      1, d_pen_tokens_, pen_unique_count_, 0, 0, 0,
+                                                      p.presence_penalty, p.repetition_penalty, stream_) != cudaSuccess)
+                        return kInvalidToken;
+                } else {
+                    if (K::apply_penalties(d_logits_, V_, d_pen_tokens_, pen_unique_count_,
+                                           p.presence_penalty, p.repetition_penalty, stream_) != cudaSuccess)
+                        return kInvalidToken;
+                }
                 penalties_applied = true;
             }
         }
         int* src = d_argmax_;
-        if (p.temperature > 0.f && p.top_k != 1) {
+        if (stochastic) {
             if (p.seed != last_seed_) { last_seed_ = p.seed; sample_counter_ = 0; }
-            const bool use_cand_sample = (p.top_k > 0u && p.top_k <= 64u &&
-                                          !penalties_active && head_dt_ == MXW_DTYPE_Q8_SP_F16);
             if (use_cand_sample) {
                 if (K::sample_candidates(d_bval_, d_bidx_, K::kLmHeadPlanarCands, K::kLmHeadPlanarCands,
                                          V_, 1, p.temperature, (int)p.top_k, p.top_p,
@@ -1183,7 +1199,7 @@ public:
                     return kInvalidToken;
             } else {
                 if (K::sample_logits(d_logits_, V_, p.temperature, (int)p.top_k, p.top_p,
-                                     p.seed, sample_counter_++, d_sample_, stream_) != cudaSuccess)
+                                     p.seed, sample_counter_++, d_sample_, d_sample_scratch_, stream_) != cudaSuccess)
                     return kInvalidToken;
             }
             src = d_sample_;
@@ -1227,9 +1243,9 @@ public:
         const bool penalties_active = (sp.presence_penalty != 0.0f || sp.repetition_penalty != 1.0f);
         const bool stochastic = (sp.temperature > 0.0f && sp.top_k != 1);
         const bool use_cand_sample = (stochastic && sp.top_k > 0u && sp.top_k <= 64u &&
-                                      !penalties_active && head_dt_ == MXW_DTYPE_Q8_SP_F16);
+                                      head_dt_ == MXW_DTYPE_Q8_SP_F16);
         const bool want_argmax = (!stochastic && !penalties_active);
-        const bool write_logits = (penalties_active || (stochastic && !use_cand_sample));
+        const bool write_logits = ((penalties_active || stochastic) && !use_cand_sample);
 
         bool ok = false;
         if (B == 2) ok = forward_verify_batch_impl<2>(tokens, pos, want_argmax, write_logits, /*mark_pending=*/true, err);
@@ -1308,10 +1324,18 @@ public:
                     pen_synced_count_ = std::min(base_n, total_n);
                 }
             }
-            for (int b = 0; b < B; ++b) {
-                if (slot_n[b] > 0) {
-                    CK(K::apply_penalties(d_vlogits_ + (size_t)b * (size_t)V_, V_, d_pen_tokens_, slot_n[b],
-                                          sp.presence_penalty, sp.repetition_penalty, st), "verify apply_penalties");
+            if (use_cand_sample) {
+                CK(K::apply_penalties_candidates(d_vcand_val_, d_vcand_idx_, K::kLmHeadPlanarCands,
+                                                 K::kLmHeadPlanarCands, B, d_pen_tokens_,
+                                                 slot_n[0], slot_n[1], slot_n[2], slot_n[3],
+                                                 sp.presence_penalty, sp.repetition_penalty, st),
+                   "verify apply_penalties_candidates");
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    if (slot_n[b] > 0) {
+                        CK(K::apply_penalties(d_vlogits_ + (size_t)b * (size_t)V_, V_, d_pen_tokens_, slot_n[b],
+                                              sp.presence_penalty, sp.repetition_penalty, st), "verify apply_penalties");
+                    }
                 }
             }
         }
@@ -1328,7 +1352,7 @@ public:
             } else {
                 for (int b = 0; b < B; ++b) {
                     CK(K::sample_logits(d_vlogits_ + (size_t)b * (size_t)V_, V_, sp.temperature, (int)sp.top_k, sp.top_p,
-                                        sp.seed, sample_counter_++, d_vsample_ + b, st), "verify sample_logits");
+                                        sp.seed, sample_counter_++, d_vsample_ + b, d_sample_scratch_, st), "verify sample_logits");
                 }
             }
         } else {
@@ -1637,6 +1661,7 @@ private:
     float *d_verify_conv_ring_ = nullptr, *d_vlogits_ = nullptr, *d_vcand_val_ = nullptr, *d_vs2_bval_ = nullptr;
     uint32_t *d_ptok_ = nullptr, *d_pen_tokens_ = nullptr;
     int *d_bidx_ = nullptr, *d_argmax_ = nullptr, *d_sample_ = nullptr;
+    mxw_cuda::SampleScratch* d_sample_scratch_ = nullptr;
     int *d_vcand_idx_ = nullptr, *d_vs2_bidx_ = nullptr, *d_vdone_cnt_ = nullptr, *d_vsample_ = nullptr;
     uint64_t sample_counter_ = 0, last_seed_ = ~0ull;
     uint64_t snapshot_sample_counter_ = 0, snapshot_last_seed_ = ~0ull;

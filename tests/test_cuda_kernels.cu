@@ -370,10 +370,16 @@ static int run_sampler_tests() {
     int local_fails = 0;
     float* d_logits = nullptr;
     int* d_out = nullptr;
+    mxw_cuda::SampleScratch* d_scratch = nullptr;
+    mxw_cuda::SampleScratch* d_scratch2 = nullptr;
     CK(cudaMalloc(&d_logits, (size_t)V * sizeof(float)));
     CK(cudaMalloc(&d_out, sizeof(int)));
+    CK(cudaMalloc(&d_scratch, sizeof(mxw_cuda::SampleScratch)));
+    CK(cudaMalloc(&d_scratch2, sizeof(mxw_cuda::SampleScratch)));
+    CK(cudaMemset(d_scratch, 0, sizeof(mxw_cuda::SampleScratch)));
+    CK(cudaMemset(d_scratch2, 0, sizeof(mxw_cuda::SampleScratch)));
 
-    // 1) Top-K boundary + determinism
+    // 1) Top-K boundary + determinism + SampleScratch isolation
     std::vector<float> h_logits(V);
     for (int i = 0; i < V; ++i) h_logits[i] = -5.0f + rndf() * 4.0f;  // [-9, -1)
     std::unordered_set<int> top20_set;
@@ -387,7 +393,7 @@ static int run_sampler_tests() {
     bool topk_ok = true;
     std::vector<int> first_run(16);
     for (int c = 0; c < 200; ++c) {
-        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 1.0f, 12345ull, (uint64_t)c, d_out, 0));
+        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 1.0f, 12345ull, (uint64_t)c, d_out, d_scratch, 0));
         int tok = -1;
         CK(cudaMemcpy(&tok, d_out, sizeof(int), cudaMemcpyDeviceToHost));
         if (top20_set.find(tok) == top20_set.end()) topk_ok = false;
@@ -395,13 +401,15 @@ static int run_sampler_tests() {
     }
     bool det_ok = true;
     for (int c = 0; c < 16; ++c) {
-        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 1.0f, 12345ull, (uint64_t)c, d_out, 0));
+        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 1.0f, 12345ull, (uint64_t)c, d_out, d_scratch2, 0));
         int tok = -1;
         CK(cudaMemcpy(&tok, d_out, sizeof(int), cudaMemcpyDeviceToHost));
         if (tok != first_run[c]) det_ok = false;
     }
+    const cudaError_t null_sc_err = mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 1.0f, 12345ull, 0ull, d_out, nullptr, 0);
+    if (null_sc_err != cudaErrorInvalidValue) det_ok = false;
     printf("  %-26s | %s\n", "top-k=20 bounds", topk_ok ? "OK" : "FAIL");
-    printf("  %-26s | %s\n", "seed determinism", det_ok ? "OK" : "FAIL");
+    printf("  %-26s | %s\n", "seed det + SampleScratch", det_ok ? "OK" : "FAIL");
     if (!topk_ok) ++local_fails;
     if (!det_ok) ++local_fails;
 
@@ -416,7 +424,7 @@ static int run_sampler_tests() {
     int cnt_10 = 0, cnt_50k = 0, cnt_other = 0;
     const int N_DRAWS = 500;
     for (int c = 0; c < N_DRAWS; ++c) {
-        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 0.75f, 999ull, (uint64_t)c, d_out, 0));
+        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 20, 0.75f, 999ull, (uint64_t)c, d_out, d_scratch, 0));
         int tok = -1;
         CK(cudaMemcpy(&tok, d_out, sizeof(int), cudaMemcpyDeviceToHost));
         if (tok == 10) ++cnt_10;
@@ -432,7 +440,7 @@ static int run_sampler_tests() {
     // 3) top_k=0 fallback with top_p=0.75
     int fb_other = 0;
     for (int c = 0; c < 64; ++c) {
-        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 0, 0.75f, 777ull, (uint64_t)c, d_out, 0));
+        CK(mxw_cuda::sample_logits(d_logits, V, 1.0f, 0, 0.75f, 777ull, (uint64_t)c, d_out, d_scratch, 0));
         int tok = -1;
         CK(cudaMemcpy(&tok, d_out, sizeof(int), cudaMemcpyDeviceToHost));
         if (tok != 10 && tok != 50000) ++fb_other;
@@ -442,7 +450,7 @@ static int run_sampler_tests() {
     if (!fb_ok) ++local_fails;
 
     // 4) temp=0 invalid guard in sample_logits + greedy argmax_logits
-    const cudaError_t t0_err = mxw_cuda::sample_logits(d_logits, V, 0.0f, 20, 0.95f, 42ull, 0ull, d_out, 0);
+    const cudaError_t t0_err = mxw_cuda::sample_logits(d_logits, V, 0.0f, 20, 0.95f, 42ull, 0ull, d_out, d_scratch, 0);
     CK(mxw_cuda::argmax_logits(d_logits, V, d_out, 0));
     int greedy_tok = -1;
     CK(cudaMemcpy(&greedy_tok, d_out, sizeof(int), cudaMemcpyDeviceToHost));
@@ -456,19 +464,19 @@ static int run_sampler_tests() {
     for (int k = 0; k < 32; ++k) h_logits[k * 4000 + 7] = 16.0f - 0.15f * (float)k;
     CK(cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice));
     for (int i = 0; i < 10; ++i)
-        CK(mxw_cuda::sample_logits(d_logits, V, 0.6f, 20, 0.95f, 42ull, (uint64_t)i, d_out, 0));
+        CK(mxw_cuda::sample_logits(d_logits, V, 0.6f, 20, 0.95f, 42ull, (uint64_t)i, d_out, d_scratch, 0));
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     const int ITERS = 100;
     CK(cudaEventRecord(e0));
     for (int i = 0; i < ITERS; ++i)
-        CK(mxw_cuda::sample_logits(d_logits, V, 0.6f, 20, 0.95f, 42ull, (uint64_t)i, d_out, 0));
+        CK(mxw_cuda::sample_logits(d_logits, V, 0.6f, 20, 0.95f, 42ull, (uint64_t)i, d_out, d_scratch, 0));
     CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
     float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
     printf("  %-26s | %.3f ms/call (V=%d, top_k=20, top_p=0.95)\n",
            "sample_logits latency", ms / ITERS, V);
     CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
 
-    cudaFree(d_logits); cudaFree(d_out);
+    cudaFree(d_logits); cudaFree(d_out); cudaFree(d_scratch); cudaFree(d_scratch2);
     return local_fails;
 }
 
@@ -659,10 +667,14 @@ static int run_lfm3_qk_norm_rope_tests() {
                            std::vector<float>& normed_out, std::vector<float>& rot_out) {
         normed_out.resize(D);
         rot_out.resize(D);
-        double ss = 0.0;
-        for (int d = 0; d < D; ++d) ss += (double)src[d] * (double)src[d];
-        const double inv = 1.0 / std::sqrt(ss / (double)D + (double)eps);
-        for (int d = 0; d < D; ++d) normed_out[d] = (float)((double)src[d] * inv * (double)nw[d]);
+        if (nw != nullptr) {
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) ss += (double)src[d] * (double)src[d];
+            const double inv = 1.0 / std::sqrt(ss / (double)D + (double)eps);
+            for (int d = 0; d < D; ++d) normed_out[d] = (float)((double)src[d] * inv * (double)nw[d]);
+        } else {
+            for (int d = 0; d < D; ++d) normed_out[d] = src[d];
+        }
         rot_out = normed_out;
         for (int j = 0; j < rotary_pairs; ++j) {
             const double inv_f = std::pow(theta, -2.0 * (double)j / (double)D);
@@ -698,14 +710,19 @@ static int run_lfm3_qk_norm_rope_tests() {
     CK(cudaMemcpy(d_qn, h_qn.data(), D * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_kn, h_kn.data(), D * sizeof(float), cudaMemcpyHostToDevice));
 
-    struct RopeCase { const char* name; int rotary_pairs; float theta; int start_pos; int ring_size; };
+    struct RopeCase { const char* name; int rotary_pairs; float theta; int start_pos; int ring_size; bool use_qknorm; };
     const RopeCase cases[] = {
-        {"ZeroTail rot=32 th=1e6 lin", 32, 1000000.0f, 137, 0},
-        {"FullRoPE rot=64 th=1e4 rng", 64,   10000.0f, 505, 512},
+        {"ZeroTail rot=32 th=1e6 lin", 32, 1000000.0f, 137,   0, true},
+        {"FullRoPE rot=64 th=1e4 rng", 64,   10000.0f, 505, 512, true},
+        {"NoQKNorm rot=32 th=1e6 lin", 32, 1000000.0f,  73,   0, false},
     };
 
     int local_fails = 0;
     for (const RopeCase& tc : cases) {
+        const float* cur_d_qn = tc.use_qknorm ? d_qn : nullptr;
+        const float* cur_d_kn = tc.use_qknorm ? d_kn : nullptr;
+        const float* cur_h_qn = tc.use_qknorm ? h_qn.data() : nullptr;
+        const float* cur_h_kn = tc.use_qknorm ? h_kn.data() : nullptr;
         const int kv_stride = (tc.ring_size > 0) ? tc.ring_size : max_seq;
         std::vector<double> h_inv_freq(D2);
         for (int j = 0; j < D2; ++j)
@@ -722,7 +739,7 @@ static int run_lfm3_qk_norm_rope_tests() {
         CK(cudaMemset(d_vc, 0, kv_slots * D * sizeof(float)));
 
         CK(mxw_cuda::rope_table(tc.start_pos, d_inv_freq, D, d_cs, 0, tc.rotary_pairs));
-        CK(mxw_cuda::qknorm_rope_kv(d_qkv, d_qn, d_kn, d_cs, d_kc, d_vc,
+        CK(mxw_cuda::qknorm_rope_kv(d_qkv, cur_d_qn, cur_d_kn, d_cs, d_kc, d_vc,
                                     tc.start_pos, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
         CK(cudaDeviceSynchronize());
 
@@ -743,7 +760,7 @@ static int run_lfm3_qk_norm_rope_tests() {
         const int dec_slot = (tc.ring_size > 0) ? (tc.start_pos % tc.ring_size) : tc.start_pos;
         for (int h = 0; h < nH; ++h) {
             std::vector<float> normed, rot;
-            cpu_qk_rope(h_q.data() + (size_t)h * D, h_qn.data(), tc.start_pos, tc.theta, tc.rotary_pairs, normed, rot);
+            cpu_qk_rope(h_q.data() + (size_t)h * D, cur_h_qn, tc.start_pos, tc.theta, tc.rotary_pairs, normed, rot);
             for (int d = 0; d < D; ++d) {
                 const double e = std::fabs((double)g_qkv[(size_t)h * D + d] - (double)rot[d]);
                 max_q_err = std::max(max_q_err, e);
@@ -755,7 +772,7 @@ static int run_lfm3_qk_norm_rope_tests() {
         }
         for (int h = 0; h < nKV; ++h) {
             std::vector<float> normed, rot;
-            cpu_qk_rope(h_k.data() + (size_t)h * D, h_kn.data(), tc.start_pos, tc.theta, tc.rotary_pairs, normed, rot);
+            cpu_qk_rope(h_k.data() + (size_t)h * D, cur_h_kn, tc.start_pos, tc.theta, tc.rotary_pairs, normed, rot);
             const size_t base = ((size_t)h * kv_stride + dec_slot) * D;
             for (int d = 0; d < D; ++d) {
                 max_k_err = std::max(max_k_err, std::fabs((double)g_kc[base + d] - (double)rot[d]));
@@ -766,8 +783,29 @@ static int run_lfm3_qk_norm_rope_tests() {
                 max_unrot_err = std::max(max_unrot_err, std::fabs((double)g_kc[base + j + D2] - (double)normed[j + D2]));
             }
         }
+        // Also check INT8 decode path when !use_qknorm
+        double dec_i8_err = 0.0;
+        if (!tc.use_qknorm) {
+            CK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CK(mxw_cuda::qknorm_rope_kv_i8(d_qkv, nullptr, nullptr, d_cs, d_kci, d_kcs, d_vci, d_vcs,
+                                           tc.start_pos, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
+            CK(cudaDeviceSynchronize());
+            std::vector<int8_t> g_kci(kv_slots * D);
+            std::vector<float> g_kcs(kv_slots);
+            CK(cudaMemcpy(g_kci.data(), d_kci, g_kci.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(g_kcs.data(), d_kcs, g_kcs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int h = 0; h < nKV; ++h) {
+                const size_t sidx = (size_t)h * kv_stride + dec_slot;
+                const float ks = g_kcs[sidx];
+                const float bound_k = ks * 0.5f + 1e-5f;
+                for (int d = 0; d < D; ++d) {
+                    const double dk = std::fabs((double)g_kci[sidx * D + d] * ks - (double)g_kc[sidx * D + d]);
+                    if (dk > bound_k) dec_i8_err = std::max(dec_i8_err, dk);
+                }
+            }
+        }
         const bool ok_dec = (max_q_err < 1e-5) && (max_k_err < 1e-5) && (max_v_err < 1e-6) &&
-                            (max_unrot_err < 1e-5) && (tail_cs_err == 0.0);
+                            (max_unrot_err < 1e-5) && (tail_cs_err == 0.0) && (dec_i8_err == 0.0);
         printf("  %-26s DEC | q=%.2e k=%.2e v=%.2e tail=%.2e cs=%.1e | %s\n",
                tc.name, max_q_err, max_k_err, max_v_err, max_unrot_err, tail_cs_err, ok_dec ? "OK" : "FAIL");
         if (!ok_dec) ++local_fails;
@@ -780,7 +818,7 @@ static int run_lfm3_qk_norm_rope_tests() {
         CK(cudaMemset(d_vc, 0, kv_slots * D * sizeof(float)));
 
         CK(mxw_cuda::rope_table_batched(tc.start_pos, C, d_inv_freq, D, d_cs, 0, tc.rotary_pairs));
-        CK(mxw_cuda::qknorm_rope_kv_batched(d_q, d_k, d_v, d_qn, d_kn, d_cs, d_kc, d_vc,
+        CK(mxw_cuda::qknorm_rope_kv_batched(d_q, d_k, d_v, cur_d_qn, cur_d_kn, d_cs, d_kc, d_vc,
                                             tc.start_pos, C, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
         CK(cudaDeviceSynchronize());
 
@@ -795,7 +833,7 @@ static int run_lfm3_qk_norm_rope_tests() {
             const int slot = (tc.ring_size > 0) ? (pos % tc.ring_size) : pos;
             for (int h = 0; h < nH; ++h) {
                 std::vector<float> normed, rot;
-                cpu_qk_rope(h_q.data() + ((size_t)c * nH + h) * D, h_qn.data(), pos, tc.theta, tc.rotary_pairs, normed, rot);
+                cpu_qk_rope(h_q.data() + ((size_t)c * nH + h) * D, cur_h_qn, pos, tc.theta, tc.rotary_pairs, normed, rot);
                 const float* gqh = g_q.data() + ((size_t)c * nH + h) * D;
                 for (int d = 0; d < D; ++d) pq_err = std::max(pq_err, std::fabs((double)gqh[d] - (double)rot[d]));
                 for (int j = tc.rotary_pairs; j < D2; ++j) {
@@ -805,7 +843,7 @@ static int run_lfm3_qk_norm_rope_tests() {
             }
             for (int h = 0; h < nKV; ++h) {
                 std::vector<float> normed, rot;
-                cpu_qk_rope(h_k.data() + ((size_t)c * nKV + h) * D, h_kn.data(), pos, tc.theta, tc.rotary_pairs, normed, rot);
+                cpu_qk_rope(h_k.data() + ((size_t)c * nKV + h) * D, cur_h_kn, pos, tc.theta, tc.rotary_pairs, normed, rot);
                 const size_t base = ((size_t)h * kv_stride + slot) * D;
                 const float* hvh = h_v.data() + ((size_t)c * nKV + h) * D;
                 for (int d = 0; d < D; ++d) {
@@ -820,7 +858,7 @@ static int run_lfm3_qk_norm_rope_tests() {
         }
         // Also check INT8 batched KV write against FP32 KV dequantization tolerance
         CK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CK(mxw_cuda::qknorm_rope_kv_batched_i8(d_q, d_k, d_v, d_qn, d_kn, d_cs, d_kci, d_kcs, d_vci, d_vcs,
+        CK(mxw_cuda::qknorm_rope_kv_batched_i8(d_q, d_k, d_v, cur_d_qn, cur_d_kn, d_cs, d_kci, d_kcs, d_vci, d_vcs,
                                                tc.start_pos, C, max_seq, nH, nKV, eps, 0, tc.rotary_pairs, tc.ring_size));
         CK(cudaDeviceSynchronize());
         std::vector<int8_t> g_kci(kv_slots * D), g_vci(kv_slots * D);
@@ -1715,17 +1753,21 @@ static int run_q8_planar_lmhead_tests() {
         }
 
         // Verify GPU sampling (T=0.6, top_k=20, top_p=0.9 & top_k=0, top_p=0.9) matches exact Q8 draws
+        mxw_cuda::SampleScratch* d_sscratch = nullptr;
+        CK(cudaMalloc(&d_sscratch, sizeof(mxw_cuda::SampleScratch)));
+        CK(cudaMemset(d_sscratch, 0, sizeof(mxw_cuda::SampleScratch)));
         int samp_mismatch = 0;
         for (int tk : {20, 0}) {
             for (int c = 0; c < 32; ++c) {
                 int tr = -1, tp = -2;
-                CK(mxw_cuda::sample_logits(dlog_ref, M, 0.6f, tk, 0.9f, 42ull, (uint64_t)c, dsamp, 0));
+                CK(mxw_cuda::sample_logits(dlog_ref, M, 0.6f, tk, 0.9f, 42ull, (uint64_t)c, dsamp, d_sscratch, 0));
                 CK(cudaMemcpy(&tr, dsamp, sizeof(int), cudaMemcpyDeviceToHost));
-                CK(mxw_cuda::sample_logits(dlog_p2,  M, 0.6f, tk, 0.9f, 42ull, (uint64_t)c, dsamp, 0));
+                CK(mxw_cuda::sample_logits(dlog_p2,  M, 0.6f, tk, 0.9f, 42ull, (uint64_t)c, dsamp, d_sscratch, 0));
                 CK(cudaMemcpy(&tp, dsamp, sizeof(int), cudaMemcpyDeviceToHost));
                 if (tr != tp) ++samp_mismatch;
             }
         }
+        cudaFree(d_sscratch);
 
         const bool big_ok = (ar == ap) && (top64_abs / max_ref < 1e-5) && (false_peaks == 0) &&
                             (samp_mismatch == 0) && (ms_p2 < ms_q8);
