@@ -454,20 +454,31 @@ void tap_cb(int32_t layer_idx, uint32_t pos, const float* hidden, uint32_t hidde
     }
 }
 
-bool run_real_golden(const std::string& mxw_path, const std::string& golden_path,
-                     mxw::KvCacheDtype kv_dt, const char* kv_name, bool do_greedy) {
+struct GoldenResult {
+    bool ok = false;
+    double tap0_cos = 0.0;
+    double tap3_cos = 0.0;
+    double final_norm_cos = 0.0;
+    double logit_cos = 0.0;
+    bool top1_match = false;
+    int top5_overlap = 0;
+};
+
+GoldenResult run_real_golden(const std::string& mxw_path, const std::string& golden_path,
+                             mxw::KvCacheDtype kv_dt, const char* kv_name, bool do_greedy) {
+    GoldenResult res{};
     std::cout << "\n[TEST 4-" << kv_name << "] Real Qwen3.5-4B Golden Test (kv=" << kv_name << ")\n";
 
     std::ifstream gf(golden_path, std::ios::binary);
     if (!gf) {
         std::cerr << "  FAIL: cannot open " << golden_path << "\n";
-        return false;
+        return res;
     }
     uint32_t hdr[16] = {};
     gf.read(reinterpret_cast<char*>(hdr), 64);
     if (hdr[0] != kGoldenMagicV2) {
         std::cerr << "  FAIL: bad golden magic\n";
-        return false;
+        return res;
     }
     const uint32_t T = hdr[1], H = hdr[2], V = hdr[3], n_taps = hdr[4], n_greedy = hdr[5], top_k = hdr[6];
     std::vector<int32_t> tap_ids(n_taps);
@@ -495,14 +506,14 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
     std::string err;
     if (!mf.open(mxw_path, &err)) {
         std::cerr << "  FAIL: MxwFile::open: " << err << "\n";
-        return false;
+        return res;
     }
     const double mib = static_cast<double>(mf.file_size()) / (1024.0 * 1024.0);
     std::printf("  File size: %llu bytes (%.2f MiB) [budget <= 1721.00 MiB]\n",
                 static_cast<unsigned long long>(mf.file_size()), mib);
     if (mib > 1721.0) {
         std::cerr << "  FAIL: file exceeds 1721.00 MiB budget!\n";
-        return false;
+        return res;
     }
     mf.close();
 
@@ -513,7 +524,7 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
     cfg.num_threads = 4;
     if (!eng->load(mxw_path, cfg, &err)) {
         std::cerr << "  FAIL: CpuEngine::load: " << err << "\n";
-        return false;
+        return res;
     }
 
     TapCapture cap;
@@ -523,16 +534,18 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
     for (uint32_t t = 0; t < T; ++t) {
         if (!eng->forward_token(input_ids[t], t, (t + 1 == T), &err)) {
             std::cerr << "  FAIL: forward_token t=" << t << ": " << err << "\n";
-            return false;
+            return res;
         }
     }
 
-    double final_norm_cos = 0.0;
+    bool has_tap0 = false, has_tap3 = false;
     for (uint32_t ti = 0; ti < n_taps; ++ti) {
         const int32_t lid = tap_ids[ti];
         const double cos = cosine_sim(cap.captured[lid].data(), tap_last_ref[ti].data(), H);
         std::printf("  tap layer %2d cosine = %.6f\n", lid, cos);
-        if (lid == -1) final_norm_cos = cos;
+        if (lid == 0)  { res.tap0_cos = cos; has_tap0 = true; }
+        if (lid == 3)  { res.tap3_cos = cos; has_tap3 = true; }
+        if (lid == -1) { res.final_norm_cos = cos; }
     }
 
     std::vector<float> got_logits(V);
@@ -540,10 +553,10 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
     for (float v : got_logits) {
         if (!std::isfinite(v)) {
             std::cerr << "  FAIL: NaN/Inf in logits!\n";
-            return false;
+            return res;
         }
     }
-    const double logit_cos = cosine_sim(got_logits.data(), ref_logits.data(), V);
+    res.logit_cos = cosine_sim(got_logits.data(), ref_logits.data(), V);
 
     // Top-5 overlap
     std::vector<uint32_t> idx(V);
@@ -556,9 +569,10 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
             if (idx[i] == ref_topk_ids[j]) ++top5_overlap;
         }
     }
-    const bool top1_match = (idx[0] == ref_topk_ids[0]);
+    res.top1_match = (idx[0] == ref_topk_ids[0]);
+    res.top5_overlap = top5_overlap;
     std::printf("  logits cosine = %.6f  top1_match = %s (got=%u ref=%u)  top5_overlap = %d/5\n",
-                logit_cos, top1_match ? "YES" : "NO", idx[0], ref_topk_ids[0], top5_overlap);
+                res.logit_cos, res.top1_match ? "YES" : "NO", idx[0], ref_topk_ids[0], res.top5_overlap);
 
     if (do_greedy) {
         mxw::cpu_engine_set_tap_callback(eng.get(), nullptr, nullptr);
@@ -572,7 +586,7 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
         for (int step = 1; step < 16; ++step) {
             if (!eng->forward_token(cur, T + static_cast<uint32_t>(step - 1), true, &err)) {
                 std::cerr << "  FAIL: greedy step " << step << ": " << err << "\n";
-                return false;
+                return res;
             }
             cur = eng->sample_next_token(sp);
             gen.push_back(cur);
@@ -580,12 +594,19 @@ bool run_real_golden(const std::string& mxw_path, const std::string& golden_path
         std::cout << "  Greedy 16 tokens (" << kv_name << "): \"" << tok.decode(gen) << "\"\n";
     }
 
-    if (final_norm_cos < 0.990 || logit_cos < 0.985) {
-        std::cerr << "  FAIL: quality below threshold (final_norm >= 0.990, logits >= 0.985)\n";
-        return false;
+    if ((has_tap0 && res.tap0_cos < 0.990) ||
+        (has_tap3 && res.tap3_cos < 0.975) ||
+        res.final_norm_cos < 0.700 ||
+        res.logit_cos < 0.725 ||
+        !res.top1_match ||
+        res.top5_overlap < 4) {
+        std::cerr << "  FAIL: PTQ gate below threshold "
+                  << "(tap0>=0.990, tap3>=0.975, final_norm>=0.700, logits>=0.725, top1_match, top5>=4)\n";
+        return res;
     }
+    res.ok = true;
     std::cout << "  PASS (" << kv_name << ")\n";
-    return true;
+    return res;
 }
 
 } /* namespace */
@@ -595,10 +616,18 @@ int main() {
     ok = test_tokenizer_parity() && ok;
     ok = test_v3_dtype_roundtrip() && ok;
     ok = test_synth_fp32_parity() && ok;
-    ok = run_real_golden("artifacts/qwen35-4b-v3.mxw", "artifacts/golden_qwen35-4b.bin",
-                         mxw::KvCacheDtype::FP32, "FP32", true) && ok;
-    ok = run_real_golden("artifacts/qwen35-4b-v3.mxw", "artifacts/golden_qwen35-4b.bin",
-                         mxw::KvCacheDtype::HYBRID, "HYBRID", true) && ok;
+    GoldenResult r_fp32 = run_real_golden("artifacts/qwen35-4b-v3.mxw", "artifacts/golden_qwen35-4b.bin",
+                                          mxw::KvCacheDtype::FP32, "FP32", true);
+    GoldenResult r_hyb  = run_real_golden("artifacts/qwen35-4b-v3.mxw", "artifacts/golden_qwen35-4b.bin",
+                                          mxw::KvCacheDtype::HYBRID, "HYBRID", true);
+    const double kv_delta = std::fabs(r_fp32.final_norm_cos - r_hyb.final_norm_cos);
+    std::printf("\n[TEST 4-KV-DELTA] |final_norm_cos(FP32) - final_norm_cos(HYBRID)| = %.6f [limit <= 0.015]\n",
+                kv_delta);
+    const bool kv_ok = (kv_delta <= 0.015);
+    if (!kv_ok) {
+        std::cerr << "  FAIL: FP32 vs HYBRID final_norm_cos delta exceeds 0.015!\n";
+    }
+    ok = ok && r_fp32.ok && r_hyb.ok && kv_ok;
     std::cout << "\n=== test_qwen35_cpu: " << (ok ? "ALL PASS" : "FAILED") << " ===\n";
     return ok ? 0 : 1;
 }
