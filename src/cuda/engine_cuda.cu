@@ -62,6 +62,10 @@ public:
         loaded_ = false;
         if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
         if (h_scalar_) { cudaFreeHost(h_scalar_); h_scalar_ = nullptr; h_tokens_ = nullptr; h_pen_tokens_ = nullptr; }
+        if (cfg.kv_dtype == KvCacheDtype::HYBRID) {
+            set_err(err, "HYBRID KV in CUDA implemented in Run 3");
+            return false;
+        }
         if (cfg.kv_dtype != KvCacheDtype::FP32 && cfg.kv_dtype != KvCacheDtype::INT8) {
             set_err(err, "unsupported kv_dtype");
             return false;

@@ -178,6 +178,18 @@ bool is_letter_cp(uint32_t cp) {
            (cp >= 0x20000u && cp <= 0x2FFFFu);
 }
 
+bool is_mark_cp(uint32_t cp) {
+    return (cp >= 0x0300u && cp <= 0x036Fu) ||
+           (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+           (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
+           (cp >= 0x20D0u && cp <= 0x20FFu) ||
+           (cp >= 0xFE20u && cp <= 0xFE2Fu);
+}
+
+bool is_letter_or_mark_cp(uint32_t cp) {
+    return is_letter_cp(cp) || is_mark_cp(cp);
+}
+
 bool is_number_cp(uint32_t cp) {
     if (cp >= '0' && cp <= '9') return true;
     return cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u ||
@@ -219,31 +231,31 @@ size_t next_chunk_len(const std::string& s, size_t start, uint32_t max_number_di
     size_t len0 = 0;
     const uint32_t cp0 = decode_utf8_cp(s, start, len0);
 
-    // 2) [^\r\n\p{L}\p{N}]?\p{L}+
-    if (is_letter_cp(cp0)) {
+    // 2) [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if (is_letter_or_mark_cp(cp0)) {
         size_t pos = start + len0;
         while (pos < n) {
             size_t l = 0;
-            if (!is_letter_cp(decode_utf8_cp(s, pos, l))) break;
+            if (!is_letter_or_mark_cp(decode_utf8_cp(s, pos, l))) break;
             pos += l;
         }
         return pos - start;
     }
-    if (!is_nl_cp(cp0) && !is_number_cp(cp0) && start + len0 < n) {
+    if (!is_nl_cp(cp0) && !is_letter_cp(cp0) && !is_number_cp(cp0) && start + len0 < n) {
         size_t len1 = 0;
         const uint32_t cp1 = decode_utf8_cp(s, start + len0, len1);
-        if (is_letter_cp(cp1)) {
+        if (is_letter_or_mark_cp(cp1)) {
             size_t pos = start + len0 + len1;
             while (pos < n) {
                 size_t l = 0;
-                if (!is_letter_cp(decode_utf8_cp(s, pos, l))) break;
+                if (!is_letter_or_mark_cp(decode_utf8_cp(s, pos, l))) break;
                 pos += l;
             }
             return pos - start;
         }
     }
 
-    // 3) \p{N} (Qwen3: max_number_digits == 1) or \p{N}{1,3} (LFM3: max_number_digits == 3)
+    // 3) \p{N} (Qwen3/3.5: max_number_digits == 1) or \p{N}{1,3} (LFM3: max_number_digits == 3)
     if (is_number_cp(cp0)) {
         size_t pos = start + len0;
         uint32_t count = 1;
@@ -256,19 +268,19 @@ size_t next_chunk_len(const std::string& s, size_t start, uint32_t max_number_di
         return pos - start;
     }
 
-    // 4)  ?[^\s\p{L}\p{N}]+[\r\n]*
+    // 4)  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
     {
         size_t pos = start;
         if (cp0 == ' ') pos += len0;
         if (pos < n) {
             size_t l = 0;
             const uint32_t c = decode_utf8_cp(s, pos, l);
-            if (!is_space_cp(c) && !is_letter_cp(c) && !is_number_cp(c)) {
+            if (!is_space_cp(c) && !is_letter_or_mark_cp(c) && !is_number_cp(c)) {
                 pos += l;
                 while (pos < n) {
                     size_t lk = 0;
                     const uint32_t ck = decode_utf8_cp(s, pos, lk);
-                    if (is_space_cp(ck) || is_letter_cp(ck) || is_number_cp(ck)) break;
+                    if (is_space_cp(ck) || is_letter_or_mark_cp(ck) || is_number_cp(ck)) break;
                     pos += lk;
                 }
                 while (pos < n && (s[pos] == '\r' || s[pos] == '\n')) ++pos;

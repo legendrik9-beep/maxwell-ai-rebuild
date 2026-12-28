@@ -19,6 +19,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(mxw_common STATIC
     src/common/mxw_loader.cpp
     src/common/tokenizer.cpp
@@ -28,7 +30,7 @@ target_include_directories(mxw_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 add_library(mxw_cpu STATIC
     src/cpu/cpu_engine.cpp
 )
-target_link_libraries(mxw_cpu PUBLIC mxw_common)
+target_link_libraries(mxw_cpu PUBLIC mxw_common Threads::Threads)
 target_include_directories(mxw_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 add_executable(test_cpu_ref
@@ -40,6 +42,11 @@ add_executable(test_lfm3_cpu
     tests/test_lfm3_cpu.cpp
 )
 target_link_libraries(test_lfm3_cpu PRIVATE mxw_cpu mxw_common)
+
+add_executable(test_qwen35_cpu
+    tests/test_qwen35_cpu.cpp
+)
+target_link_libraries(test_qwen35_cpu PRIVATE mxw_cpu mxw_common)
 
 # ---- CUDA targets (Agent-CUDA). sm_50 only; host flags stay free of -mavx2/-mfma/-mbmi2.
 if(CMAKE_CUDA_COMPILER)

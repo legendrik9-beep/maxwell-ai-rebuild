@@ -98,20 +98,28 @@ bool MxwFile::open(const std::string& path, std::string* err) {
         close();
         return false;
     }
-    if (header_->version != MXW_FORMAT_VERSION && header_->version != MXW_FORMAT_VERSION_V2) {
+    if (header_->version != MXW_FORMAT_VERSION &&
+        header_->version != MXW_FORMAT_VERSION_V2 &&
+        header_->version != MXW_FORMAT_VERSION_V3) {
         set_err(err, "Unsupported .mxw version");
         close();
         return false;
     }
-    const bool is_qwen3 = (header_->arch_id == MXW_ARCH_QWEN3 || header_->arch_id == 0u);
-    const bool is_lfm3  = (header_->arch_id == MXW_ARCH_LFM3);
-    if (!is_qwen3 && !is_lfm3) {
+    const bool is_qwen3   = (header_->arch_id == MXW_ARCH_QWEN3 || header_->arch_id == 0u);
+    const bool is_lfm3    = (header_->arch_id == MXW_ARCH_LFM3);
+    const bool is_qwen3_5 = (header_->arch_id == MXW_ARCH_QWEN3_5);
+    if (!is_qwen3 && !is_lfm3 && !is_qwen3_5) {
         set_err(err, "Unsupported .mxw arch_id");
         close();
         return false;
     }
     if (is_lfm3 && header_->version != MXW_FORMAT_VERSION_V2) {
         set_err(err, "LFM3 model requires .mxw version 2");
+        close();
+        return false;
+    }
+    if (is_qwen3_5 && header_->version != MXW_FORMAT_VERSION_V3) {
+        set_err(err, "Qwen3.5 model requires .mxw version 3");
         close();
         return false;
     }
@@ -153,19 +161,22 @@ bool MxwFile::open(const std::string& path, std::string* err) {
 
     uint32_t num_conv_layers = 0;
     uint32_t num_swa_layers  = 0;
+    uint32_t num_gdn_layers  = 0;
     for (uint32_t l = 0; l < header_->num_hidden_layers; ++l) {
         const uint8_t lt = (header_->version == MXW_FORMAT_VERSION)
                                ? static_cast<uint8_t>(MXW_LAYER_FULL_ATTENTION)
                                : header_->layer_types[l];
         if (lt != MXW_LAYER_FULL_ATTENTION &&
             lt != MXW_LAYER_SLIDING_ATTENTION &&
-            lt != MXW_LAYER_CONV) {
+            lt != MXW_LAYER_CONV &&
+            lt != MXW_LAYER_GATED_DELTANET) {
             set_err(err, "Invalid layer_types entry in MxwHeader");
             close();
             return false;
         }
         if (lt == MXW_LAYER_CONV) ++num_conv_layers;
         if (lt == MXW_LAYER_SLIDING_ATTENTION) ++num_swa_layers;
+        if (lt == MXW_LAYER_GATED_DELTANET) ++num_gdn_layers;
     }
     if (num_conv_layers > 0 && header_->conv_kernel == 0) {
         set_err(err, "conv_kernel must be >= 1 when conv layers are present");
@@ -176,6 +187,18 @@ bool MxwFile::open(const std::string& path, std::string* err) {
         set_err(err, "sliding_window must be >= 1 when sliding_attention layers are present");
         close();
         return false;
+    }
+    if (num_gdn_layers > 0) {
+        if (header_->linear_num_key_heads == 0 ||
+            header_->linear_num_value_heads == 0 ||
+            header_->linear_key_head_dim == 0 ||
+            header_->linear_value_head_dim == 0 ||
+            header_->linear_conv_kernel_dim == 0 ||
+            (header_->linear_num_value_heads % header_->linear_num_key_heads) != 0) {
+            set_err(err, "Invalid Gated DeltaNet linear_* dimensions in MxwHeader");
+            close();
+            return false;
+        }
     }
     auto check_partial_factor = [&](float f) -> bool {
         if (f == 0.0f) return true;
@@ -220,6 +243,11 @@ bool MxwFile::open(const std::string& path, std::string* err) {
         }
         if ((t.scales_offset % MXW_ALIGNMENT) != 0 || t.scales_offset > t.data_bytes) {
             set_err(err, "Tensor scales_offset invalid or misaligned");
+            close();
+            return false;
+        }
+        if ((t.reserved % MXW_ALIGNMENT) != 0 || t.reserved > t.data_bytes) {
+            set_err(err, "Tensor aux_offset (reserved) invalid or misaligned");
             close();
             return false;
         }
@@ -291,6 +319,123 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 t.scales_offset != expected_qs ||
                 t.data_bytes != expected_qs + expected_sc) {
                 set_err(err, "Invalid Q8_S tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_FP16) {
+            if (t.scales_offset != 0 || t.reserved != 0 || t.num_blocks != 0 ||
+                t.data_bytes != mxw_fp16_total_bytes(elems)) {
+                set_err(err, "Invalid FP16 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_IQ3_300) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "IQ3_300 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t num_sb = elems / MXW_SUPERBLOCK_SIZE;
+            const uint64_t p0 = mxw_iq3_300_p0_bytes(num_sb);
+            const uint64_t p1 = mxw_k32_scales_bytes(num_sb);
+            const uint64_t p2 = mxw_iq3_300_p2_bytes(num_sb);
+            if (t.num_blocks != num_sb ||
+                t.scales_offset != p0 ||
+                t.reserved != p0 + p1 ||
+                t.data_bytes != p0 + p1 + p2) {
+                set_err(err, "Invalid IQ3_300 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_NF3_K32) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "NF3_K32 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t num_sb = elems / MXW_SUPERBLOCK_SIZE;
+            const uint64_t p0 = mxw_nf3_k32_p0_bytes(num_sb);
+            const uint64_t p1 = mxw_k32_scales_bytes(num_sb);
+            const uint64_t p2 = mxw_nf3_k32_p2_bytes(num_sb);
+            if (t.num_blocks != num_sb ||
+                t.scales_offset != p0 ||
+                t.reserved != p0 + p1 ||
+                t.data_bytes != p0 + p1 + p2) {
+                set_err(err, "Invalid NF3_K32 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_Q4_K32) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "Q4_K32 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t num_sb = elems / MXW_SUPERBLOCK_SIZE;
+            const uint64_t p0 = mxw_q4_k32_p0_bytes(num_sb);
+            const uint64_t p1 = mxw_k32_scales_bytes(num_sb);
+            if (t.num_blocks != num_sb ||
+                t.scales_offset != p0 ||
+                t.reserved != 0 ||
+                t.data_bytes != p0 + p1) {
+                set_err(err, "Invalid Q4_K32 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_Q5_K32) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "Q5_K32 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t num_sb = elems / MXW_SUPERBLOCK_SIZE;
+            const uint64_t p0 = mxw_q5_k32_p0_bytes(num_sb);
+            const uint64_t p1 = mxw_k32_scales_bytes(num_sb);
+            const uint64_t p2 = mxw_q5_k32_p2_bytes(num_sb);
+            if (t.num_blocks != num_sb ||
+                t.scales_offset != p0 ||
+                t.reserved != p0 + p1 ||
+                t.data_bytes != p0 + p1 + p2) {
+                set_err(err, "Invalid Q5_K32 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_Q5_S32_F16) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "Q5_S32_F16 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t nb = elems / MXW_Q4_BLOCK_SIZE;
+            const uint64_t p0 = mxw_q5_s32_f16_p0_bytes(nb);
+            const uint64_t p1 = mxw_q5_s32_f16_p1_bytes(nb);
+            const uint64_t p2 = mxw_q5_s32_f16_p2_bytes(nb);
+            if (t.num_blocks != nb ||
+                t.scales_offset != p0 ||
+                t.reserved != p0 + p1 ||
+                t.data_bytes != p0 + p1 + p2) {
+                set_err(err, "Invalid Q5_S32_F16 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_TIERED_VOCAB) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "TIERED_VOCAB tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t tier_h = header_->vocab_tier_h_rows;
+            if (tier_h == 0 || tier_h >= t.rows) {
+                set_err(err, "Invalid header.vocab_tier_h_rows for TIERED_VOCAB");
+                close();
+                return false;
+            }
+            const MxwTieredVocabLayout L = mxw_tiered_vocab_layout(t.rows, t.cols, tier_h);
+            if (t.num_blocks != tier_h ||
+                t.scales_offset != L.tier_h_lo4_off ||
+                t.reserved != L.tier_l_lo2_off ||
+                t.data_bytes != L.total_bytes) {
+                set_err(err, "Invalid TIERED_VOCAB tensor descriptor metadata");
                 close();
                 return false;
             }
@@ -380,6 +525,32 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                     return false;
                 }
             }
+        } else if (lt == MXW_LAYER_GATED_DELTANET) {
+            const uint32_t lin_nk = header_->linear_num_key_heads;
+            const uint32_t lin_nv = header_->linear_num_value_heads;
+            const uint32_t lin_dk = header_->linear_key_head_dim;
+            const uint32_t lin_dv = header_->linear_value_head_dim;
+            const uint32_t lin_k  = header_->linear_conv_kernel_dim;
+            const uint32_t key_dim = lin_nk * lin_dk;
+            const uint32_t val_dim = lin_nv * lin_dv;
+            const uint32_t conv_dim = 2u * key_dim + val_dim;
+            if (!require_tensor(MXW_TENSOR_SSM_IN_QKV, li, 2, conv_dim, H, false, "ssm_in_qkv") ||
+                !require_tensor(MXW_TENSOR_SSM_IN_Z, li, 2, val_dim, H, false, "ssm_in_z") ||
+                !require_tensor(MXW_TENSOR_SSM_IN_BA, li, 2, 2u * lin_nv, H, false, "ssm_in_ba") ||
+                !require_tensor(MXW_TENSOR_SSM_CONV1D, li, 2, conv_dim, lin_k, true, "ssm_conv1d") ||
+                !require_tensor(MXW_TENSOR_SSM_A_LOG, li, 1, 1, lin_nv, true, "ssm_a_log") ||
+                !require_tensor(MXW_TENSOR_SSM_DT_BIAS, li, 1, 1, lin_nv, true, "ssm_dt_bias") ||
+                !require_tensor(MXW_TENSOR_SSM_NORM, li, 1, 1, lin_dv, true, "ssm_norm") ||
+                !require_tensor(MXW_TENSOR_SSM_OUT_PROJ, li, 2, H, val_dim, false, "ssm_out_proj")) {
+                close();
+                return false;
+            }
+            if ((flags & MXW_FLAG_CONV_BIAS) != 0) {
+                if (!require_tensor(MXW_TENSOR_SSM_CONV_BIAS, li, 1, 1, conv_dim, true, "ssm_conv_bias")) {
+                    close();
+                    return false;
+                }
+            }
         } else {
             if (!require_tensor(MXW_TENSOR_Q_PROJ, li, 2, q_dim, H, false, "q_proj") ||
                 !require_tensor(MXW_TENSOR_K_PROJ, li, 2, kv_dim, H, false, "k_proj") ||
@@ -395,7 +566,12 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                     return false;
                 }
             }
-            if ((flags & MXW_FLAG_ATTN_GATE) != 0) {
+            if ((flags & MXW_FLAG_ELEMWISE_ATTN_GATE) != 0) {
+                if (!require_tensor(MXW_TENSOR_ATTN_GATE_PROJ, li, 2, q_dim, H, false, "attn_gate_proj")) {
+                    close();
+                    return false;
+                }
+            } else if ((flags & MXW_FLAG_ATTN_GATE) != 0) {
                 if (!require_tensor(MXW_TENSOR_ATTN_GATE_PROJ, li, 2, nH, H, false, "attn_gate_proj")) {
                     close();
                     return false;

@@ -16,8 +16,9 @@ inline constexpr uint32_t kInvalidToken = UINT32_MAX;
  * On Quadro K620 (2 GiB DDR3), INT8 per-head-per-token symmetric KV with FP32 scale
  * keeps Qwen3-1.7B @ 4k context comfortably below 1.85 GiB VRAM. */
 enum class KvCacheDtype : uint32_t {
-    FP32 = 0,
-    INT8 = 1
+    FP32   = 0,
+    INT8   = 1,
+    HYBRID = 2 /* Option A: K_rot[0..rot_dim-1] INT8 (FP16 scale/32), K_pass & V INT4 sym [-8..7] (FP16 scale/32) */
 };
 
 enum class BackendKind : uint32_t {

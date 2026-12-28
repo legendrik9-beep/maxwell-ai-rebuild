@@ -65,6 +65,15 @@ public:
         return reinterpret_cast<const uint32_t*>(mapped_ + desc.data_offset + mxw_q8sp_plane_bytes(desc.num_blocks));
     }
 
+    /* v3 SoA plane helpers */
+    const uint32_t* tensor_kscales(const MxwTensorDesc& desc) const {
+        return reinterpret_cast<const uint32_t*>(mapped_ + desc.data_offset + desc.scales_offset);
+    }
+    const void* tensor_aux(const MxwTensorDesc& desc) const {
+        if (desc.reserved == 0) return nullptr;
+        return mapped_ + desc.data_offset + desc.reserved;
+    }
+
 private:
     const uint8_t* mapped_    = nullptr;
     uint64_t       file_size_ = 0;
