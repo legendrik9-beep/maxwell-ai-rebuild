@@ -422,6 +422,103 @@ k_deltanet_rmsnorm_gated_silu_f32(const float* __restrict__ o_raw,
     out[idx] = x * inv * w * silu_f32(zv);
 }
 
+// Generic-shape fallback kernels for small synthetic tests (e.g. H_k=2, H_v=4, D_k=32, D_v=32; 0 B spill)
+__global__ void __launch_bounds__(32)
+k_deltanet_recurrence_generic_f32(const float* __restrict__ qkv,
+                                  const float* __restrict__ ba,
+                                  const float* __restrict__ A_log,
+                                  const float* __restrict__ dt_bias,
+                                  float* __restrict__ S_layer,
+                                  float* __restrict__ o_raw,
+                                  int T, int H_k, int H_v, int D_k, int D_v,
+                                  float eps_l2) {
+    __shared__ float sm_q[128];
+    __shared__ float sm_k[128];
+
+    const int h_v     = blockIdx.x;
+    const int lane    = threadIdx.x;
+    const int gqa     = H_v / H_k;
+    const int h_k     = h_v / gqa;
+    const int key_dim = H_k * D_k;
+    const int val_dim = H_v * D_v;
+    const int d_conv  = 2 * key_dim + val_dim;
+    const float q_scale = rsqrtf(static_cast<float>(D_k));
+    const float neg_exp_a = -expf(__ldg(&A_log[h_v]));
+    const float dt_bias_v = __ldg(&dt_bias[h_v]);
+    float* S_head = S_layer + static_cast<size_t>(h_v) * static_cast<size_t>(D_k) * static_cast<size_t>(D_v);
+
+    for (int t = 0; t < T; ++t) {
+        const float* qkv_t = qkv + static_cast<size_t>(t) * static_cast<size_t>(d_conv);
+        const float* ba_t  = ba  + static_cast<size_t>(t) * static_cast<size_t>(2 * H_v);
+        const float* q_src = qkv_t + h_k * D_k;
+        const float* k_src = qkv_t + key_dim + h_k * D_k;
+        const float* v_src = qkv_t + 2 * key_dim + h_v * D_v;
+
+        float qss = 0.0f, kss = 0.0f;
+        for (int i = lane; i < D_k; i += 32) {
+            const float qv = q_src[i];
+            const float kv = k_src[i];
+            qss = fmaf(qv, qv, qss);
+            kss = fmaf(kv, kv, kss);
+        }
+        qss = warp_sum_32(qss);
+        kss = warp_sum_32(kss);
+        const float q_inv = rsqrtf(qss + eps_l2) * q_scale;
+        const float k_inv = rsqrtf(kss + eps_l2);
+        for (int i = lane; i < D_k; i += 32) {
+            sm_q[i] = q_src[i] * q_inv;
+            sm_k[i] = k_src[i] * k_inv;
+        }
+        __syncwarp();
+
+        const float beta  = sigmoid_f32(ba_t[h_v]);
+        const float u     = ba_t[H_v + h_v] + dt_bias_v;
+        const float sp    = (u > 20.0f) ? u : log1pf(expf(u));
+        const float decay = expf(neg_exp_a * sp);
+
+        for (int dv = lane; dv < D_v; dv += 32) {
+            float kv_mem = 0.0f;
+            for (int dk = 0; dk < D_k; ++dk) {
+                float s = S_head[dk * D_v + dv] * decay;
+                S_head[dk * D_v + dv] = s;
+                kv_mem = fmaf(s, sm_k[dk], kv_mem);
+            }
+            const float delta = (v_src[dv] - kv_mem) * beta;
+            float ov = 0.0f;
+            for (int dk = 0; dk < D_k; ++dk) {
+                float s = fmaf(sm_k[dk], delta, S_head[dk * D_v + dv]);
+                S_head[dk * D_v + dv] = s;
+                ov = fmaf(s, sm_q[dk], ov);
+            }
+            o_raw[static_cast<size_t>(t) * static_cast<size_t>(val_dim) + h_v * D_v + dv] = ov;
+        }
+        __syncwarp();
+    }
+}
+
+__global__ void __launch_bounds__(32)
+k_deltanet_rmsnorm_gated_silu_generic_f32(const float* __restrict__ o_raw,
+                                          const float* __restrict__ z,
+                                          const float* __restrict__ norm_w,
+                                          float* __restrict__ out,
+                                          int H_v, int D_v, float eps) {
+    const int h_v  = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int lane = threadIdx.x;
+    const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(H_v) + static_cast<size_t>(h_v)) *
+                        static_cast<size_t>(D_v);
+    float ss = 0.0f;
+    for (int d = lane; d < D_v; d += 32) {
+        const float x = o_raw[base + d];
+        ss = fmaf(x, x, ss);
+    }
+    ss = warp_sum_32(ss);
+    const float inv = rsqrtf(ss / static_cast<float>(D_v) + eps);
+    for (int d = lane; d < D_v; d += 32) {
+        out[base + d] = o_raw[base + d] * inv * __ldg(&norm_w[d]) * silu_f32(__ldg(&z[base + d]));
+    }
+}
+
 // ============================================================================
 // Part B: D = 256 Split-Half Partial-RoPE & HYBRID-KV Gated Full Attention
 // ============================================================================
@@ -1212,6 +1309,53 @@ k_attention_prefill_d256(const float* __restrict__ q,
     }
 }
 
+// Generic-GQA fallback for non-4:1 models (e.g. synthetic nH=4, nKV=2, D=256; 0 B spill)
+template <bool HYBRID>
+__global__ void __launch_bounds__(32)
+k_attention_generic_d256(const float* __restrict__ q,
+                         HybridKvPointers kv,
+                         const float* __restrict__ kc_f32,
+                         const float* __restrict__ vc_f32,
+                         const float* __restrict__ attn_gate,
+                         float* __restrict__ out,
+                         int start_pos,
+                         int max_seq,
+                         int nH,
+                         int nKV) {
+    constexpr float kScaleLog2 = 0.09016844005556021f;
+    const int h    = blockIdx.x;
+    const int c    = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int kvh  = h / (nH / nKV);
+    const size_t ch = static_cast<size_t>(c) * static_cast<size_t>(nH) + static_cast<size_t>(h);
+
+    const float4* q4 = reinterpret_cast<const float4*>(q + ch * 256u);
+    const float4 qa = __ldg(&q4[lane * 2 + 0]);
+    const float4 qb = __ldg(&q4[lane * 2 + 1]);
+    const float q_reg[8] = {
+        qa.x * kScaleLog2, qa.y * kScaleLog2, qa.z * kScaleLog2, qa.w * kScaleLog2,
+        qb.x * kScaleLog2, qb.y * kScaleLog2, qb.z * kScaleLog2, qb.w * kScaleLog2
+    };
+
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    const int len_c = start_pos + c + 1;
+    const size_t kvh_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_seq);
+    for (int t = 0; t < len_c; ++t) {
+        float4 ka, kb, va, vb;
+        load_kv_slot_d256_f4<HYBRID>(kv, kc_f32, vc_f32, kvh_base + static_cast<size_t>(t),
+                                     lane, ka, kb, va, vb);
+        float dot = fmaf(q_reg[0], ka.x, fmaf(q_reg[1], ka.y, fmaf(q_reg[2], ka.z, q_reg[3] * ka.w)));
+        dot = fmaf(q_reg[4], kb.x, fmaf(q_reg[5], kb.y, fmaf(q_reg[6], kb.z, fmaf(q_reg[7], kb.w, dot))));
+        dot = warp_sum_32(dot);
+        online_softmax_step_exp2_f4(dot, va, vb, m, l, o);
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    store_gated_out_d256(out, attn_gate, ch * 256u, lane, inv_l, o);
+}
+
 static inline int choose_d256_splits(int len, int nKV) {
     if (len <= 256) return 1;
     // Target exact full waves on GM107 (3 SMMs x 4 CTAs/SMM = 12 CTAs/wave -> 4*3k = 12k CTAs)
@@ -1308,18 +1452,30 @@ cudaError_t deltanet_recurrence_f32(const float* qkv,
                                     int T,
                                     bool write_state,
                                     float eps_l2,
-                                    cudaStream_t st) {
+                                    cudaStream_t st,
+                                    int H_k,
+                                    int H_v,
+                                    int D_k,
+                                    int D_v) {
     if (!qkv || !ba || !A_log || !dt_bias || !S_layer || !o_raw || T <= 0) {
         return cudaErrorInvalidValue;
     }
-    const dim3 grid(2, 32, 1);
-    if (write_state) {
-        k_deltanet_recurrence_f32<true, true><<<grid, 128, 0, st>>>(
-            qkv, ba, A_log, dt_bias, S_layer, o_raw, T, 0, 0, eps_l2);
-    } else {
-        k_deltanet_recurrence_f32<false, true><<<grid, 128, 0, st>>>(
-            qkv, ba, A_log, dt_bias, S_layer, o_raw, T, 0, 0, eps_l2);
+    if (H_k == 16 && H_v == 32 && D_k == 128 && D_v == 128) {
+        const dim3 grid(2, 32, 1);
+        if (write_state) {
+            k_deltanet_recurrence_f32<true, true><<<grid, 128, 0, st>>>(
+                qkv, ba, A_log, dt_bias, S_layer, o_raw, T, 0, 0, eps_l2);
+        } else {
+            k_deltanet_recurrence_f32<false, true><<<grid, 128, 0, st>>>(
+                qkv, ba, A_log, dt_bias, S_layer, o_raw, T, 0, 0, eps_l2);
+        }
+        return cudaGetLastError();
     }
+    if (!write_state || H_k <= 0 || H_v <= 0 || (H_v % H_k) != 0 || D_k <= 0 || D_k > 128 || D_v <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    k_deltanet_recurrence_generic_f32<<<H_v, 32, 0, st>>>(
+        qkv, ba, A_log, dt_bias, S_layer, o_raw, T, H_k, H_v, D_k, D_v, eps_l2);
     return cudaGetLastError();
 }
 
@@ -1350,12 +1506,20 @@ cudaError_t deltanet_rmsnorm_gated_silu_f32(const float* o_raw,
                                             float* out,
                                             int T,
                                             float eps,
-                                            cudaStream_t st) {
-    if (!o_raw || !z || !norm_w || !out || T <= 0) {
+                                            cudaStream_t st,
+                                            int H_v,
+                                            int D_v) {
+    if (!o_raw || !z || !norm_w || !out || T <= 0 || H_v <= 0 || D_v <= 0) {
         return cudaErrorInvalidValue;
     }
-    const dim3 grid(32, T);
-    k_deltanet_rmsnorm_gated_silu_f32<<<grid, 128, 0, st>>>(o_raw, z, norm_w, out, eps);
+    if (H_v == 32 && D_v == 128) {
+        const dim3 grid(32, T);
+        k_deltanet_rmsnorm_gated_silu_f32<<<grid, 128, 0, st>>>(o_raw, z, norm_w, out, eps);
+    } else {
+        const dim3 grid(H_v, T);
+        k_deltanet_rmsnorm_gated_silu_generic_f32<<<grid, 32, 0, st>>>(
+            o_raw, z, norm_w, out, H_v, D_v, eps);
+    }
     return cudaGetLastError();
 }
 
@@ -1421,8 +1585,13 @@ cudaError_t attention_decode_d256_hybrid_v3(const float* q,
                                             cudaStream_t st) {
     if (!q || !out || !kv_layer.k_rot || !kv_layer.k_pass || !kv_layer.k_scales ||
         !kv_layer.v_data || !kv_layer.v_scales || len <= 0 || len > max_seq ||
-        nKV <= 0 || nH != nKV * 4) {
+        nKV <= 0 || nH <= 0 || (nH % nKV) != 0) {
         return cudaErrorInvalidValue;
+    }
+    if (nH != nKV * 4) {
+        k_attention_generic_d256<true><<<dim3(nH, 1), 32, 0, st>>>(
+            q, kv_layer, nullptr, nullptr, attn_gate, out, len - 1, max_seq, nH, nKV);
+        return cudaGetLastError();
     }
     const int num_splits = choose_d256_splits(len, nKV);
     if (num_splits > 1 && (!part_o || !part_m || !part_l)) return cudaErrorInvalidValue;
@@ -1446,8 +1615,14 @@ cudaError_t attention_decode_d256_f32_v3(const float* q,
                                          int len, int max_seq, int nH, int nKV,
                                          cudaStream_t st) {
     if (!q || !kc_layer || !vc_layer || !out || len <= 0 || len > max_seq ||
-        nKV <= 0 || nH != nKV * 4) {
+        nKV <= 0 || nH <= 0 || (nH % nKV) != 0) {
         return cudaErrorInvalidValue;
+    }
+    if (nH != nKV * 4) {
+        HybridKvPointers dummy{};
+        k_attention_generic_d256<false><<<dim3(nH, 1), 32, 0, st>>>(
+            q, dummy, kc_layer, vc_layer, attn_gate, out, len - 1, max_seq, nH, nKV);
+        return cudaGetLastError();
     }
     const int num_splits = choose_d256_splits(len, nKV);
     if (num_splits > 1 && (!part_o || !part_m || !part_l)) return cudaErrorInvalidValue;
@@ -1539,8 +1714,13 @@ cudaError_t attention_prefill_d256_hybrid_v3(const float* q,
                                              cudaStream_t st) {
     if (!q || !out || !kv_layer.k_rot || !kv_layer.k_pass || !kv_layer.k_scales ||
         !kv_layer.v_data || !kv_layer.v_scales || C <= 0 || start_pos < 0 ||
-        start_pos + C > max_seq || nKV <= 0 || nH != nKV * 4) {
+        start_pos + C > max_seq || nKV <= 0 || nH <= 0 || (nH % nKV) != 0) {
         return cudaErrorInvalidValue;
+    }
+    if (nH != nKV * 4) {
+        k_attention_generic_d256<true><<<dim3(nH, C), 32, 0, st>>>(
+            q, kv_layer, nullptr, nullptr, attn_gate, out, start_pos, max_seq, nH, nKV);
+        return cudaGetLastError();
     }
     const dim3 grid(nKV, (C + 3) / 4);
     k_attention_prefill_d256<true><<<grid, 512, 0, st>>>(
@@ -1555,10 +1735,15 @@ cudaError_t attention_prefill_d256_f32_v3(const float* q,
                                           int start_pos, int C, int max_seq, int nH, int nKV,
                                           cudaStream_t st) {
     if (!q || !kc_layer || !vc_layer || !out || C <= 0 || start_pos < 0 ||
-        start_pos + C > max_seq || nKV <= 0 || nH != nKV * 4) {
+        start_pos + C > max_seq || nKV <= 0 || nH <= 0 || (nH % nKV) != 0) {
         return cudaErrorInvalidValue;
     }
     HybridKvPointers dummy{};
+    if (nH != nKV * 4) {
+        k_attention_generic_d256<false><<<dim3(nH, C), 32, 0, st>>>(
+            q, dummy, kc_layer, vc_layer, attn_gate, out, start_pos, max_seq, nH, nKV);
+        return cudaGetLastError();
+    }
     const dim3 grid(nKV, (C + 3) / 4);
     k_attention_prefill_d256<false><<<grid, 512, 0, st>>>(
         q, dummy, kc_layer, vc_layer, attn_gate, out, start_pos, C, max_seq, nH);

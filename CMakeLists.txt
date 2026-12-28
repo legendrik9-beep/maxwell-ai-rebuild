@@ -68,7 +68,7 @@ if(CMAKE_CUDA_COMPILER)
 
     # Stage B2: full CUDA engine + verification against the CPU reference
     find_package(CUDAToolkit REQUIRED)
-    add_library(mxw_cuda_engine STATIC src/cuda/engine_cuda.cu)
+    add_library(mxw_cuda_engine STATIC src/cuda/engine_cuda.cu src/cuda/engine_qwen35.cu)
     target_include_directories(mxw_cuda_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda)
     target_compile_definitions(mxw_cuda_engine PUBLIC MXW_ENABLE_CUDA=1)
     target_compile_options(mxw_cuda_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_50 -lineinfo>)
@@ -77,6 +77,8 @@ if(CMAKE_CUDA_COMPILER)
     target_link_libraries(test_cuda_engine PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
     add_executable(test_lfm3_cuda tests/test_lfm3_cuda.cpp)
     target_link_libraries(test_lfm3_cuda PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
+    add_executable(test_qwen35_cuda tests/test_qwen35_cuda.cpp)
+    target_link_libraries(test_qwen35_cuda PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
 endif()
 
 # ---- Phase 5B: lightweight Chat & Inference CLI

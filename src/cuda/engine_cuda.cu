@@ -1675,6 +1675,81 @@ private:
 
 }  // namespace
 
-std::unique_ptr<InferenceEngine> create_cuda_engine() { return std::make_unique<CudaEngine>(); }
+std::unique_ptr<InferenceEngine> create_qwen35_cuda_engine();
+
+namespace {
+
+// Transparent proxy: dispatches .mxw v3 (Qwen3.5) to Qwen35CudaEngine without modifying v1/v2 CudaEngine.
+class CudaEngineDispatch final : public InferenceEngine {
+public:
+    bool load(const std::string& mxw_path, const EngineConfig& cfg, std::string* err) override {
+        impl_.reset();
+        bool is_v3_qwen35 = false;
+        if (FILE* f = std::fopen(mxw_path.c_str(), "rb")) {
+            MxwHeader hdr{};
+            if (std::fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+                hdr.magic == MXW_MAGIC &&
+                hdr.header_size == sizeof(MxwHeader) &&
+                (hdr.arch_id == MXW_ARCH_QWEN3_5 || hdr.version == MXW_FORMAT_VERSION_V3)) {
+                is_v3_qwen35 = true;
+            }
+            std::fclose(f);
+        }
+        impl_ = is_v3_qwen35 ? create_qwen35_cuda_engine() : std::make_unique<CudaEngine>();
+        return impl_->load(mxw_path, cfg, err);
+    }
+
+    void reset_kv_cache() override { if (impl_) impl_->reset_kv_cache(); }
+    bool save_state_snapshot() override { return impl_ ? impl_->save_state_snapshot() : false; }
+    bool restore_state_snapshot() override { return impl_ ? impl_->restore_state_snapshot() : false; }
+    const MxwHeader& model_config() const override {
+        static const MxwHeader kEmpty{};
+        return impl_ ? impl_->model_config() : kEmpty;
+    }
+    EngineMemoryUsage memory_usage() const override {
+        return impl_ ? impl_->memory_usage() : EngineMemoryUsage{};
+    }
+    BackendKind backend_kind() const override { return BackendKind::CUDA; }
+
+    bool forward_token(uint32_t token_id, uint32_t pos, bool compute_logits, std::string* err) override {
+        if (!impl_) { set_err(err, "engine not loaded"); return false; }
+        return impl_->forward_token(token_id, pos, compute_logits, err);
+    }
+    uint32_t sample_next_token(const SamplingParams& params) override {
+        return impl_ ? impl_->sample_next_token(params) : kInvalidToken;
+    }
+    bool prefill(const uint32_t* tokens, size_t count, uint32_t start_pos, std::string* err) override {
+        if (!impl_) { set_err(err, "engine not loaded"); return false; }
+        return impl_->prefill(tokens, count, start_pos, err);
+    }
+    bool copy_logits(float* out_logits, size_t vocab_size) const override {
+        return impl_ ? impl_->copy_logits(out_logits, vocab_size) : false;
+    }
+    bool supports_verify_batch() const override {
+        return impl_ ? impl_->supports_verify_batch() : false;
+    }
+    bool forward_verify_sample(const uint32_t* tokens, int B, int pos, const SamplingParams& sp,
+                               const uint32_t* rep_history, int rep_len, uint32_t* out_sampled,
+                               std::string* err) override {
+        if (!impl_) { set_err(err, "engine not loaded"); return false; }
+        return impl_->forward_verify_sample(tokens, B, pos, sp, rep_history, rep_len, out_sampled, err);
+    }
+    bool commit_verify(int n_commit, std::string* err, bool commit_sampled) override {
+        if (!impl_) { set_err(err, "engine not loaded"); return false; }
+        return impl_->commit_verify(n_commit, err, commit_sampled);
+    }
+    bool forward_verify_logits(const uint32_t* tokens, int B, int pos, float* host_logits_out,
+                               std::string* err) override {
+        if (!impl_) { set_err(err, "engine not loaded"); return false; }
+        return impl_->forward_verify_logits(tokens, B, pos, host_logits_out, err);
+    }
+
+private:
+    std::unique_ptr<InferenceEngine> impl_;
+};
+
+}  // namespace
+
+std::unique_ptr<InferenceEngine> create_cuda_engine() { return std::make_unique<CudaEngineDispatch>(); }
 
 }  // namespace mxw

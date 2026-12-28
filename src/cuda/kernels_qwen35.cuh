@@ -85,7 +85,11 @@ cudaError_t deltanet_recurrence_f32(const float* qkv,
                                     int T,
                                     bool write_state = true,
                                     float eps_l2 = 1e-6f,
-                                    cudaStream_t st = 0);
+                                    cudaStream_t st = 0,
+                                    int H_k = 16,
+                                    int H_v = 32,
+                                    int D_k = 128,
+                                    int D_v = 128);
 
 // Single-launch SpecDec DeltaNet Replay-Commit across 1..num_ssm_layers:
 //   - Replays exactly n_commit (1 <= n_commit <= 4) accepted steps from replay_qkv / replay_ba
@@ -116,7 +120,9 @@ cudaError_t deltanet_rmsnorm_gated_silu_f32(const float* o_raw,
                                             float* out,
                                             int T,
                                             float eps = 1e-6f,
-                                            cudaStream_t st = 0);
+                                            cudaStream_t st = 0,
+                                            int H_v = 32,
+                                            int D_v = 128);
 
 // ============================================================================
 // Part B: D = 256 Split-Half Partial-RoPE & HYBRID-KV Gated Full Attention (8 layers)
