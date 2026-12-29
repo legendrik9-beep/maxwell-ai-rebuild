@@ -319,13 +319,17 @@ public:
 
         int want = 0;
         if (high_verify_cost) {
-            // Calibrated for Qwen3.5-4B on K620 (T(2)/T(1) = 1.83x -> break-even >83%, T(3)/T(1) = 2.49x).
-            // No B=4 (want=3) in high_verify_cost while T(4)/T(1) > 3.0x.
-            if (best_lcp >= 5 && c0 >= 0.90f && c1 >= 0.85f &&
-                (accept_streak >= 1 || best_lcp >= 7)) {
+            // Calibrated for Qwen3.5-4B on K620 v4.1 (T(2)/T(1) = 1.126x, T(3)/T(1) = 1.254x, T(4)/T(1) = 1.402x).
+            // Break-even marginal accept rates: B=2 >12.6%, B=3 >12.8%, B=4 >14.8%.
+            // Keep lcp==2 gated on accept_streak >= 1 so Free-Prose stays >= 0.99x B=1.
+            if ((best_lcp >= 4 && c0 >= 0.75f && c1 >= 0.70f && c2 >= 0.65f) ||
+                (best_lcp == 3 && accept_streak >= 1 && c0 >= 0.85f && c1 >= 0.80f && c2 >= 0.75f)) {
+                want = 3;
+            } else if ((best_lcp >= 4 && c0 >= 0.75f && c1 >= 0.70f) ||
+                       (best_lcp == 3 && c0 >= 0.80f && c1 >= 0.75f && (greedy_like || accept_streak >= 1))) {
                 want = 2;
-            } else if ((best_lcp >= 4 && c0 >= 0.85f) ||
-                       (best_lcp == 3 && c0 >= 0.90f && (greedy_like || accept_streak >= 1))) {
+            } else if ((best_lcp >= 3 && c0 >= 0.75f) ||
+                       (best_lcp == 2 && accept_streak >= 1 && c0 >= 0.85f)) {
                 want = 1;
             }
         } else {

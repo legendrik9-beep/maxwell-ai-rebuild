@@ -8,13 +8,14 @@
 
 namespace mxw_cuda {
 
-// Lightweight non-owning device view of a v3 weight tensor (planes match MxwTensorDesc).
+// Lightweight non-owning device view of a v3/v4.1 weight tensor (planes match MxwTensorDesc).
 struct V3WeightView {
-    int         dtype;       // MxwDtype (FP32, FP16, IQ3_300, NF3_K32, Q4_K32, Q5_K32, Q5_S32_F16, TIERED_VOCAB)
-    const void* p0;          // Plane 0: data / qs / lo4 / lo2 / idx_sign0 / base for TIERED_VOCAB
-    const void* p1;          // Plane 1: scales / kscales (nullptr for FP32, FP16, TIERED_VOCAB)
-    const void* p2;          // Plane 2: aux (hi1 for Q5/NF3; lut[512]+signs123 for IQ3_300; nullptr if unused)
-    int         tier_h_rows; // Tier-H row count (used only for MXW_DTYPE_TIERED_VOCAB)
+    int         dtype;       // MxwDtype (FP32, FP16, IQ3_300, NF3_K32, Q4_K32, Q5_K32, Q5_S32_F16, TIERED_VOCAB, CF3_300, CF3_K32, TIERED_VOCAB_V4)
+    const void* p0;          // Plane 0: data / qs / lo4 / lo2 / idx_sign0 / base for TIERED_VOCAB*
+    const void* p1;          // Plane 1: scales / kscales / uf_kscales (nullptr for FP32, FP16, TIERED_VOCAB*)
+    const void* p2;          // Plane 2: aux (hi1 / W2 / p2 / lut[512]+signs123; nullptr if unused)
+    int         tier_h_rows; // Tier-H row count (used for TIERED_VOCAB / TIERED_VOCAB_V4)
+    int         tier_m_rows; // Tier-M row count (used only for TIERED_VOCAB_V4)
 };
 
 // ============================================================================
@@ -63,7 +64,8 @@ cudaError_t gateup_swiglu_v3_f32(const V3WeightView& gate_w, const V3WeightView&
 // ============================================================================
 cudaError_t gemv_v3_multi_f32(const V3WeightView& w, const float* x,
                               const float* resid, float* y,
-                              int M, int K, int B, cudaStream_t st = 0);
+                              int M, int K, int B, cudaStream_t st = 0,
+                              int x_stride = 0);
 
 cudaError_t gateup_swiglu_v3_multi_f32(const V3WeightView& gate_w, const V3WeightView& up_w,
                                        const float* x, float* out,
@@ -77,7 +79,8 @@ cudaError_t gateup_swiglu_v3_multi_f32(const V3WeightView& gate_w, const V3Weigh
 //    - Fused gemm_gateup_swiglu_v3_f32 for IQ3_300 & Q4_K32 (64 gate + 64 up in As).
 // ============================================================================
 cudaError_t gemm_v3_f32(const V3WeightView& w, const float* x, float* y,
-                        const float* resid, int M, int N, int K, cudaStream_t st = 0);
+                        const float* resid, int M, int N, int K, cudaStream_t st = 0,
+                        int x_stride = 0);
 
 cudaError_t gemm_gateup_swiglu_v3_f32(const V3WeightView& gate_w, const V3WeightView& up_w,
                                       const float* x, float* out,

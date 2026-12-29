@@ -61,8 +61,11 @@ typedef enum MxwDtype {
     MXW_DTYPE_NF3_K32      = 8,  /* 3.25 bpw (52 B / 128): 8-level symmetric NF3 (lo2 + hi1) + K32 superblock scale */
     MXW_DTYPE_Q4_K32       = 9,  /* 4.25 bpw (68 B / 128): Q4_S nibble packing + K32 superblock scale */
     MXW_DTYPE_Q5_K32       = 10, /* 5.25 bpw (84 B / 128): Q4_S lo4 + hi1 bitplane + K32 superblock scale */
-    MXW_DTYPE_Q5_S32_F16   = 11, /* 5.50 bpw (88 B / 128): Q4_S lo4 + hi1 bitplane + FP16 scale per 32 weights */
-    MXW_DTYPE_TIERED_VOCAB = 12  /* Tiered tied vocab: row_map + inv_map + Tier-H Q5_K32 + Tier-L NF3_K32 */
+    MXW_DTYPE_Q5_S32_F16      = 11, /* 5.50 bpw (88 B / 128): Q4_S lo4 + hi1 bitplane + FP16 scale per 32 weights */
+    MXW_DTYPE_TIERED_VOCAB    = 12, /* Tiered tied vocab: row_map + inv_map + Tier-H Q5_K32 + Tier-L NF3_K32 */
+    MXW_DTYPE_CF3_300         = 13, /* 3.00 bpw (48 B / 128): LUT-free D4-parity cubic-NF3 + UF12_4x5 superblock scale */
+    MXW_DTYPE_CF3_K32         = 14, /* 3.25 bpw (52 B / 128): LUT-free shift-minimal cubic-NF3 + UF12_4x5 superblock scale */
+    MXW_DTYPE_TIERED_VOCAB_V4 = 15  /* 3-tier tied vocab: row_map + inv_map + Tier-H Q5_K32 + Tier-M Q4_K32 + Tier-L CF3_300 */
 } MxwDtype;
 
 /* Canonical tensor roles (stored as uint32_t) */
@@ -105,7 +108,8 @@ typedef enum MxwTensorRole {
     MXW_TENSOR_SSM_A_LOG          = 45,
     MXW_TENSOR_SSM_DT_BIAS        = 46,
     MXW_TENSOR_SSM_NORM           = 47,
-    MXW_TENSOR_SSM_OUT_PROJ       = 48
+    MXW_TENSOR_SSM_OUT_PROJ       = 48,
+    MXW_TENSOR_DOWN_PROJ_HI       = 49  /* v4.1 optional split-column high-precision down_proj prefix [H, K_hi] */
 } MxwTensorRole;
 
 /* Fixed-size 256-byte file header at offset 0 (little-endian). */
@@ -159,9 +163,10 @@ typedef struct MxwHeader {
     uint32_t linear_key_head_dim;             /* Offset 220: Gated DeltaNet head_k_dim (128 for Qwen3.5-4B) */
     uint32_t linear_value_head_dim;           /* Offset 224: Gated DeltaNet head_v_dim (128 for Qwen3.5-4B) */
     uint32_t linear_conv_kernel_dim;          /* Offset 228: Gated DeltaNet conv kernel size (4 for Qwen3.5-4B) */
-    uint32_t vocab_tier_h_rows;               /* Offset 232: Tier-H row count for TIERED_VOCAB (32768) */
+    uint32_t vocab_tier_h_rows;               /* Offset 232: Tier-H row count for TIERED_VOCAB / TIERED_VOCAB_V4 */
     uint32_t active_vocab_size;               /* Offset 236: Valid non-padding vocab size (0 = auto/full vocab_size) */
-    uint8_t  reserved_v3[16];                 /* Offset 240..255: Zero-filled padding to 256 bytes */
+    uint32_t vocab_tier_m_rows;               /* Offset 240: Tier-M row count for TIERED_VOCAB_V4 (0 in v3) */
+    uint8_t  reserved_v3[12];                 /* Offset 244..255: Zero-filled padding to 256 bytes */
 } MxwHeader;
 
 /* Fixed-size 64-byte tensor descriptor (little-endian). */
@@ -192,6 +197,7 @@ static_assert(offsetof(MxwHeader, linear_value_head_dim) == 224, "linear_value_h
 static_assert(offsetof(MxwHeader, linear_conv_kernel_dim) == 228, "linear_conv_kernel_dim must be at offset 228");
 static_assert(offsetof(MxwHeader, vocab_tier_h_rows) == 232, "vocab_tier_h_rows must be at offset 232");
 static_assert(offsetof(MxwHeader, active_vocab_size) == 236, "active_vocab_size must be at offset 236");
+static_assert(offsetof(MxwHeader, vocab_tier_m_rows) == 240, "vocab_tier_m_rows must be at offset 240");
 #else
 _Static_assert(sizeof(MxwHeader) == 256, "MxwHeader must be exactly 256 bytes");
 _Static_assert(sizeof(MxwTensorDesc) == 64, "MxwTensorDesc must be exactly 64 bytes");
@@ -200,6 +206,7 @@ _Static_assert(offsetof(MxwHeader, layer_types) == 148, "layer_types must be at 
 _Static_assert(offsetof(MxwHeader, linear_num_key_heads) == 212, "linear_num_key_heads must be at offset 212");
 _Static_assert(offsetof(MxwHeader, vocab_tier_h_rows) == 232, "vocab_tier_h_rows must be at offset 232");
 _Static_assert(offsetof(MxwHeader, active_vocab_size) == 236, "active_vocab_size must be at offset 236");
+_Static_assert(offsetof(MxwHeader, vocab_tier_m_rows) == 240, "vocab_tier_m_rows must be at offset 240");
 #endif
 
 /* ============================================================================
@@ -449,6 +456,176 @@ static inline MxwTieredVocabLayout mxw_tiered_vocab_layout(uint64_t rows, uint64
     L.tier_l_kscale_off = off; off += mxw_k32_scales_bytes(sb_l);
     L.tier_l_hi1_off    = off; off += mxw_nf3_k32_p2_bytes(sb_l);
     L.total_bytes       = off;
+    return L;
+}
+
+/* ============================================================================
+ * v4.1 UF12_4x5 Superblock Scale, CF3_300, CF3_K32, and TIERED_VOCAB_V4 helpers
+ * ============================================================================ */
+
+#define MXW_CF3_ALPHA    47.3f
+#define MXW_CF3_NORM     208.425f
+#define MXW_CF3_INV_NORM (1.0f / 208.425f)
+
+/* Cubic NormalFloat-3 shaping (unnormalized): f(u) = u * (u*u + 47.3f), u = q - 3.5f. */
+static inline float mxw_cf3_shape_u(float u) {
+    return u * (u * u + MXW_CF3_ALPHA);
+}
+
+/* Decode sub-block b in [0..3] scale from a packed 32-bit UF12_4x5 superblock scale word.
+ * Bits [11:0]:  uf12 (upper 12 bits of positive IEEE-754 FP16: fp16_bits = uf12 << 3).
+ * Bits [31:12]: 4 x 5-bit unsigned multipliers m_b in [0..31]; m_b == 0 -> 0.0f. */
+static inline float mxw_uf12_4x5_subblock_scale(uint32_t uf_kscale, uint32_t b) {
+    if (b >= 4u) return 0.0f;
+    uint16_t uf12 = (uint16_t)(uf_kscale & 0x0FFFu);
+    if (uf12 == 0u) return 0.0f;
+    uint16_t fp16_bits = (uint16_t)(uf12 << 3);
+    if ((fp16_bits & 0x7C00u) == 0x7C00u) return 0.0f; /* Inf / NaN rejected */
+    uint32_t m_b = (uf_kscale >> (12u + 5u * b)) & 0x1Fu;
+    if (m_b == 0u) return 0.0f;
+    float d_super = mxw_fp16_to_fp32(fp16_bits);
+    return d_super * ((float)m_b * (1.0f / 31.0f));
+}
+
+/* CF3_300 (3.00 bpw = 48 B / 128 weights, D4 parity lattice, 0 B LUT):
+ *   Plane 0 (offset 0):      align256(num_sb * 32) -> uint2 lo[num_sb * 4] (W0, W1 per 32-subblock)
+ *   Plane 1 (scales_offset): align256(num_sb * 4)  -> uint32_t uf_kscale[num_sb] (UF12_4x5)
+ *   Plane 2 (aux_offset):    align256(num_sb * 12) -> uint32_t p2[num_sb * 3] (4 x 24-bit W2_24) */
+static inline uint64_t mxw_cf3_300_p0_bytes(uint64_t num_sb) { return mxw_align256(num_sb * 32u); }
+static inline uint64_t mxw_cf3_300_p2_bytes(uint64_t num_sb) { return mxw_align256(num_sb * 12u); }
+static inline uint64_t mxw_cf3_300_total_bytes(uint64_t rows, uint64_t cols) {
+    uint64_t num_sb = rows * (cols / MXW_SUPERBLOCK_SIZE);
+    return mxw_cf3_300_p0_bytes(num_sb) + mxw_k32_scales_bytes(num_sb) + mxw_cf3_300_p2_bytes(num_sb);
+}
+
+/* CF3_K32 (3.25 bpw = 52 B / 128 weights, LUT-free shift-minimal):
+ *   Plane 0 (offset 0):      align256(num_sb * 32) -> uint2 lo[num_sb * 4] (W0, W1 per 32-subblock)
+ *   Plane 1 (scales_offset): align256(num_sb * 4)  -> uint32_t uf_kscale[num_sb] (UF12_4x5)
+ *   Plane 2 (aux_offset):    align256(num_sb * 16) -> uint32_t W2[num_sb * 4] */
+static inline uint64_t mxw_cf3_k32_p0_bytes(uint64_t num_sb) { return mxw_align256(num_sb * 32u); }
+static inline uint64_t mxw_cf3_k32_p2_bytes(uint64_t num_sb) { return mxw_align256(num_sb * 16u); }
+static inline uint64_t mxw_cf3_k32_total_bytes(uint64_t rows, uint64_t cols) {
+    uint64_t num_sb = rows * (cols / MXW_SUPERBLOCK_SIZE);
+    return mxw_cf3_k32_p0_bytes(num_sb) + mxw_k32_scales_bytes(num_sb) + mxw_cf3_k32_p2_bytes(num_sb);
+}
+
+/* Pack 32 3-bit codes q[0..31] (in 0..7) into CF3_K32 (W0, W1, W2). */
+static inline void mxw_cf3_k32_pack32(const uint8_t q[32], uint32_t* out_w0, uint32_t* out_w1, uint32_t* out_w2) {
+    uint32_t w0 = (uint32_t)(q[30] & 3u);
+    uint32_t w1 = (uint32_t)(q[31] & 3u);
+    uint32_t w2 = (uint32_t)(((q[30] >> 2) & 1u) | (((q[31] >> 2) & 1u) << 1));
+    for (uint32_t i = 0; i < 10u; ++i) {
+        uint32_t sh = 2u + 3u * i;
+        w0 |= (uint32_t)(q[i] & 7u) << sh;
+        w1 |= (uint32_t)(q[10u + i] & 7u) << sh;
+        w2 |= (uint32_t)(q[20u + i] & 7u) << sh;
+    }
+    *out_w0 = w0;
+    *out_w1 = w1;
+    *out_w2 = w2;
+}
+
+/* Unpack 32 3-bit codes q[0..31] from CF3_K32 (W0, W1, W2). */
+static inline void mxw_cf3_k32_unpack32(uint32_t w0, uint32_t w1, uint32_t w2, uint8_t q[32]) {
+    for (uint32_t i = 0; i < 10u; ++i) {
+        uint32_t sh = 2u + 3u * i;
+        q[i]       = (uint8_t)((w0 >> sh) & 7u);
+        q[10u + i] = (uint8_t)((w1 >> sh) & 7u);
+        q[20u + i] = (uint8_t)((w2 >> sh) & 7u);
+    }
+    q[30] = (uint8_t)((w0 & 3u) | ((w2 & 1u) << 2));
+    q[31] = (uint8_t)((w1 & 3u) | ((w2 & 2u) << 1));
+}
+
+/* Pack 32 3-bit codes q[0..31] (satisfying even D4 parity per 4-group) into CF3_300 (W0, W1, W2_24). */
+static inline void mxw_cf3_300_pack32(const uint8_t q[32], uint32_t* out_w0, uint32_t* out_w1, uint32_t* out_w2_24) {
+    uint32_t w0 = 0u, w1 = 0u, w2 = 0u;
+    for (uint32_t g = 0; g < 8u; ++g) {
+        uint32_t sh = 2u + 3u * g;
+        w0 |= (uint32_t)(q[4u * g + 0u] & 7u) << sh;
+        w1 |= (uint32_t)(q[4u * g + 1u] & 7u) << sh;
+        w2 |= (uint32_t)(q[4u * g + 2u] & 7u) << (3u * g);
+    }
+    w0 |= (uint32_t)((q[ 3] >> 1) & 3u);
+    w0 |= (uint32_t)((q[ 7] >> 1) & 3u) << 26;
+    w0 |= (uint32_t)((q[11] >> 1) & 3u) << 28;
+    w0 |= (uint32_t)((q[15] >> 1) & 3u) << 30;
+    w1 |= (uint32_t)((q[19] >> 1) & 3u);
+    w1 |= (uint32_t)((q[23] >> 1) & 3u) << 26;
+    w1 |= (uint32_t)((q[27] >> 1) & 3u) << 28;
+    w1 |= (uint32_t)((q[31] >> 1) & 3u) << 30;
+    *out_w0 = w0;
+    *out_w1 = w1;
+    *out_w2_24 = w2 & 0x00FFFFFFu;
+}
+
+/* Pack/unpack four 24-bit W2_24 words for a 128-weight CF3_300 superblock into p2[3]. */
+static inline void mxw_cf3_300_pack_p2(const uint32_t w2_24[4], uint32_t p2[3]) {
+    p2[0] = (w2_24[0] & 0x00FFFFFFu) | ((w2_24[3] & 0x000000FFu) << 24);
+    p2[1] = (w2_24[1] & 0x00FFFFFFu) | (((w2_24[3] >> 8) & 0x000000FFu) << 24);
+    p2[2] = (w2_24[2] & 0x00FFFFFFu) | (((w2_24[3] >> 16) & 0x000000FFu) << 24);
+}
+
+static inline uint32_t mxw_cf3_300_unpack_w2_24(const uint32_t p2[3], uint32_t sub) {
+    if (sub < 3u) return p2[sub] & 0x00FFFFFFu;
+    return (p2[0] >> 24) | ((p2[1] >> 16) & 0x0000FF00u) | ((p2[2] >> 8) & 0x00FF0000u);
+}
+
+/* Unpack 32 3-bit codes q[0..31] from CF3_300 (W0, W1, W2_24). */
+static inline void mxw_cf3_300_unpack32(uint32_t w0, uint32_t w1, uint32_t w2_24, uint8_t q[32]) {
+    uint32_t c = (w2_24 & 0x00FFFFFFu) << 2;
+    uint32_t p = w0 ^ w1 ^ c;
+    uint32_t d_hi[8] = {
+        (w0 >>  0) & 3u, (w0 >> 26) & 3u, (w0 >> 28) & 3u, (w0 >> 30) & 3u,
+        (w1 >>  0) & 3u, (w1 >> 26) & 3u, (w1 >> 28) & 3u, (w1 >> 30) & 3u
+    };
+    for (uint32_t g = 0; g < 8u; ++g) {
+        uint32_t sh = 2u + 3u * g;
+        q[4u * g + 0u] = (uint8_t)((w0 >> sh) & 7u);
+        q[4u * g + 1u] = (uint8_t)((w1 >> sh) & 7u);
+        q[4u * g + 2u] = (uint8_t)((c  >> sh) & 7u);
+        q[4u * g + 3u] = (uint8_t)((d_hi[g] << 1) | ((p >> sh) & 1u));
+    }
+}
+
+/* Deterministic 10-plane byte offsets (relative to desc.data_offset) for MXW_DTYPE_TIERED_VOCAB_V4.
+ * row_map[r]: bits [31:30] = tier (0 = Tier-H Q5_K32, 1 = Tier-M Q4_K32, 2 = Tier-L CF3_300),
+ *             bits [29:0]  = physical row index within that tier.
+ * inv_map[p]: [0..tier_h-1] Tier-H, [tier_h..tier_h+tier_m-1] Tier-M, [tier_h+tier_m..rows-1] Tier-L. */
+typedef struct MxwTieredVocabV4Layout {
+    uint64_t row_map_off;
+    uint64_t inv_map_off;
+    uint64_t tier_h_lo4_off;
+    uint64_t tier_h_kscale_off;
+    uint64_t tier_h_hi1_off;
+    uint64_t tier_m_qs_off;
+    uint64_t tier_m_kscale_off;
+    uint64_t tier_l_lo_off;
+    uint64_t tier_l_uf_kscale_off;
+    uint64_t tier_l_p2_off;
+    uint64_t total_bytes;
+} MxwTieredVocabV4Layout;
+
+static inline MxwTieredVocabV4Layout mxw_tiered_vocab_v4_layout(uint64_t rows, uint64_t cols,
+                                                                uint64_t tier_h_rows, uint64_t tier_m_rows) {
+    MxwTieredVocabV4Layout L;
+    uint64_t tier_l_rows = rows - tier_h_rows - tier_m_rows;
+    uint64_t sb_per_row  = cols / MXW_SUPERBLOCK_SIZE;
+    uint64_t sb_h = tier_h_rows * sb_per_row;
+    uint64_t sb_m = tier_m_rows * sb_per_row;
+    uint64_t sb_l = tier_l_rows * sb_per_row;
+    uint64_t off  = 0u;
+    L.row_map_off          = off; off += mxw_align256(rows * sizeof(uint32_t));
+    L.inv_map_off          = off; off += mxw_align256(rows * sizeof(uint32_t));
+    L.tier_h_lo4_off       = off; off += mxw_q5_k32_p0_bytes(sb_h);
+    L.tier_h_kscale_off    = off; off += mxw_k32_scales_bytes(sb_h);
+    L.tier_h_hi1_off       = off; off += mxw_q5_k32_p2_bytes(sb_h);
+    L.tier_m_qs_off        = off; off += mxw_q4_k32_p0_bytes(sb_m);
+    L.tier_m_kscale_off    = off; off += mxw_k32_scales_bytes(sb_m);
+    L.tier_l_lo_off        = off; off += mxw_cf3_300_p0_bytes(sb_l);
+    L.tier_l_uf_kscale_off = off; off += mxw_k32_scales_bytes(sb_l);
+    L.tier_l_p2_off        = off; off += mxw_cf3_300_p2_bytes(sb_l);
+    L.total_bytes          = off;
     return L;
 }
 

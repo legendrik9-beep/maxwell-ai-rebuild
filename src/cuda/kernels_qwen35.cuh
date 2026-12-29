@@ -112,7 +112,7 @@ cudaError_t deltanet_commit_verify_f32(const float* replay_qkv,
 // 3. Fused Qwen3_5RMSNormGated (NO +1.0f!) * SiLU(z):
 //    o_raw:  [T, 32, 128] FP32
 //    z:      [T, 32, 128] FP32
-//    norm_w: [128]        FP32 (shared across all 32 heads)
+//    norm_w: [128] (shared) or [H_v * D_v] (per_head_norm = true) FP32
 //    out:    [T, 4096]    FP32 (may alias o_raw)
 cudaError_t deltanet_rmsnorm_gated_silu_f32(const float* o_raw,
                                             const float* z,
@@ -122,7 +122,8 @@ cudaError_t deltanet_rmsnorm_gated_silu_f32(const float* o_raw,
                                             float eps = 1e-6f,
                                             cudaStream_t st = 0,
                                             int H_v = 32,
-                                            int D_v = 128);
+                                            int D_v = 128,
+                                            bool per_head_norm = false);
 
 // ============================================================================
 // Part B: D = 256 Split-Half Partial-RoPE & HYBRID-KV Gated Full Attention (8 layers)

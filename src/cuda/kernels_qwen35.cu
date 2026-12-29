@@ -400,7 +400,8 @@ k_deltanet_rmsnorm_gated_silu_f32(const float* __restrict__ o_raw,
                                   const float* __restrict__ z,
                                   const float* __restrict__ norm_w,
                                   float* __restrict__ out,
-                                  float eps) {
+                                  float eps,
+                                  int norm_head_stride) {
     const int h_v  = blockIdx.x;
     const int t    = blockIdx.y;
     const int d    = threadIdx.x;
@@ -417,7 +418,7 @@ k_deltanet_rmsnorm_gated_silu_f32(const float* __restrict__ o_raw,
 
     const float tot_ss = sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3];
     const float inv = rsqrtf(tot_ss * (1.0f / 128.0f) + eps);
-    const float w   = __ldg(&norm_w[d]);
+    const float w   = __ldg(&norm_w[h_v * norm_head_stride + d]);
     const float zv  = __ldg(&z[idx]);
     out[idx] = x * inv * w * silu_f32(zv);
 }
@@ -501,7 +502,8 @@ k_deltanet_rmsnorm_gated_silu_generic_f32(const float* __restrict__ o_raw,
                                           const float* __restrict__ z,
                                           const float* __restrict__ norm_w,
                                           float* __restrict__ out,
-                                          int H_v, int D_v, float eps) {
+                                          int H_v, int D_v, float eps,
+                                          int norm_head_stride) {
     const int h_v  = blockIdx.x;
     const int t    = blockIdx.y;
     const int lane = threadIdx.x;
@@ -514,8 +516,9 @@ k_deltanet_rmsnorm_gated_silu_generic_f32(const float* __restrict__ o_raw,
     }
     ss = warp_sum_32(ss);
     const float inv = rsqrtf(ss / static_cast<float>(D_v) + eps);
+    const float* nw = norm_w + static_cast<size_t>(h_v) * static_cast<size_t>(norm_head_stride);
     for (int d = lane; d < D_v; d += 32) {
-        out[base + d] = o_raw[base + d] * inv * __ldg(&norm_w[d]) * silu_f32(__ldg(&z[base + d]));
+        out[base + d] = o_raw[base + d] * inv * __ldg(&nw[d]) * silu_f32(__ldg(&z[base + d]));
     }
 }
 
@@ -1742,17 +1745,19 @@ cudaError_t deltanet_rmsnorm_gated_silu_f32(const float* o_raw,
                                             float eps,
                                             cudaStream_t st,
                                             int H_v,
-                                            int D_v) {
+                                            int D_v,
+                                            bool per_head_norm) {
     if (!o_raw || !z || !norm_w || !out || T <= 0 || H_v <= 0 || D_v <= 0) {
         return cudaErrorInvalidValue;
     }
+    const int norm_stride = per_head_norm ? D_v : 0;
     if (H_v == 32 && D_v == 128) {
         const dim3 grid(32, T);
-        k_deltanet_rmsnorm_gated_silu_f32<<<grid, 128, 0, st>>>(o_raw, z, norm_w, out, eps);
+        k_deltanet_rmsnorm_gated_silu_f32<<<grid, 128, 0, st>>>(o_raw, z, norm_w, out, eps, norm_stride);
     } else {
         const dim3 grid(H_v, T);
         k_deltanet_rmsnorm_gated_silu_generic_f32<<<grid, 32, 0, st>>>(
-            o_raw, z, norm_w, out, H_v, D_v, eps);
+            o_raw, z, norm_w, out, H_v, D_v, eps, norm_stride);
     }
     return cudaGetLastError();
 }

@@ -43,6 +43,7 @@ struct Qwen35LayerW {
     const float* ssm_a_log     = nullptr;
     const float* ssm_dt_bias   = nullptr;
     const float* ssm_norm      = nullptr;
+    bool         ssm_norm_per_head = false;
 
     // Gated Full-Attention weights
     V3WeightView q_proj{};
@@ -57,6 +58,8 @@ struct Qwen35LayerW {
     V3WeightView gate_proj{};
     V3WeightView up_proj{};
     V3WeightView down_proj{};
+    V3WeightView down_proj_hi{};
+    int          down_hi_k = 0;
 };
 
 void set_err(std::string* err, const std::string& msg) {
@@ -425,7 +428,12 @@ public:
             v.p0    = base;
             v.p1    = (d.scales_offset > 0) ? (base + d.scales_offset) : nullptr;
             v.p2    = (d.reserved > 0) ? (base + d.reserved) : nullptr;
-            v.tier_h_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB) ? static_cast<int>(d.num_blocks) : 0;
+            v.tier_h_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB || d.dtype == MXW_DTYPE_TIERED_VOCAB_V4)
+                                ? static_cast<int>(d.num_blocks)
+                                : 0;
+            v.tier_m_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB_V4)
+                                ? static_cast<int>(hdr_.vocab_tier_m_rows)
+                                : 0;
             return v;
         };
         auto as_f32 = [&](const MxwTensorDesc& d) -> const float* {
@@ -472,6 +480,7 @@ public:
                 case MXW_TENSOR_GATE_PROJ:      w.gate_proj      = make_view(d); break;
                 case MXW_TENSOR_UP_PROJ:        w.up_proj        = make_view(d); break;
                 case MXW_TENSOR_DOWN_PROJ:      w.down_proj      = make_view(d); break;
+                case MXW_TENSOR_DOWN_PROJ_HI:   w.down_proj_hi   = make_view(d); w.down_hi_k = static_cast<int>(d.cols); break;
                 case MXW_TENSOR_SSM_IN_QKV:     w.ssm_in_qkv     = make_view(d); break;
                 case MXW_TENSOR_SSM_IN_Z:       w.ssm_in_z       = make_view(d); break;
                 case MXW_TENSOR_SSM_IN_BA:      w.ssm_in_ba      = make_view(d); break;
@@ -479,7 +488,7 @@ public:
                 case MXW_TENSOR_SSM_CONV_BIAS:  w.ssm_conv_bias  = as_f32(d); break;
                 case MXW_TENSOR_SSM_A_LOG:      w.ssm_a_log      = as_f32(d); break;
                 case MXW_TENSOR_SSM_DT_BIAS:    w.ssm_dt_bias    = as_f32(d); break;
-                case MXW_TENSOR_SSM_NORM:       w.ssm_norm       = as_f32(d); break;
+                case MXW_TENSOR_SSM_NORM:       w.ssm_norm       = as_f32(d); w.ssm_norm_per_head = (static_cast<int>(d.cols) == lin_val_dim_); break;
                 case MXW_TENSOR_SSM_OUT_PROJ:   w.ssm_out_proj   = make_view(d); break;
                 default: break;
             }
@@ -553,6 +562,40 @@ public:
                         }
                         if (tail_all_tier_l) valid_vocab_ = min_valid;
                     }
+                }
+            }
+        } else if (lm_desc && lm_desc->dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+            const int min_valid = static_cast<int>(std::max(hdr_.think_end_token_id, hdr_.im_end_token_id)) + 1;
+            const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(
+                static_cast<uint64_t>(V_), static_cast<uint64_t>(H_),
+                static_cast<uint64_t>(lm_desc->num_blocks), static_cast<uint64_t>(hdr_.vocab_tier_m_rows));
+            const uint64_t sb_per_row = static_cast<uint64_t>(H_) / MXW_SUPERBLOCK_SIZE;
+            std::vector<uint32_t> row_map(static_cast<size_t>(V_));
+            if (fseeko(f, static_cast<off_t>(lm_desc->data_offset + L.row_map_off), SEEK_SET) == 0 &&
+                std::fread(row_map.data(), sizeof(uint32_t), row_map.size(), f) == row_map.size()) {
+                std::vector<uint32_t> ksc(static_cast<size_t>(sb_per_row));
+                auto row_is_zero = [&](int row_idx) -> bool {
+                    const uint32_t rm = row_map[static_cast<size_t>(row_idx)];
+                    const uint32_t tier = rm >> 30;
+                    const uint64_t pr = static_cast<uint64_t>(rm & 0x3FFFFFFFu);
+                    const uint64_t plane_off = (tier == 0u) ? L.tier_h_kscale_off
+                                             : (tier == 1u) ? L.tier_m_kscale_off
+                                                            : L.tier_l_uf_kscale_off;
+                    const uint64_t base_off = lm_desc->data_offset + plane_off + pr * sb_per_row * sizeof(uint32_t);
+                    if (fseeko(f, static_cast<off_t>(base_off), SEEK_SET) != 0 ||
+                        std::fread(ksc.data(), sizeof(uint32_t), ksc.size(), f) != ksc.size()) {
+                        return false;
+                    }
+                    const uint32_t mask = (tier == 2u) ? 0x0FFFu : 0x7FFFu;
+                    for (uint32_t ks : ksc) {
+                        if ((ks & mask) != 0u) return false;
+                    }
+                    return true;
+                };
+                if (V_ > min_valid && row_is_zero(V_ - 1)) {
+                    int v_end = V_ - 1;
+                    while (v_end > min_valid && row_is_zero(v_end - 1)) --v_end;
+                    valid_vocab_ = v_end;
                 }
             }
         }
@@ -1097,7 +1140,7 @@ public:
                                                 sstate, d_ssm_out_, 1, true, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "deltanet_rec");
                 CK35(K::deltanet_rmsnorm_gated_silu_f32(d_ssm_out_, d_z_, w.ssm_norm, d_ssm_out_,
-                                                        1, eps_, st, lin_nv_, lin_dv_), "deltanet_norm");
+                                                        1, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "deltanet_norm");
                 CK35(K::gemv_v3_f32(w.ssm_out_proj, d_ssm_out_, nullptr, d_x_, d_x_,
                                     H_, lin_val_dim_, eps_, st), "ssm_out_proj");
             } else {
@@ -1132,7 +1175,12 @@ public:
             // SwiGLU FFN with fused (1+w) post_attn_norm prolog + fused residual epilog
             CK35(K::gateup_swiglu_v3_f32(w.gate_proj, w.up_proj, d_x_, w.post_norm, d_ffn_,
                                          I_, H_, eps_, st), "gateup_swiglu");
-            CK35(K::gemv_v3_f32(w.down_proj, d_ffn_, nullptr, d_x_, d_x_, H_, I_, eps_, st), "down_proj");
+            if (w.down_hi_k > 0) {
+                CK35(K::gemv_v3_f32(w.down_proj_hi, d_ffn_, nullptr, d_x_, d_x_, H_, w.down_hi_k, eps_, st), "down_proj_hi");
+                CK35(K::gemv_v3_f32(w.down_proj, d_ffn_ + w.down_hi_k, nullptr, d_x_, d_x_, H_, I_ - w.down_hi_k, eps_, st), "down_proj");
+            } else {
+                CK35(K::gemv_v3_f32(w.down_proj, d_ffn_, nullptr, d_x_, d_x_, H_, I_, eps_, st), "down_proj");
+            }
         }
 
         if (compute_logits) {
@@ -1225,7 +1273,7 @@ public:
                                                     sstate, d_pssm_out_, C, true, 1e-6f, st,
                                                     lin_nk_, lin_nv_, lin_dk_, lin_dv_), "p_deltanet_rec");
                     CK35(K::deltanet_rmsnorm_gated_silu_f32(d_pssm_out_, d_pz_, w.ssm_norm, d_pssm_out_,
-                                                            C, eps_, st, lin_nv_, lin_dv_), "p_deltanet_norm");
+                                                            C, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "p_deltanet_norm");
                     CK35(K::gemm_v3_f32(w.ssm_out_proj, d_pssm_out_, d_px_, d_px_,
                                         H_, C, lin_val_dim_, st), "p_ssm_out");
                 } else {
@@ -1255,10 +1303,11 @@ public:
                     CK35(K::gemm_v3_f32(w.o_proj, d_pattn_, d_px_, d_px_, H_, C, q_dim, st), "p_o_proj");
                 }
 
-                // SwiGLU FFN (fused 128x64 gateup_swiglu for C > 32 on IQ3_300/Q4_K32)
+                // SwiGLU FFN (fused 128x64 gateup_swiglu for C > 32 on IQ3_300/CF3_300/CF3_K32/Q4_K32)
                 CK35(K::rmsnorm_zc_batched_f32(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "p_post_norm");
                 if (C > 32 && w.gate_proj.dtype == w.up_proj.dtype &&
-                    (w.gate_proj.dtype == MXW_DTYPE_IQ3_300 || w.gate_proj.dtype == MXW_DTYPE_Q4_K32)) {
+                    (w.gate_proj.dtype == MXW_DTYPE_IQ3_300 || w.gate_proj.dtype == MXW_DTYPE_Q4_K32 ||
+                     w.gate_proj.dtype == MXW_DTYPE_CF3_300 || w.gate_proj.dtype == MXW_DTYPE_CF3_K32)) {
                     CK35(K::gemm_gateup_swiglu_v3_f32(w.gate_proj, w.up_proj, d_pxn_, d_pffn_gate_,
                                                       I_, C, H_, st), "p_gateup_swiglu");
                 } else {
@@ -1266,7 +1315,12 @@ public:
                     CK35(K::gemm_v3_f32(w.up_proj,   d_pxn_, d_pffn_up_,   nullptr, I_, C, H_, st), "p_up");
                     CK35(K::swiglu_batched(d_pffn_gate_, d_pffn_up_, C * I_, st), "p_swiglu");
                 }
-                CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_, d_px_, d_px_, H_, C, I_, st), "p_down");
+                if (w.down_hi_k > 0) {
+                    CK35(K::gemm_v3_f32(w.down_proj_hi, d_pffn_gate_, d_px_, d_px_, H_, C, w.down_hi_k, st, I_), "p_down_hi");
+                    CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_ + w.down_hi_k, d_px_, d_px_, H_, C, I_ - w.down_hi_k, st, I_), "p_down");
+                } else {
+                    CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_, d_px_, d_px_, H_, C, I_, st), "p_down");
+                }
             }
 
             if (is_last) {
@@ -1614,7 +1668,7 @@ private:
                                                 sstate, d_vssm_out_, B, /*write_state=*/false, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "v_deltanet_rec");
                 CK35(K::deltanet_rmsnorm_gated_silu_f32(d_vssm_out_, d_vz_, w.ssm_norm, d_vssm_out_,
-                                                        B, eps_, st, lin_nv_, lin_dv_), "v_deltanet_norm");
+                                                        B, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "v_deltanet_norm");
                 CK35(K::gemv_v3_multi_f32(w.ssm_out_proj, d_vssm_out_, d_vx_, d_vx_,
                                           H_, lin_val_dim_, B, st), "v_ssm_out");
             } else {
@@ -1649,12 +1703,18 @@ private:
             // SwiGLU FFN
             CK35(K::rmsnorm_zc_batched_f32(d_vx_, w.post_norm, d_vxn_, B, H_, eps_, st), "v_post_norm");
             CK35(K::gateup_swiglu_v3_multi_f32(w.gate_proj, w.up_proj, d_vxn_, d_vffn_, I_, H_, B, st), "v_gateup");
-            CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_, d_vx_, d_vx_, H_, I_, B, st), "v_down");
+            if (w.down_hi_k > 0) {
+                CK35(K::gemv_v3_multi_f32(w.down_proj_hi, d_vffn_, d_vx_, d_vx_, H_, w.down_hi_k, B, st, I_), "v_down_hi");
+                CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_ + w.down_hi_k, d_vx_, d_vx_, H_, I_ - w.down_hi_k, B, st, I_), "v_down");
+            } else {
+                CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_, d_vx_, d_vx_, H_, I_, B, st), "v_down");
+            }
         }
 
         // Final norm + LM-Head (writes into d_vlogits_ inside d_pslab_ only after Layer L-1)
         CK35(K::rmsnorm_zc_batched_f32(d_vx_, final_norm_, d_vxn_, B, H_, eps_, st), "v_final_norm");
-        const bool need_vlogits = write_logits || (lm_head_.dtype != MXW_DTYPE_TIERED_VOCAB);
+        const bool need_vlogits = write_logits ||
+            (lm_head_.dtype != MXW_DTYPE_TIERED_VOCAB && lm_head_.dtype != MXW_DTYPE_TIERED_VOCAB_V4);
         CK35(K::lmhead_tiered_v3_multi_f32(lm_head_, d_vxn_, need_vlogits ? d_vlogits_ : nullptr,
                                            V_, H_, B, st,
                                            want_argmax ? d_vsample_ : nullptr,
