@@ -65,22 +65,26 @@ cudaError_t conv1d_k4_commit_f32(const float* conv_ring,
                                  int D_conv,
                                  cudaStream_t st = 0);
 
-// 2. Register-Resident FP32 Delta-Rule Recurrence (0 B spill, 1x State-Read + 1x State-Write)
-//    S_layer: [H_v, D_k, D_v] = [32, 128, 128] FP32 (d_v contiguous!)
-//    qkv:     [T, 8192] FP32 (post-conv-SiLU: Q[2048] | K[2048] | V[4096])
-//    ba:      [T, 64]   FP32 (b[32] | a[32])
-//    A_log:   [32]      FP32
-//    dt_bias: [32]      FP32
-//    o_raw:   [T, 4096] FP32 (unnormalized per-head recurrence output [T, 32, 128])
-//    write_state == true  -> Decode (T=1) / Prefill (T>=1): updates S_layer in-place once at end.
-//    write_state == false -> SpecDec Verify (B=2..4): S_layer is strictly read-only!
-//    Optional replay_qkv / replay_ba: when non-null during verify, logs qkv [T, 8192] & ba [T, 64]
-//    for subsequent deltanet_commit_verify_f32 (or pass the verify buffers directly to commit).
+// 2. Register-Resident FP32 Delta-Rule Recurrence with FP16 persistent state + FP32 alpha_head
+//    S_layer:   [H_v, D_k, D_v] = [32, 128, 128] IEEE-754 FP16 (uint16_t, d_v contiguous!)
+//    ssm_alpha: [H_v] = [32] FP32 per-head deferred decay factor (init to 1.0f on reset)
+//    qkv:       [T, 8192] FP32 (post-conv-SiLU: Q[2048] | K[2048] | V[4096])
+//    ba:        [T, 64]   FP32 (b[32] | a[32])
+//    A_log:     [32]      FP32
+//    dt_bias:   [32]      FP32
+//    o_raw:     [T, 4096] FP32 (unnormalized per-head recurrence output [T, 32, 128])
+//    write_state == true  -> Decode (T=1) / Prefill (T>=1): updates S_layer/ssm_alpha once at end.
+//    write_state == false -> SpecDec Verify (B=2..4): S_layer/ssm_alpha strictly read-only!
+cudaError_t deltanet_alpha_init_f32(float* ssm_alpha,
+                                    int num_heads_total,
+                                    cudaStream_t st = 0);
+
 cudaError_t deltanet_recurrence_f32(const float* qkv,
                                     const float* ba,
                                     const float* A_log,
                                     const float* dt_bias,
-                                    float* S_layer,
+                                    uint16_t* S_layer,
+                                    float* ssm_alpha,
                                     float* o_raw,
                                     int T,
                                     bool write_state = true,
@@ -93,7 +97,8 @@ cudaError_t deltanet_recurrence_f32(const float* qkv,
 
 // Single-launch SpecDec DeltaNet Replay-Commit across 1..num_ssm_layers:
 //   - Replays exactly n_commit (1 <= n_commit <= 4) accepted steps from replay_qkv / replay_ba
-//     into S_all ([num_ssm_layers, 32, 128, 128]) without touching o_raw or Q.
+//     into S_all ([num_ssm_layers, 32, 128, 128] FP16) + ssm_alpha_all ([num_ssm_layers, 32] FP32)
+//     without touching o_raw or Q.
 //   - replay_qkv: [num_ssm_layers, max_B, 8192] FP32
 //   - replay_ba:  [num_ssm_layers, max_B, 64]   FP32
 //   - A_log_all:  [num_ssm_layers, 32]          FP32 (or stride_params = 32)
@@ -102,7 +107,8 @@ cudaError_t deltanet_commit_verify_f32(const float* replay_qkv,
                                        const float* replay_ba,
                                        const float* A_log_all,
                                        const float* dt_bias_all,
-                                       float* S_all,
+                                       uint16_t* S_all,
+                                       float* ssm_alpha_all,
                                        int num_ssm_layers,
                                        int max_B,
                                        int n_commit,

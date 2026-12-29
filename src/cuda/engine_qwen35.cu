@@ -258,17 +258,20 @@ public:
             kv_bytes += au(total_kv_slots * static_cast<size_t>(D_) * sizeof(float)); // vc
         }
 
-        // Contiguous active recurrent state region (DeltaNet S + Conv1d state)
+        // Contiguous active recurrent state region (FP16 DeltaNet S + FP32 alpha_head + Conv1d state)
         const size_t ssm_state_elems = static_cast<size_t>(num_ssm_) *
                                        static_cast<size_t>(lin_nv_) *
                                        static_cast<size_t>(lin_dk_) *
                                        static_cast<size_t>(lin_dv_);
+        const size_t ssm_alpha_elems = static_cast<size_t>(num_ssm_) *
+                                       static_cast<size_t>(lin_nv_);
         const size_t ssm_conv_elems  = static_cast<size_t>(num_ssm_) *
                                        static_cast<size_t>(lin_hist_) *
                                        static_cast<size_t>(lin_conv_dim_);
-        ssm_state_bytes_    = au(ssm_state_elems * sizeof(float));
+        ssm_state_bytes_    = au(ssm_state_elems * sizeof(uint16_t));
+        ssm_alpha_bytes_    = au(ssm_alpha_elems * sizeof(float));
         ssm_conv_bytes_     = au(ssm_conv_elems * sizeof(float));
-        state_region_bytes_ = ssm_state_bytes_ + ssm_conv_bytes_;
+        state_region_bytes_ = ssm_state_bytes_ + ssm_alpha_bytes_ + ssm_conv_bytes_;
 
         // Activation scratchpads
         const size_t q_dim  = static_cast<size_t>(nH_) * static_cast<size_t>(D_);
@@ -643,12 +646,14 @@ public:
         // ---- Sub-allocate contiguous active recurrent state region ----
         d_state_region_   = nullptr;
         d_ssm_state_      = nullptr;
+        d_ssm_alpha_      = nullptr;
         d_ssm_conv_state_ = nullptr;
         if (state_region_bytes_ > 0) {
             d_state_region_ = static_cast<char*>(arena_.alloc(state_region_bytes_));
             if (!d_state_region_) { set_err(err, "arena overflow (SSM state)"); return false; }
-            d_ssm_state_      = reinterpret_cast<float*>(d_state_region_);
-            d_ssm_conv_state_ = reinterpret_cast<float*>(d_state_region_ + ssm_state_bytes_);
+            d_ssm_state_      = reinterpret_cast<uint16_t*>(d_state_region_);
+            d_ssm_alpha_      = reinterpret_cast<float*>(d_state_region_ + ssm_state_bytes_);
+            d_ssm_conv_state_ = reinterpret_cast<float*>(d_state_region_ + ssm_state_bytes_ + ssm_alpha_bytes_);
         }
 
         // ---- Sub-allocate activation scratchpads ----
@@ -832,6 +837,9 @@ public:
         if (!loaded_) return;
         if (state_region_bytes_ > 0 && d_state_region_) {
             cudaMemsetAsync(d_state_region_, 0, state_region_bytes_, stream_);
+            if (num_ssm_ > 0 && d_ssm_alpha_) {
+                mxw_cuda::deltanet_alpha_init_f32(d_ssm_alpha_, num_ssm_ * lin_nv_, stream_);
+            }
         }
         if (d_sample_scratch_) {
             cudaMemsetAsync(d_sample_scratch_, 0, sizeof(mxw_cuda::SampleScratch), stream_);
@@ -902,7 +910,7 @@ public:
         uint64_t history_bytes;
     };
     static constexpr uint32_t kSessionBlobMagic   = 0x3553584Du; // "MXS5"
-    static constexpr uint32_t kSessionBlobVersion = 2u;
+    static constexpr uint32_t kSessionBlobVersion = 3u; // v3: FP16 DeltaNet state + FP32 alpha_head
 
     bool export_session_state(uint32_t seq_len,
                               std::vector<uint8_t>& out_blob,
@@ -1132,12 +1140,13 @@ public:
                                          lin_conv_dim_, lin_val_dim_, H_, st), "ssm_in_qkv_z");
                 CK35(K::gemv_v3_f32(w.ssm_in_ba,  d_xn_, nullptr, nullptr, d_ba_,  2 * lin_nv_,   H_, eps_, st), "ssm_in_ba");
 
-                float* cstate = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
-                float* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* cstate    = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                uint16_t* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* salpha    = d_ssm_alpha_      + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
                 CK35(K::conv1d_silu_k4_decode_f32(d_qkv_, w.ssm_conv1d, w.ssm_conv_bias,
                                                   cstate, d_qkv_, lin_conv_dim_, st), "conv1d_decode");
                 CK35(K::deltanet_recurrence_f32(d_qkv_, d_ba_, w.ssm_a_log, w.ssm_dt_bias,
-                                                sstate, d_ssm_out_, 1, true, 1e-6f, st,
+                                                sstate, salpha, d_ssm_out_, 1, true, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "deltanet_rec");
                 CK35(K::deltanet_rmsnorm_gated_silu_f32(d_ssm_out_, d_z_, w.ssm_norm, d_ssm_out_,
                                                         1, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "deltanet_norm");
@@ -1265,12 +1274,13 @@ public:
                     CK35(K::gemm_v3_f32(w.ssm_in_z,   d_pxn_, d_pz_,   nullptr, lin_val_dim_,  C, H_, st), "p_ssm_z");
                     CK35(K::gemm_v3_f32(w.ssm_in_ba,  d_pxn_, d_pba_,  nullptr, 2 * lin_nv_,   C, H_, st), "p_ssm_ba");
 
-                    float* cstate = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
-                    float* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                    float* cstate    = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                    uint16_t* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                    float* salpha    = d_ssm_alpha_      + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
                     CK35(K::conv1d_silu_k4_prefill_f32(d_pqkv_, w.ssm_conv1d, w.ssm_conv_bias,
                                                        cstate, d_pqkv_, C, lin_conv_dim_, st), "p_conv1d");
                     CK35(K::deltanet_recurrence_f32(d_pqkv_, d_pba_, w.ssm_a_log, w.ssm_dt_bias,
-                                                    sstate, d_pssm_out_, C, true, 1e-6f, st,
+                                                    sstate, salpha, d_pssm_out_, C, true, 1e-6f, st,
                                                     lin_nk_, lin_nv_, lin_dk_, lin_dv_), "p_deltanet_rec");
                     CK35(K::deltanet_rmsnorm_gated_silu_f32(d_pssm_out_, d_pz_, w.ssm_norm, d_pssm_out_,
                                                             C, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "p_deltanet_norm");
@@ -1580,7 +1590,7 @@ public:
                  "conv1d_k4_commit");
             CK35(mxw_cuda::deltanet_commit_verify_f32(d_verify_replay_qkv_, d_verify_replay_ba_,
                                                       d_ssm_a_log_all_, d_ssm_dt_bias_all_,
-                                                      d_ssm_state_, num_ssm_, 4, n_commit,
+                                                      d_ssm_state_, d_ssm_alpha_, num_ssm_, 4, n_commit,
                                                       1e-6f, stream_),
                  "deltanet_commit_verify");
         }
@@ -1655,8 +1665,9 @@ private:
                 float* qkv_dst = d_verify_replay_qkv_ + static_cast<size_t>(w.ssm_idx) * rqkv_layer_elems;
                 float* ba_dst  = d_verify_replay_ba_  + static_cast<size_t>(w.ssm_idx) * rba_layer_elems;
                 float* cring   = d_verify_conv_ring_  + static_cast<size_t>(w.ssm_idx) * ring_layer_elems;
-                float* cstate  = d_ssm_conv_state_    + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
-                float* sstate  = d_ssm_state_         + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* cstate    = d_ssm_conv_state_    + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                uint16_t* sstate = d_ssm_state_         + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* salpha    = d_ssm_alpha_         + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
 
                 CK35(K::gemv_v3_multi_f32(w.ssm_in_qkv, d_vxn_, nullptr, qkv_dst, lin_conv_dim_, H_, B, st), "v_ssm_qkv");
                 CK35(K::gemv_v3_multi_f32(w.ssm_in_z,   d_vxn_, nullptr, d_vz_,   lin_val_dim_,  H_, B, st), "v_ssm_z");
@@ -1665,7 +1676,7 @@ private:
                 CK35(K::conv1d_silu_k4_verify_f32(qkv_dst, w.ssm_conv1d, w.ssm_conv_bias,
                                                   cstate, cring, qkv_dst, B, lin_conv_dim_, st), "v_conv1d");
                 CK35(K::deltanet_recurrence_f32(qkv_dst, ba_dst, w.ssm_a_log, w.ssm_dt_bias,
-                                                sstate, d_vssm_out_, B, /*write_state=*/false, 1e-6f, st,
+                                                sstate, salpha, d_vssm_out_, B, /*write_state=*/false, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "v_deltanet_rec");
                 CK35(K::deltanet_rmsnorm_gated_silu_f32(d_vssm_out_, d_vz_, w.ssm_norm, d_vssm_out_,
                                                         B, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "v_deltanet_norm");
@@ -1801,11 +1812,13 @@ private:
     float* vc_f32_ = nullptr;
 
     // Contiguous active recurrent state region + pinned host snapshot buffer
-    char*  d_state_region_   = nullptr;
-    float* d_ssm_state_      = nullptr;
-    float* d_ssm_conv_state_ = nullptr;
-    void*  h_state_snap_     = nullptr;
+    char*     d_state_region_   = nullptr;
+    uint16_t* d_ssm_state_      = nullptr;
+    float*    d_ssm_alpha_      = nullptr;
+    float*    d_ssm_conv_state_ = nullptr;
+    void*     h_state_snap_     = nullptr;
     size_t ssm_state_bytes_    = 0;
+    size_t ssm_alpha_bytes_    = 0;
     size_t ssm_conv_bytes_     = 0;
     size_t state_region_bytes_ = 0;
 

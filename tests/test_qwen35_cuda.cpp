@@ -1479,6 +1479,30 @@ int main() {
     std::printf("  Section 3: %s\n", vram_ok ? "PASS" : "FAIL");
     all_ok = all_ok && vram_ok;
 
+    // 12k HYBRID-KV arena load check (releases 8k engine first so single GPU stays within 2 GiB)
+    {
+        gpu.reset();
+        mxw::EngineConfig cfg12;
+        cfg12.max_seq_len = 12288;
+        cfg12.prefill_chunk_size = 128;
+        cfg12.kv_dtype = mxw::KvCacheDtype::HYBRID;
+        cfg12.device_id = 0;
+        std::string err12;
+        auto eng12 = mxw::create_cuda_engine();
+        bool ok12 = eng12->load(model_path, cfg12, &err12);
+        if (!ok12) {
+            std::fprintf(stderr, "FAIL: CudaEngine::load(12288, HYBRID): %s\n", err12.c_str());
+        } else {
+            const auto m12 = eng12->memory_usage();
+            const double arena_12k_mib = to_mib(m12.total_bytes());
+            std::printf("  arena_12k_mib     : %.2f MiB (kv+ssm=%.2f MiB)  [gate <= 1895.00 MiB]\n",
+                        arena_12k_mib, to_mib(m12.kv_cache_bytes));
+            ok12 = (arena_12k_mib <= 1895.00);
+        }
+        std::printf("  Section 3b (12k)  : %s\n", ok12 ? "PASS" : "FAIL");
+        all_ok = all_ok && ok12;
+    }
+
     std::printf("\n=== test_qwen35_cuda: %s ===\n", all_ok ? "ALL PASS" : "FAILED");
     return all_ok ? 0 : 1;
 }
