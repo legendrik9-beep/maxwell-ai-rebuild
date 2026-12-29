@@ -1136,11 +1136,82 @@ k_attention_combine_d256(const float* __restrict__ part_o,
     store_gated_out_d256(out, attn_gate, bh * 256u, lane, inv_l, o);
 }
 
-// 4. GQA-4:1 SpecDec Verify Attention (B in {2, 3, 4}, D = 256, 1x KV read across all B tokens)
-//    grid = dim3(nKV, num_splits), block = B * 128 (4*B warps: warp = b*4 + g)
-//    Smem = Ks[8][2][32] + Vs[8][2][32] = 16 KiB (<= 24 KiB, >= 2 CTAs/SMM)
+// Fast branchless unified KV-slot load for GQA-4:1 Verify & Prefill (D=256).
+// When HYBRID==true, lane>=8 stores K in even/odd order (0,2,4,6 | 1,3,5,7),
+// matching the reordered q_r[g][0..7] layout in k_attention_decode/verify/prefill.
+template <bool HYBRID>
+__device__ __forceinline__ void load_kv_slot_d256_fast(const HybridKvPointers& kv,
+                                                       const float* __restrict__ kc_f32,
+                                                       const float* __restrict__ vc_f32,
+                                                       size_t slot,
+                                                       int lane,
+                                                       float4& k0, float4& k1,
+                                                       float4& v0, float4& v1) {
+    if constexpr (!HYBRID) {
+        (void)kv;
+        const float4* k4 = reinterpret_cast<const float4*>(kc_f32 + slot * 256u);
+        const float4* v4 = reinterpret_cast<const float4*>(vc_f32 + slot * 256u);
+        k0 = __ldg(&k4[lane * 2 + 0]);
+        k1 = __ldg(&k4[lane * 2 + 1]);
+        v0 = __ldg(&v4[lane * 2 + 0]);
+        v1 = __ldg(&v4[lane * 2 + 1]);
+    } else {
+        (void)kc_f32; (void)vc_f32;
+        const int blk = lane >> 2;
+        const bool is_rot = (lane < 8);
+        const float k_bias = is_rot ? 8388736.0f : 8388616.0f;
+        const float k_sc = fast_fp16_scale_to_f32(__ldg(&kv.k_scales[slot * 8u + blk]));
+        const float v_sc = fast_fp16_scale_to_f32(__ldg(&kv.v_scales[slot * 8u + blk]));
+        uint32_t k_lo = 0u, k_hi = 0u;
+        if (is_rot) {
+            const uint2 u = __ldg(&reinterpret_cast<const uint2*>(kv.k_rot)[slot * 8u + lane]);
+            k_lo = u.x; k_hi = u.y;
+        } else {
+            k_lo = __ldg(&reinterpret_cast<const uint32_t*>(kv.k_pass)[slot * 24u + (lane - 8)]);
+        }
+        const uint32_t vpw = __ldg(&reinterpret_cast<const uint32_t*>(kv.v_data)[slot * 32u + lane]);
+        const uint32_t ka_u = is_rot ? (k_lo ^ 0x80808080u) : (k_lo & 0x0F0F0F0Fu);
+        const uint32_t kb_u = is_rot ? (k_hi ^ 0x80808080u) : ((k_lo >> 4) & 0x0F0F0F0Fu);
+        k0.x = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7440)) - k_bias) * k_sc;
+        k0.y = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7441)) - k_bias) * k_sc;
+        k0.z = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7442)) - k_bias) * k_sc;
+        k0.w = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7443)) - k_bias) * k_sc;
+        k1.x = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7440)) - k_bias) * k_sc;
+        k1.y = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7441)) - k_bias) * k_sc;
+        k1.z = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7442)) - k_bias) * k_sc;
+        k1.w = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7443)) - k_bias) * k_sc;
+        float4 va, vb;
+        unpack_i4x8_raw(vpw, va, vb);
+        v0 = make_float4(va.x * v_sc, va.y * v_sc, va.z * v_sc, va.w * v_sc);
+        v1 = make_float4(vb.x * v_sc, vb.y * v_sc, vb.z * v_sc, vb.w * v_sc);
+    }
+}
+
+__device__ __forceinline__ void online_softmax_step_exp2_f4_fast(
+    float d, const float4& v0, const float4& v1, float& m, float& l, float o[8]) {
+    if (d > m) {
+        const float al = fast_exp2f(m - d);
+        l = fmaf(l, al, 1.0f);
+        m = d;
+        o[0] = fmaf(o[0], al, v0.x); o[1] = fmaf(o[1], al, v0.y);
+        o[2] = fmaf(o[2], al, v0.z); o[3] = fmaf(o[3], al, v0.w);
+        o[4] = fmaf(o[4], al, v1.x); o[5] = fmaf(o[5], al, v1.y);
+        o[6] = fmaf(o[6], al, v1.z); o[7] = fmaf(o[7], al, v1.w);
+    } else {
+        const float e = fast_exp2f(d - m);
+        l += e;
+        o[0] = fmaf(e, v0.x, o[0]); o[1] = fmaf(e, v0.y, o[1]);
+        o[2] = fmaf(e, v0.z, o[2]); o[3] = fmaf(e, v0.w, o[3]);
+        o[4] = fmaf(e, v1.x, o[4]); o[5] = fmaf(e, v1.y, o[5]);
+        o[6] = fmaf(e, v1.z, o[6]); o[7] = fmaf(e, v1.w, o[7]);
+    }
+}
+
+// 4. GQA-4:1 SpecDec Verify Attention (B in {2, 3, 4}, D = 256, Split-K Zero-Smem-Loop + L2 KV Sharing)
+//    grid = dim3(B, nKV, num_splits), block = 128 (4 warps stride t += 4 with 0 barriers/0 Smem in loop!)
+//    All B blocks for the same (kvh, sp) launch concurrently and share the KV chunk in the 2 MiB L2 cache!
 template <bool HYBRID, int B>
-__global__ void __launch_bounds__(B * 128, 2)
+__global__ void __launch_bounds__(128, 4)
 k_attention_verify_d256(const float* __restrict__ q,
                         HybridKvPointers kv,
                         const float* __restrict__ kc_f32,
@@ -1156,83 +1227,209 @@ k_attention_verify_d256(const float* __restrict__ q,
                         int num_splits) {
     constexpr float kScaleLog2 = 0.09016844005556021f; // (1 / sqrt(256)) * log2(e)
 
-    __shared__ float4 Ks[8][2][32];
-    __shared__ float4 Vs[8][2][32];
+    __shared__ float4 sm_o[4][2][32]; // 4096 B (epilogue warp merge only)
+    __shared__ float  sm_m[4];
+    __shared__ float  sm_l[4];
 
-    const int kvh  = blockIdx.x;
-    const int sp   = blockIdx.y;
-    const int warp = threadIdx.x >> 5; // 0 .. 4*B - 1
+    const int b    = blockIdx.x;       // 0 .. B - 1
+    const int kvh  = blockIdx.y;       // 0 .. nKV - 1
+    const int sp   = blockIdx.z;       // 0 .. num_splits - 1
+    const int warp = threadIdx.x >> 5; // 0 .. 3
     const int lane = threadIdx.x & 31;
-    const int b    = warp >> 2;        // 0 .. B - 1
-    const int g    = warp & 3;         // 0 .. 3
-    const int h    = kvh * 4 + g;
-    const size_t bh = static_cast<size_t>(b) * static_cast<size_t>(nH) + static_cast<size_t>(h);
+    const int h0   = kvh * 4;
+    const size_t b_base = static_cast<size_t>(b) * static_cast<size_t>(nH) + static_cast<size_t>(h0);
 
-    const float4* q4 = reinterpret_cast<const float4*>(q + bh * 256u);
-    const float4 qa  = __ldg(&q4[lane * 2 + 0]);
-    const float4 qb  = __ldg(&q4[lane * 2 + 1]);
-    const float q_reg[8] = {
-        qa.x * kScaleLog2, qa.y * kScaleLog2, qa.z * kScaleLog2, qa.w * kScaleLog2,
-        qb.x * kScaleLog2, qb.y * kScaleLog2, qb.z * kScaleLog2, qb.w * kScaleLog2
-    };
+    float q_r[4][8];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float4* q4 = reinterpret_cast<const float4*>(q + (b_base + static_cast<size_t>(g)) * 256u);
+        const float4 qa  = __ldg(&q4[lane * 2 + 0]);
+        const float4 qb  = __ldg(&q4[lane * 2 + 1]);
+        if constexpr (HYBRID) {
+            if (lane < 8) {
+                q_r[g][0] = qa.x * kScaleLog2; q_r[g][1] = qa.y * kScaleLog2;
+                q_r[g][2] = qa.z * kScaleLog2; q_r[g][3] = qa.w * kScaleLog2;
+                q_r[g][4] = qb.x * kScaleLog2; q_r[g][5] = qb.y * kScaleLog2;
+                q_r[g][6] = qb.z * kScaleLog2; q_r[g][7] = qb.w * kScaleLog2;
+            } else {
+                q_r[g][0] = qa.x * kScaleLog2; q_r[g][1] = qa.z * kScaleLog2;
+                q_r[g][2] = qb.x * kScaleLog2; q_r[g][3] = qb.z * kScaleLog2;
+                q_r[g][4] = qa.y * kScaleLog2; q_r[g][5] = qa.w * kScaleLog2;
+                q_r[g][6] = qb.y * kScaleLog2; q_r[g][7] = qb.w * kScaleLog2;
+            }
+        } else {
+            q_r[g][0] = qa.x * kScaleLog2; q_r[g][1] = qa.y * kScaleLog2;
+            q_r[g][2] = qa.z * kScaleLog2; q_r[g][3] = qa.w * kScaleLog2;
+            q_r[g][4] = qb.x * kScaleLog2; q_r[g][5] = qb.y * kScaleLog2;
+            q_r[g][6] = qb.z * kScaleLog2; q_r[g][7] = qb.w * kScaleLog2;
+        }
+    }
 
-    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float m = -INFINITY;
-    float l = 0.0f;
+    float o[4][8];
+    float m[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[g][i] = 0.0f;
+    }
 
     const int len_max = start_pos + B;
     const int len_b   = start_pos + b + 1;
     const int chunk   = (len_max + num_splits - 1) / num_splits;
     const int t_beg   = sp * chunk;
-    const int t_end   = min(len_max, t_beg + chunk);
+    const int t_end   = min(len_b, t_beg + chunk);
     const size_t kvh_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_seq);
 
-    for (int t0 = t_beg; t0 < t_end; t0 += 8) {
-        if (warp < 8) {
-            const int t_load = t0 + warp;
-            if (t_load < t_end) {
-                float4 k0, k1, v0, v1;
-                load_kv_slot_d256_f4<HYBRID>(kv, kc_f32, vc_f32, kvh_base + static_cast<size_t>(t_load),
-                                             lane, k0, k1, v0, v1);
-                Ks[warp][0][lane] = k0; Ks[warp][1][lane] = k1;
-                Vs[warp][0][lane] = v0; Vs[warp][1][lane] = v1;
+    int t = t_beg + warp;
+    if (t < t_end) {
+        if constexpr (HYBRID) {
+            const int blk = lane >> 2;
+            const bool is_rot = (lane < 8);
+            const float k_bias = is_rot ? 8388736.0f : 8388616.0f;
+
+            const size_t slot0 = kvh_base + static_cast<size_t>(t);
+            const uint16_t* p_ksc = kv.k_scales + slot0 * 8u + blk;
+            const uint16_t* p_vsc = kv.v_scales + slot0 * 8u + blk;
+            const uint32_t* p_v   = reinterpret_cast<const uint32_t*>(kv.v_data) + slot0 * 32u + lane;
+            const uint2*    p_kr  = reinterpret_cast<const uint2*>(kv.k_rot) + slot0 * 8u + lane;
+            const uint32_t* p_kp  = reinterpret_cast<const uint32_t*>(kv.k_pass) + slot0 * 24u + (lane - 8);
+
+            uint16_t ksc_h = __ldg(p_ksc);
+            uint32_t k_lo = 0u, k_hi = 0u;
+            if (is_rot) { const uint2 u = __ldg(p_kr); k_lo = u.x; k_hi = u.y; }
+            else        { k_lo = __ldg(p_kp); }
+            uint16_t vsc_h = __ldg(p_vsc);
+            uint32_t vp_w  = __ldg(p_v);
+
+            auto process_cur = [&](uint16_t ksc, uint32_t klo, uint32_t khi, uint16_t vsc, uint32_t vpw) {
+                const float k_sc = fast_fp16_scale_to_f32(ksc);
+                const uint32_t ka_u = is_rot ? (klo ^ 0x80808080u) : (klo & 0x0F0F0F0Fu);
+                const uint32_t kb_u = is_rot ? (khi ^ 0x80808080u) : ((klo >> 4) & 0x0F0F0F0Fu);
+                float4 ka, kb;
+                ka.x = __uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7440)) - k_bias;
+                ka.y = __uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7441)) - k_bias;
+                ka.z = __uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7442)) - k_bias;
+                ka.w = __uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7443)) - k_bias;
+                kb.x = __uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7440)) - k_bias;
+                kb.y = __uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7441)) - k_bias;
+                kb.z = __uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7442)) - k_bias;
+                kb.w = __uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7443)) - k_bias;
+
+                float d0 = fmaf(q_r[0][0], ka.x, fmaf(q_r[0][1], ka.y, fmaf(q_r[0][2], ka.z, q_r[0][3] * ka.w)));
+                d0 = fmaf(q_r[0][4], kb.x, fmaf(q_r[0][5], kb.y, fmaf(q_r[0][6], kb.z, fmaf(q_r[0][7], kb.w, d0)))) * k_sc;
+                float d1 = fmaf(q_r[1][0], ka.x, fmaf(q_r[1][1], ka.y, fmaf(q_r[1][2], ka.z, q_r[1][3] * ka.w)));
+                d1 = fmaf(q_r[1][4], kb.x, fmaf(q_r[1][5], kb.y, fmaf(q_r[1][6], kb.z, fmaf(q_r[1][7], kb.w, d1)))) * k_sc;
+                float d2 = fmaf(q_r[2][0], ka.x, fmaf(q_r[2][1], ka.y, fmaf(q_r[2][2], ka.z, q_r[2][3] * ka.w)));
+                d2 = fmaf(q_r[2][4], kb.x, fmaf(q_r[2][5], kb.y, fmaf(q_r[2][6], kb.z, fmaf(q_r[2][7], kb.w, d2)))) * k_sc;
+                float d3 = fmaf(q_r[3][0], ka.x, fmaf(q_r[3][1], ka.y, fmaf(q_r[3][2], ka.z, q_r[3][3] * ka.w)));
+                d3 = fmaf(q_r[3][4], kb.x, fmaf(q_r[3][5], kb.y, fmaf(q_r[3][6], kb.z, fmaf(q_r[3][7], kb.w, d3)))) * k_sc;
+                warp_sum4_32(d0, d1, d2, d3);
+
+                const float v_sc = fast_fp16_scale_to_f32(vsc);
+                float4 va, vb;
+                unpack_i4x8_raw(vpw, va, vb);
+                online_softmax_step_exp2_f4_sc(d0, v_sc, va, vb, m[0], l[0], o[0]);
+                online_softmax_step_exp2_f4_sc(d1, v_sc, va, vb, m[1], l[1], o[1]);
+                online_softmax_step_exp2_f4_sc(d2, v_sc, va, vb, m[2], l[2], o[2]);
+                online_softmax_step_exp2_f4_sc(d3, v_sc, va, vb, m[3], l[3], o[3]);
+            };
+
+            for (; t + 4 < t_end; t += 4) {
+                p_ksc += 32; p_vsc += 32; p_v += 128; p_kr += 32; p_kp += 96;
+                const uint16_t ksc_n = __ldg(p_ksc);
+                uint32_t klo_n = 0u, khi_n = 0u;
+                if (is_rot) { const uint2 u = __ldg(p_kr); klo_n = u.x; khi_n = u.y; }
+                else        { klo_n = __ldg(p_kp); }
+                const uint16_t vsc_n = __ldg(p_vsc);
+                const uint32_t vp_n  = __ldg(p_v);
+
+                process_cur(ksc_h, k_lo, k_hi, vsc_h, vp_w);
+
+                ksc_h = ksc_n; k_lo = klo_n; k_hi = khi_n;
+                vsc_h = vsc_n; vp_w = vp_n;
+            }
+            process_cur(ksc_h, k_lo, k_hi, vsc_h, vp_w);
+        } else {
+            for (; t < t_end; t += 4) {
+                const size_t slot = kvh_base + static_cast<size_t>(t);
+                const float4* k4 = reinterpret_cast<const float4*>(kc_f32 + slot * 256u);
+                const float4* v4 = reinterpret_cast<const float4*>(vc_f32 + slot * 256u);
+                const float4 ka = __ldg(&k4[lane * 2 + 0]);
+                const float4 kb = __ldg(&k4[lane * 2 + 1]);
+                const float4 va = __ldg(&v4[lane * 2 + 0]);
+                const float4 vb = __ldg(&v4[lane * 2 + 1]);
+
+                float d0 = fmaf(q_r[0][0], ka.x, fmaf(q_r[0][1], ka.y, fmaf(q_r[0][2], ka.z, q_r[0][3] * ka.w)));
+                d0 = fmaf(q_r[0][4], kb.x, fmaf(q_r[0][5], kb.y, fmaf(q_r[0][6], kb.z, fmaf(q_r[0][7], kb.w, d0))));
+                float d1 = fmaf(q_r[1][0], ka.x, fmaf(q_r[1][1], ka.y, fmaf(q_r[1][2], ka.z, q_r[1][3] * ka.w)));
+                d1 = fmaf(q_r[1][4], kb.x, fmaf(q_r[1][5], kb.y, fmaf(q_r[1][6], kb.z, fmaf(q_r[1][7], kb.w, d1))));
+                float d2 = fmaf(q_r[2][0], ka.x, fmaf(q_r[2][1], ka.y, fmaf(q_r[2][2], ka.z, q_r[2][3] * ka.w)));
+                d2 = fmaf(q_r[2][4], kb.x, fmaf(q_r[2][5], kb.y, fmaf(q_r[2][6], kb.z, fmaf(q_r[2][7], kb.w, d2))));
+                float d3 = fmaf(q_r[3][0], ka.x, fmaf(q_r[3][1], ka.y, fmaf(q_r[3][2], ka.z, q_r[3][3] * ka.w)));
+                d3 = fmaf(q_r[3][4], kb.x, fmaf(q_r[3][5], kb.y, fmaf(q_r[3][6], kb.z, fmaf(q_r[3][7], kb.w, d3))));
+                warp_sum4_32(d0, d1, d2, d3);
+
+                online_softmax_step_exp2_f4_sc(d0, 1.0f, va, vb, m[0], l[0], o[0]);
+                online_softmax_step_exp2_f4_sc(d1, 1.0f, va, vb, m[1], l[1], o[1]);
+                online_softmax_step_exp2_f4_sc(d2, 1.0f, va, vb, m[2], l[2], o[2]);
+                online_softmax_step_exp2_f4_sc(d3, 1.0f, va, vb, m[3], l[3], o[3]);
+            }
+        }
+    }
+
+    // Merge 4 warps sequentially for g = 0..3
+    for (int g = 0; g < 4; ++g) {
+        sm_o[warp][0][lane] = make_float4(o[g][0], o[g][1], o[g][2], o[g][3]);
+        sm_o[warp][1][lane] = make_float4(o[g][4], o[g][5], o[g][6], o[g][7]);
+        if (lane == 0) {
+            sm_m[warp] = m[g];
+            sm_l[warp] = l[g];
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const size_t bh = b_base + static_cast<size_t>(g);
+            const float m_max = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+            float om[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float l_tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float lw_i = sm_l[w];
+                if (lw_i > 0.0f) {
+                    const float sc = exp2f(sm_m[w] - m_max);
+                    l_tot = fmaf(lw_i, sc, l_tot);
+                    const float4 pa = sm_o[w][0][lane];
+                    const float4 pb = sm_o[w][1][lane];
+                    om[0] = fmaf(pa.x, sc, om[0]); om[1] = fmaf(pa.y, sc, om[1]);
+                    om[2] = fmaf(pa.z, sc, om[2]); om[3] = fmaf(pa.w, sc, om[3]);
+                    om[4] = fmaf(pb.x, sc, om[4]); om[5] = fmaf(pb.y, sc, om[5]);
+                    om[6] = fmaf(pb.z, sc, om[6]); om[7] = fmaf(pb.w, sc, om[7]);
+                }
+            }
+            if (num_splits == 1) {
+                const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                store_gated_out_d256(out, attn_gate, bh * 256u, lane, inv_l, om);
+            } else {
+                const size_t p_idx = bh * static_cast<size_t>(num_splits) + sp;
+                float* po_dst = part_o + p_idx * 256u + lane * 8;
+                *reinterpret_cast<float4*>(po_dst + 0) = make_float4(om[0], om[1], om[2], om[3]);
+                *reinterpret_cast<float4*>(po_dst + 4) = make_float4(om[4], om[5], om[6], om[7]);
+                if (lane == 0) {
+                    part_m[p_idx] = m_max;
+                    part_l[p_idx] = l_tot;
+                }
             }
         }
         __syncthreads();
-
-        const int tok_limit = min(t_end, len_b);
-        const int n_tok = min(8, tok_limit - t0);
-        for (int j = 0; j < n_tok; ++j) {
-            const float4 ka = Ks[j][0][lane];
-            const float4 kb = Ks[j][1][lane];
-            float dot = fmaf(q_reg[0], ka.x, fmaf(q_reg[1], ka.y, fmaf(q_reg[2], ka.z, q_reg[3] * ka.w)));
-            dot = fmaf(q_reg[4], kb.x, fmaf(q_reg[5], kb.y, fmaf(q_reg[6], kb.z, fmaf(q_reg[7], kb.w, dot))));
-            dot = warp_sum_32(dot);
-            online_softmax_step_exp2_f4(dot, Vs[j][0][lane], Vs[j][1][lane], m, l, o);
-        }
-        __syncthreads();
-    }
-
-    if (num_splits == 1) {
-        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        store_gated_out_d256(out, attn_gate, bh * 256u, lane, inv_l, o);
-    } else {
-        const size_t p_idx = bh * static_cast<size_t>(num_splits) + sp;
-        float* po_dst = part_o + p_idx * 256u + lane * 8;
-        *reinterpret_cast<float4*>(po_dst + 0) = make_float4(o[0], o[1], o[2], o[3]);
-        *reinterpret_cast<float4*>(po_dst + 4) = make_float4(o[4], o[5], o[6], o[7]);
-        if (lane == 0) {
-            part_m[p_idx] = m;
-            part_l[p_idx] = l;
-        }
     }
 }
 
 // 5. GQA-4:1 Causal Online-Softmax Flash-Prefill (C queries starting at start_pos, D = 256)
-//    grid = dim3(nKV, (C + 3) / 4), block = 512 (16 warps = 4 queries x 4 GQA heads)
+//    grid = dim3(nKV, (C + 7) / 8), block = 256 (8 warps = 8 queries x 4 GQA heads/warp in regs!)
 //    Smem = Ks[8][2][32] + Vs[8][2][32] = 16 KiB (>= 2 CTAs/SMM, 0 B spill)
 template <bool HYBRID>
-__global__ void __launch_bounds__(512, 2)
+__global__ void __launch_bounds__(256, 2)
 k_attention_prefill_d256(const float* __restrict__ q,
                          HybridKvPointers kv,
                          const float* __restrict__ kc_f32,
@@ -1248,46 +1445,69 @@ k_attention_prefill_d256(const float* __restrict__ q,
     __shared__ float4 Ks[8][2][32];
     __shared__ float4 Vs[8][2][32];
 
-    const int kvh     = blockIdx.x;
-    const int c_base  = blockIdx.y * 4;
-    const int warp    = threadIdx.x >> 5; // 0..15
+    const int c_base  = blockIdx.x * 8;
+    const int kvh     = blockIdx.y;
+    const int warp    = threadIdx.x >> 5; // 0..7 -> query index within tile
     const int lane    = threadIdx.x & 31;
-    const int q_local = warp >> 2;        // 0..3
-    const int g       = warp & 3;         // 0..3
-    const int c       = c_base + q_local;
-    const int h       = kvh * 4 + g;
+    const int c       = c_base + warp;
+    const int h0      = kvh * 4;
     const bool active = (c < C);
-    const size_t ch   = static_cast<size_t>(c) * static_cast<size_t>(nH) + static_cast<size_t>(h);
+    const size_t c_base_h = static_cast<size_t>(c) * static_cast<size_t>(nH) + static_cast<size_t>(h0);
 
-    float q_reg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float q_r[4][8];
     if (active) {
-        const float4* q4 = reinterpret_cast<const float4*>(q + ch * 256u);
-        const float4 qa  = __ldg(&q4[lane * 2 + 0]);
-        const float4 qb  = __ldg(&q4[lane * 2 + 1]);
-        q_reg[0] = qa.x * kScaleLog2; q_reg[1] = qa.y * kScaleLog2;
-        q_reg[2] = qa.z * kScaleLog2; q_reg[3] = qa.w * kScaleLog2;
-        q_reg[4] = qb.x * kScaleLog2; q_reg[5] = qb.y * kScaleLog2;
-        q_reg[6] = qb.z * kScaleLog2; q_reg[7] = qb.w * kScaleLog2;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4* q4 = reinterpret_cast<const float4*>(q + (c_base_h + static_cast<size_t>(g)) * 256u);
+            const float4 qa  = __ldg(&q4[lane * 2 + 0]);
+            const float4 qb  = __ldg(&q4[lane * 2 + 1]);
+            if constexpr (HYBRID) {
+                if (lane < 8) {
+                    q_r[g][0] = qa.x * kScaleLog2; q_r[g][1] = qa.y * kScaleLog2;
+                    q_r[g][2] = qa.z * kScaleLog2; q_r[g][3] = qa.w * kScaleLog2;
+                    q_r[g][4] = qb.x * kScaleLog2; q_r[g][5] = qb.y * kScaleLog2;
+                    q_r[g][6] = qb.z * kScaleLog2; q_r[g][7] = qb.w * kScaleLog2;
+                } else {
+                    q_r[g][0] = qa.x * kScaleLog2; q_r[g][1] = qa.z * kScaleLog2;
+                    q_r[g][2] = qb.x * kScaleLog2; q_r[g][3] = qb.z * kScaleLog2;
+                    q_r[g][4] = qa.y * kScaleLog2; q_r[g][5] = qa.w * kScaleLog2;
+                    q_r[g][6] = qb.y * kScaleLog2; q_r[g][7] = qb.w * kScaleLog2;
+                }
+            } else {
+                q_r[g][0] = qa.x * kScaleLog2; q_r[g][1] = qa.y * kScaleLog2;
+                q_r[g][2] = qa.z * kScaleLog2; q_r[g][3] = qa.w * kScaleLog2;
+                q_r[g][4] = qb.x * kScaleLog2; q_r[g][5] = qb.y * kScaleLog2;
+                q_r[g][6] = qb.z * kScaleLog2; q_r[g][7] = qb.w * kScaleLog2;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) q_r[g][i] = 0.0f;
     }
 
-    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float m = -INFINITY;
-    float l = 0.0f;
+    float o[4][8];
+    float m[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[g][i] = 0.0f;
+    }
 
-    const int len_blk = start_pos + min(C, c_base + 4);
+    const int len_blk = start_pos + min(C, c_base + 8);
     const int len_c   = active ? (start_pos + c + 1) : 0;
     const size_t kvh_base = static_cast<size_t>(kvh) * static_cast<size_t>(max_seq);
 
     for (int t0 = 0; t0 < len_blk; t0 += 8) {
-        if (warp < 8) {
-            const int t_load = t0 + warp;
-            if (t_load < len_blk) {
-                float4 k0, k1, v0, v1;
-                load_kv_slot_d256_f4<HYBRID>(kv, kc_f32, vc_f32, kvh_base + static_cast<size_t>(t_load),
-                                             lane, k0, k1, v0, v1);
-                Ks[warp][0][lane] = k0; Ks[warp][1][lane] = k1;
-                Vs[warp][0][lane] = v0; Vs[warp][1][lane] = v1;
-            }
+        const int t_load = t0 + warp;
+        if (t_load < len_blk) {
+            float4 k0, k1, v0, v1;
+            load_kv_slot_d256_fast<HYBRID>(kv, kc_f32, vc_f32, kvh_base + static_cast<size_t>(t_load),
+                                           lane, k0, k1, v0, v1);
+            Ks[warp][0][lane] = k0; Ks[warp][1][lane] = k1;
+            Vs[warp][0][lane] = v0; Vs[warp][1][lane] = v1;
         }
         __syncthreads();
 
@@ -1295,17 +1515,32 @@ k_attention_prefill_d256(const float* __restrict__ q,
         for (int j = 0; j < n_tok; ++j) {
             const float4 ka = Ks[j][0][lane];
             const float4 kb = Ks[j][1][lane];
-            float dot = fmaf(q_reg[0], ka.x, fmaf(q_reg[1], ka.y, fmaf(q_reg[2], ka.z, q_reg[3] * ka.w)));
-            dot = fmaf(q_reg[4], kb.x, fmaf(q_reg[5], kb.y, fmaf(q_reg[6], kb.z, fmaf(q_reg[7], kb.w, dot))));
-            dot = warp_sum_32(dot);
-            online_softmax_step_exp2_f4(dot, Vs[j][0][lane], Vs[j][1][lane], m, l, o);
+            float d0 = fmaf(q_r[0][0], ka.x, fmaf(q_r[0][1], ka.y, fmaf(q_r[0][2], ka.z, q_r[0][3] * ka.w)));
+            d0 = fmaf(q_r[0][4], kb.x, fmaf(q_r[0][5], kb.y, fmaf(q_r[0][6], kb.z, fmaf(q_r[0][7], kb.w, d0))));
+            float d1 = fmaf(q_r[1][0], ka.x, fmaf(q_r[1][1], ka.y, fmaf(q_r[1][2], ka.z, q_r[1][3] * ka.w)));
+            d1 = fmaf(q_r[1][4], kb.x, fmaf(q_r[1][5], kb.y, fmaf(q_r[1][6], kb.z, fmaf(q_r[1][7], kb.w, d1))));
+            float d2 = fmaf(q_r[2][0], ka.x, fmaf(q_r[2][1], ka.y, fmaf(q_r[2][2], ka.z, q_r[2][3] * ka.w)));
+            d2 = fmaf(q_r[2][4], kb.x, fmaf(q_r[2][5], kb.y, fmaf(q_r[2][6], kb.z, fmaf(q_r[2][7], kb.w, d2))));
+            float d3 = fmaf(q_r[3][0], ka.x, fmaf(q_r[3][1], ka.y, fmaf(q_r[3][2], ka.z, q_r[3][3] * ka.w)));
+            d3 = fmaf(q_r[3][4], kb.x, fmaf(q_r[3][5], kb.y, fmaf(q_r[3][6], kb.z, fmaf(q_r[3][7], kb.w, d3))));
+            warp_sum4_32(d0, d1, d2, d3);
+
+            const float4 va = Vs[j][0][lane];
+            const float4 vb = Vs[j][1][lane];
+            online_softmax_step_exp2_f4_fast(d0, va, vb, m[0], l[0], o[0]);
+            online_softmax_step_exp2_f4_fast(d1, va, vb, m[1], l[1], o[1]);
+            online_softmax_step_exp2_f4_fast(d2, va, vb, m[2], l[2], o[2]);
+            online_softmax_step_exp2_f4_fast(d3, va, vb, m[3], l[3], o[3]);
         }
         __syncthreads();
     }
 
     if (active) {
-        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        store_gated_out_d256(out, attn_gate, ch * 256u, lane, inv_l, o);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float inv_l = (l[g] > 0.0f) ? (1.0f / l[g]) : 0.0f;
+            store_gated_out_d256(out, attn_gate, (c_base_h + static_cast<size_t>(g)) * 256u, lane, inv_l, o[g]);
+        }
     }
 }
 
@@ -1656,17 +1891,17 @@ static cudaError_t launch_verify_d256(const float* q,
     const int num_splits = choose_d256_splits(len_max, nKV);
     if (num_splits > 1 && (!part_o || !part_m || !part_l)) return cudaErrorInvalidValue;
 
-    const dim3 grid(nKV, num_splits);
+    const dim3 grid(B, nKV, num_splits);
     if (B == 2) {
-        k_attention_verify_d256<HYBRID, 2><<<grid, 256, 0, st>>>(
+        k_attention_verify_d256<HYBRID, 2><<<grid, 128, 0, st>>>(
             q, kv_layer, kc_layer, vc_layer, attn_gate, out, part_o, part_m, part_l,
             start_pos, max_seq, nH, num_splits);
     } else if (B == 3) {
-        k_attention_verify_d256<HYBRID, 3><<<grid, 384, 0, st>>>(
+        k_attention_verify_d256<HYBRID, 3><<<grid, 128, 0, st>>>(
             q, kv_layer, kc_layer, vc_layer, attn_gate, out, part_o, part_m, part_l,
             start_pos, max_seq, nH, num_splits);
     } else {
-        k_attention_verify_d256<HYBRID, 4><<<grid, 512, 0, st>>>(
+        k_attention_verify_d256<HYBRID, 4><<<grid, 128, 0, st>>>(
             q, kv_layer, kc_layer, vc_layer, attn_gate, out, part_o, part_m, part_l,
             start_pos, max_seq, nH, num_splits);
     }
@@ -1722,8 +1957,8 @@ cudaError_t attention_prefill_d256_hybrid_v3(const float* q,
             q, kv_layer, nullptr, nullptr, attn_gate, out, start_pos, max_seq, nH, nKV);
         return cudaGetLastError();
     }
-    const dim3 grid(nKV, (C + 3) / 4);
-    k_attention_prefill_d256<true><<<grid, 512, 0, st>>>(
+    const dim3 grid((C + 7) / 8, nKV);
+    k_attention_prefill_d256<true><<<grid, 256, 0, st>>>(
         q, kv_layer, nullptr, nullptr, attn_gate, out, start_pos, C, max_seq, nH);
     return cudaGetLastError();
 }
@@ -1744,8 +1979,8 @@ cudaError_t attention_prefill_d256_f32_v3(const float* q,
             q, dummy, kc_layer, vc_layer, attn_gate, out, start_pos, max_seq, nH, nKV);
         return cudaGetLastError();
     }
-    const dim3 grid(nKV, (C + 3) / 4);
-    k_attention_prefill_d256<false><<<grid, 512, 0, st>>>(
+    const dim3 grid((C + 7) / 8, nKV);
+    k_attention_prefill_d256<false><<<grid, 256, 0, st>>>(
         q, dummy, kc_layer, vc_layer, attn_gate, out, start_pos, C, max_seq, nH);
     return cudaGetLastError();
 }
@@ -1780,14 +2015,14 @@ int qwen35_kernels_check_attrs(bool verbose,
         {"attn_decode_d256_hybrid",         (const void*)k_attention_decode_d256<true>,               128, 0},
         {"attn_decode_d256_f32",            (const void*)k_attention_decode_d256<false>,              128, 0},
         {"attn_combine_d256",               (const void*)k_attention_combine_d256,                     32, 0},
-        {"attn_verify_d256_hybrid_b2",      (const void*)k_attention_verify_d256<true,  2>,           256, 0},
-        {"attn_verify_d256_hybrid_b3",      (const void*)k_attention_verify_d256<true,  3>,           384, 0},
-        {"attn_verify_d256_hybrid_b4",      (const void*)k_attention_verify_d256<true,  4>,           512, 0},
-        {"attn_verify_d256_f32_b2",         (const void*)k_attention_verify_d256<false, 2>,           256, 0},
-        {"attn_verify_d256_f32_b3",         (const void*)k_attention_verify_d256<false, 3>,           384, 0},
-        {"attn_verify_d256_f32_b4",         (const void*)k_attention_verify_d256<false, 4>,           512, 0},
-        {"attn_prefill_d256_hybrid",        (const void*)k_attention_prefill_d256<true>,              512, 0},
-        {"attn_prefill_d256_f32",           (const void*)k_attention_prefill_d256<false>,             512, 0},
+        {"attn_verify_d256_hybrid_b2",      (const void*)k_attention_verify_d256<true,  2>,           128, 0},
+        {"attn_verify_d256_hybrid_b3",      (const void*)k_attention_verify_d256<true,  3>,           128, 0},
+        {"attn_verify_d256_hybrid_b4",      (const void*)k_attention_verify_d256<true,  4>,           128, 0},
+        {"attn_verify_d256_f32_b2",         (const void*)k_attention_verify_d256<false, 2>,           128, 0},
+        {"attn_verify_d256_f32_b3",         (const void*)k_attention_verify_d256<false, 3>,           128, 0},
+        {"attn_verify_d256_f32_b4",         (const void*)k_attention_verify_d256<false, 4>,           128, 0},
+        {"attn_prefill_d256_hybrid",        (const void*)k_attention_prefill_d256<true>,              256, 0},
+        {"attn_prefill_d256_f32",           (const void*)k_attention_prefill_d256<false>,             256, 0},
     };
 
     size_t max_local = 0;

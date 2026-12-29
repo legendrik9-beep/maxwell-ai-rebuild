@@ -48,13 +48,17 @@ cudaError_t gemv_v3_f32(const V3WeightView& w, const float* x,
                         const float* norm_w, const float* resid, float* y,
                         int M, int K, float eps = 1e-6f, cudaStream_t st = 0);
 
+cudaError_t gemv_pair_v3_f32(const V3WeightView& w0, const V3WeightView& w1,
+                             const float* x, float* y0, float* y1,
+                             int M0, int M1, int K, cudaStream_t st = 0);
+
 cudaError_t gateup_swiglu_v3_f32(const V3WeightView& gate_w, const V3WeightView& up_w,
                                  const float* x, const float* norm_w, float* out,
                                  int M, int K, float eps = 1e-6f, cudaStream_t st = 0);
 
 // ============================================================================
 // 4. Multi-Vector SpecDec GEMV (B in {2, 3, 4}) for K in {2560, 4096, 9216, ...}
-//    - No H <= 2048 limit; register-resident K-segmentation with <= 25.6 KiB Smem.
+//    - No H <= 2048 limit; register-resident K-segmentation with <= 32 KiB Smem.
 //    - Optional residual epilog y[b, row] = resid[b, row] + acc (resid may alias y).
 // ============================================================================
 cudaError_t gemv_v3_multi_f32(const V3WeightView& w, const float* x,
@@ -68,21 +72,40 @@ cudaError_t gateup_swiglu_v3_multi_f32(const V3WeightView& gate_w, const V3Weigh
 // ============================================================================
 // 5. Chunked-Prefill Tiled GEMM: C[N, M] = X[N, K] * W[M, K]^T [+ resid[N, M]]
 //    - Supports FP32, FP16, IQ3_300, NF3_K32, Q4_K32, Q5_K32, Q5_S32_F16.
-//    - BM=64, BN=32, BK=32, 128 threads, <= 14 KiB Smem, >= 2 CTAs/SMM, 0 B spill.
+//    - N <= 32: BM=64, BN=32, BK=32, 128 threads, <= 14 KiB Smem.
+//    - N > 32 (IQ3_300, Q4_K32): BM=128, BN=64, BK=32, 256 threads, <= 28 KiB Smem.
+//    - Fused gemm_gateup_swiglu_v3_f32 for IQ3_300 & Q4_K32 (64 gate + 64 up in As).
 // ============================================================================
 cudaError_t gemm_v3_f32(const V3WeightView& w, const float* x, float* y,
                         const float* resid, int M, int N, int K, cudaStream_t st = 0);
 
+cudaError_t gemm_gateup_swiglu_v3_f32(const V3WeightView& gate_w, const V3WeightView& up_w,
+                                      const float* x, float* out,
+                                      int M, int N, int K, cudaStream_t st = 0);
+
 // ============================================================================
 // 6. TIERED_VOCAB LM Head (B = 1 and B = 2..4 SpecDec)
-//    - Tier-H (Q5_K32) + Tier-L (NF3_K32) with inv_map scatter to logits[V] / [B, V].
-//    - Optional fused argmax for B = 1 (pass out_argmax != nullptr, or nullptr to skip).
+//    - Persistent CTA Tier-H (Q5_K32) + Tier-L (NF3_K32) with inv_map scatter.
+//    - Optional fused argmax (out_argmax != nullptr, argmax_scratch != nullptr)
+//      and optional write_logits = false to skip DRAM logit writes in greedy mode.
 // ============================================================================
+static constexpr int kLmHeadMaxPartials = 64;
+struct LmHeadArgmaxScratch {
+    float val[4][kLmHeadMaxPartials];
+    int   idx[4][kLmHeadMaxPartials];
+};
+
 cudaError_t lmhead_tiered_v3_f32(const V3WeightView& w, const float* xn,
-                                 float* logits, int V, int K, cudaStream_t st = 0);
+                                 float* logits, int V, int K, cudaStream_t st = 0,
+                                 int* out_argmax = nullptr,
+                                 LmHeadArgmaxScratch* argmax_scratch = nullptr,
+                                 bool write_logits = true);
 
 cudaError_t lmhead_tiered_v3_multi_f32(const V3WeightView& w, const float* xn,
-                                       float* logits, int V, int K, int B, cudaStream_t st = 0);
+                                       float* logits, int V, int K, int B, cudaStream_t st = 0,
+                                       int* out_argmax = nullptr,
+                                       LmHeadArgmaxScratch* argmax_scratch = nullptr,
+                                       bool write_logits = true);
 
 // ============================================================================
 // 7. Kernel Attributes, Spill & Occupancy Verification

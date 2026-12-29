@@ -586,13 +586,60 @@ bool test_gemm_and_tiered_lmhead(Rng& rng) {
     float e1 = max_abs_diff(std::vector<float>(hlog.begin(), hlog.begin() + V),
                             std::vector<float>(href_log.begin(), href_log.begin() + V));
 
-    CUDA_CHECK(mxw_cuda::lmhead_tiered_v3_multi_f32(tv.view(), dxn, dlog, V, K, 4));
+    // Verify fused argmax (with and without write_logits)
+    int* d_arg = nullptr;
+    mxw_cuda::LmHeadArgmaxScratch* d_scr = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_arg, 4 * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_scr, sizeof(mxw_cuda::LmHeadArgmaxScratch)));
+    CUDA_CHECK(mxw_cuda::lmhead_tiered_v3_f32(tv.view(), dxn, nullptr, V, K, 0, d_arg, d_scr, false));
+    int h_arg[4] = {-1, -1, -1, -1};
+    CUDA_CHECK(cudaMemcpy(h_arg, d_arg, sizeof(int), cudaMemcpyDeviceToHost));
+    int ref_arg0 = 0;
+    for (int i = 1; i < V; ++i) if (href_log[i] > href_log[ref_arg0]) ref_arg0 = i;
+
+    CUDA_CHECK(mxw_cuda::lmhead_tiered_v3_multi_f32(tv.view(), dxn, dlog, V, K, 4, 0, d_arg, d_scr, true));
     CUDA_CHECK(cudaMemcpy(hlog.data(), dlog, 4 * V * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_arg, d_arg, 4 * sizeof(int), cudaMemcpyDeviceToHost));
     for (int b = 0; b < 4; ++b) cpu_matvec(tv, hxn.data() + b * K, href_log.data() + b * V);
     float e4 = max_abs_diff(hlog, href_log);
-    std::printf("  lmhead_tiered_v3 (V=%d, tier_h=%d): B=1 err=%.2e  B=4 err=%.2e\n", V, tier_h, e1, e4);
-    cudaFree(dxn); cudaFree(dlog);
-    if (e1 > 2e-3f || e4 > 2e-3f) return false;
+    bool arg_ok = true;
+    for (int b = 0; b < 4; ++b) {
+        int best = 0;
+        for (int i = 1; i < V; ++i) if (href_log[b * V + i] > href_log[b * V + best]) best = i;
+        if (h_arg[b] != best) arg_ok = false;
+    }
+    std::printf("  lmhead_tiered_v3 (V=%d, tier_h=%d): B=1 err=%.2e  B=4 err=%.2e  fused_argmax=%s\n",
+                V, tier_h, e1, e4, (arg_ok ? "OK" : "MISMATCH"));
+    cudaFree(d_arg); cudaFree(d_scr); cudaFree(dxn); cudaFree(dlog);
+    if (e1 > 2e-3f || e4 > 2e-3f || !arg_ok) return false;
+
+    // Verify fused 128x64 gemm_gateup_swiglu_v3_f32 (IQ3_300 & Q4_K32, N=64, M=128, K=2560)
+    for (int dt : {MXW_DTYPE_IQ3_300, MXW_DTYPE_Q4_K32}) {
+        const int M = 128, N = 64, K2 = 2560;
+        HostDevMatrix mg, mu;
+        fill_random_matrix(mg, dt, M, K2, rng);
+        fill_random_matrix(mu, dt, M, K2, rng);
+        std::vector<float> hx2(N * K2), hout(N * M), href_out(N * M), hg(M), hu(M);
+        for (float& v : hx2) v = rng.f32(-0.5f, 0.5f);
+        float *dx2, *dout;
+        CUDA_CHECK(cudaMalloc(&dx2, N * K2 * 4));
+        CUDA_CHECK(cudaMalloc(&dout, N * M * 4));
+        CUDA_CHECK(cudaMemcpy(dx2, hx2.data(), N * K2 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(mxw_cuda::gemm_gateup_swiglu_v3_f32(mg.view(), mu.view(), dx2, dout, M, N, K2));
+        CUDA_CHECK(cudaMemcpy(hout.data(), dout, N * M * 4, cudaMemcpyDeviceToHost));
+        for (int n = 0; n < N; ++n) {
+            cpu_matvec(mg, hx2.data() + n * K2, hg.data());
+            cpu_matvec(mu, hx2.data() + n * K2, hu.data());
+            for (int m = 0; m < M; ++m) {
+                const float sg = hg[m] / (1.0f + std::exp(-hg[m]));
+                href_out[n * M + m] = sg * hu[m];
+            }
+        }
+        const float eg = max_abs_diff(hout, href_out);
+        std::printf("  gemm_gateup_swiglu_v3 %-8s N=64 M=128 K=2560 max_err=%.2e\n", dtype_name(dt), eg);
+        cudaFree(dx2); cudaFree(dout);
+        if (eg > 2e-3f) return false;
+    }
     std::printf("  PASS\n");
     return true;
 }
@@ -611,7 +658,6 @@ void run_benchmarks(Rng& rng) {
         CUDA_CHECK(cudaMalloc(&dx, static_cast<size_t>(B) * K * 4));
         CUDA_CHECK(cudaMalloc(&dy, static_cast<size_t>(B) * M * 4));
         CUDA_CHECK(cudaMemset(dx, 0, static_cast<size_t>(B) * K * 4));
-        // Warmup
         for (int i = 0; i < 5; ++i) {
             if (B == 1) mxw_cuda::gemv_v3_f32(mat.view(), dx, nullptr, nullptr, dy, M, K);
             else        mxw_cuda::gemv_v3_multi_f32(mat.view(), dx, nullptr, dy, M, K, B);
@@ -629,7 +675,7 @@ void run_benchmarks(Rng& rng) {
         ms /= iters;
         const double bytes = static_cast<double>(mat.h0.size() + mat.h1.size() + mat.h2.size());
         const double gbs = (bytes / 1e9) / (ms / 1e3);
-        std::printf("  %-34s  %6.3f ms   %5.2f GB/s\n", label, ms, gbs);
+        std::printf("  %-38s  %6.3f ms   %5.2f GB/s\n", label, ms, gbs);
         cudaFree(dx); cudaFree(dy);
     };
 
@@ -641,11 +687,84 @@ void run_benchmarks(Rng& rng) {
     bench_gemv(MXW_DTYPE_IQ3_300,    2560, 9216, 4, "GEMV B=4 IQ3_300    [2560x9216]");
     bench_gemv(MXW_DTYPE_Q4_K32,     4096, 2560, 4, "GEMV B=4 Q4_K32     [4096x2560]");
 
-    // Prefill GEMM N=64
+    // GateUp SwiGLU B=1,2,3,4
+    {
+        const int M = 9216, K = 2560;
+        HostDevMatrix mg, mu;
+        fill_random_matrix(mg, MXW_DTYPE_IQ3_300, M, K, rng);
+        fill_random_matrix(mu, MXW_DTYPE_IQ3_300, M, K, rng);
+        float *dx, *dy;
+        CUDA_CHECK(cudaMalloc(&dx, static_cast<size_t>(4) * K * 4));
+        CUDA_CHECK(cudaMalloc(&dy, static_cast<size_t>(4) * M * 4));
+        CUDA_CHECK(cudaMemset(dx, 0, static_cast<size_t>(4) * K * 4));
+        const double bytes = static_cast<double>(mg.h0.size() + mg.h1.size() + mg.h2.size() +
+                                                 mu.h0.size() + mu.h1.size() + mu.h2.size());
+        for (int B : {1, 2, 3, 4}) {
+            for (int i = 0; i < 3; ++i) {
+                if (B == 1) mxw_cuda::gateup_swiglu_v3_f32(mg.view(), mu.view(), dx, nullptr, dy, M, K);
+                else        mxw_cuda::gateup_swiglu_v3_multi_f32(mg.view(), mu.view(), dx, dy, M, K, B);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev0));
+            for (int i = 0; i < 20; ++i) {
+                if (B == 1) mxw_cuda::gateup_swiglu_v3_f32(mg.view(), mu.view(), dx, nullptr, dy, M, K);
+                else        mxw_cuda::gateup_swiglu_v3_multi_f32(mg.view(), mu.view(), dx, dy, M, K, B);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            ms /= 20;
+            std::printf("  GateUp SwiGLU B=%d IQ3_300 [9216x2560]   %6.3f ms   %5.2f GB/s\n",
+                        B, ms, (bytes / 1e9) / (ms / 1e3));
+        }
+        cudaFree(dx); cudaFree(dy);
+    }
+
+    // TIERED_VOCAB LM-Head (V=248320, tier_h=32768, K=2560)
+    {
+        const int V = 248320, tier_h = 32768, K = 2560;
+        HostDevMatrix tv;
+        fill_random_matrix(tv, MXW_DTYPE_TIERED_VOCAB, V, K, rng, tier_h);
+        float *dx, *dlog;
+        int* d_arg;
+        mxw_cuda::LmHeadArgmaxScratch* d_scr;
+        CUDA_CHECK(cudaMalloc(&dx, static_cast<size_t>(4) * K * 4));
+        CUDA_CHECK(cudaMalloc(&dlog, static_cast<size_t>(4) * V * 4));
+        CUDA_CHECK(cudaMalloc(&d_arg, 4 * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_scr, sizeof(mxw_cuda::LmHeadArgmaxScratch)));
+        CUDA_CHECK(cudaMemset(dx, 0, static_cast<size_t>(4) * K * 4));
+        const double bytes = static_cast<double>(tv.h0.size());
+        for (int B : {1, 2, 3, 4}) {
+            for (bool wlog : {true, false}) {
+                for (int i = 0; i < 2; ++i) {
+                    if (B == 1) mxw_cuda::lmhead_tiered_v3_f32(tv.view(), dx, wlog ? dlog : nullptr, V, K, 0, d_arg, d_scr, wlog);
+                    else        mxw_cuda::lmhead_tiered_v3_multi_f32(tv.view(), dx, wlog ? dlog : nullptr, V, K, B, 0, d_arg, d_scr, wlog);
+                }
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaEventRecord(ev0));
+                for (int i = 0; i < 5; ++i) {
+                    if (B == 1) mxw_cuda::lmhead_tiered_v3_f32(tv.view(), dx, wlog ? dlog : nullptr, V, K, 0, d_arg, d_scr, wlog);
+                    else        mxw_cuda::lmhead_tiered_v3_multi_f32(tv.view(), dx, wlog ? dlog : nullptr, V, K, B, 0, d_arg, d_scr, wlog);
+                }
+                CUDA_CHECK(cudaEventRecord(ev1));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                ms /= 5;
+                std::printf("  LMHead B=%d wlog=%d [248320x2560]         %6.3f ms   %5.2f GB/s\n",
+                            B, wlog ? 1 : 0, ms, (bytes / 1e9) / (ms / 1e3));
+            }
+        }
+        cudaFree(dx); cudaFree(dlog); cudaFree(d_arg); cudaFree(d_scr);
+    }
+
+    // Prefill GEMM N=128 & Fused GateUp SwiGLU N=128
     for (int dt : {MXW_DTYPE_IQ3_300, MXW_DTYPE_Q4_K32}) {
-        const int M = 9216, N = 64, K = 2560;
-        HostDevMatrix mat;
+        const int M = 9216, N = 128, K = 2560;
+        HostDevMatrix mat, mat2;
         fill_random_matrix(mat, dt, M, K, rng);
+        fill_random_matrix(mat2, dt, M, K, rng);
         float *dx, *dy;
         CUDA_CHECK(cudaMalloc(&dx, static_cast<size_t>(N) * K * 4));
         CUDA_CHECK(cudaMalloc(&dy, static_cast<size_t>(N) * M * 4));
@@ -653,14 +772,25 @@ void run_benchmarks(Rng& rng) {
         for (int i = 0; i < 3; ++i) mxw_cuda::gemm_v3_f32(mat.view(), dx, dy, nullptr, M, N, K);
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaEventRecord(ev0));
-        for (int i = 0; i < 15; ++i) mxw_cuda::gemm_v3_f32(mat.view(), dx, dy, nullptr, M, N, K);
+        for (int i = 0; i < 10; ++i) mxw_cuda::gemm_v3_f32(mat.view(), dx, dy, nullptr, M, N, K);
         CUDA_CHECK(cudaEventRecord(ev1));
         CUDA_CHECK(cudaEventSynchronize(ev1));
         float ms = 0.0f;
         CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-        ms /= 15;
+        ms /= 10;
         const double gflops = (2.0 * M * N * K / 1e9) / (ms / 1e3);
-        std::printf("  GEMM N=64 %-10s [9216x2560]     %6.3f ms   %6.1f GFLOP/s\n", dtype_name(dt), ms, gflops);
+        std::printf("  GEMM N=128 %-10s [9216x2560]        %6.3f ms   %6.1f GFLOP/s\n", dtype_name(dt), ms, gflops);
+
+        for (int i = 0; i < 3; ++i) mxw_cuda::gemm_gateup_swiglu_v3_f32(mat.view(), mat2.view(), dx, dy, M, N, K);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(ev0));
+        for (int i = 0; i < 10; ++i) mxw_cuda::gemm_gateup_swiglu_v3_f32(mat.view(), mat2.view(), dx, dy, M, N, K);
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        ms /= 10;
+        const double gflops2 = (4.0 * M * N * K / 1e9) / (ms / 1e3);
+        std::printf("  GateUp-GEMM N=128 %-8s [9216x2560]   %6.3f ms   %6.1f GFLOP/s\n", dtype_name(dt), ms, gflops2);
         cudaFree(dx); cudaFree(dy);
     }
 

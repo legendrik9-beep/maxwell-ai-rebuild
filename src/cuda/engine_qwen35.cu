@@ -231,6 +231,9 @@ public:
             prefill_chunk_ = std::min<int>({static_cast<int>(cfg.prefill_chunk_size), 128, max_seq_});
         }
 
+        can_verify_batch_ = (num_ssm_ == 0 || (lin_nk_ == 16 && lin_nv_ == 32 && lin_dk_ == 128 && lin_dv_ == 128)) &&
+                            (num_full_attn_ == 0 || (nH_ == nKV_ * 4));
+
         // ---- Compute exact single-arena byte budget ----
         auto au = [](size_t n) { return mxw_cuda::DeviceArena::align_up(n); };
 
@@ -289,7 +292,7 @@ public:
             act_bytes += au(static_cast<size_t>(nH_) * max_splits * sizeof(float));      // d_part_m_
             act_bytes += au(static_cast<size_t>(nH_) * max_splits * sizeof(float));      // d_part_l_
             act_bytes += au(static_cast<size_t>(mxw_cuda::kQwen35AttnRotPairs) * sizeof(double)); // d_inv_freq_
-            const size_t cs_rows = static_cast<size_t>(std::max(1, prefill_chunk_));
+            const size_t cs_rows = static_cast<size_t>(std::max({4, prefill_chunk_}));
             act_bytes += au(cs_rows * static_cast<size_t>(mxw_cuda::kQwen35AttnRotDim) * sizeof(float)); // d_cs_
         }
         act_bytes += au(static_cast<size_t>(I_) * sizeof(float));            // d_ffn_
@@ -298,33 +301,64 @@ public:
         act_bytes += au(static_cast<size_t>(max_seq_) * sizeof(uint32_t));   // d_pen_tokens_
         act_bytes += au(sizeof(int));                                        // d_argmax_
         act_bytes += au(sizeof(int));                                        // d_sample_
+        act_bytes += au(4u * sizeof(int));                                   // d_vsample_
+        act_bytes += au(sizeof(mxw_cuda::LmHeadArgmaxScratch));              // d_lmhead_scratch_
         act_bytes += au(sizeof(mxw_cuda::SampleScratch));                    // d_sample_scratch_
 
-        // Prefill persistent + Union-Slab (p_slab)
-        size_t pslab_bytes = 0;
-        if (prefill_chunk_ >= 8) {
-            const size_t C = static_cast<size_t>(prefill_chunk_);
-            act_bytes += au(C * static_cast<size_t>(H_) * sizeof(float));    // d_px_
-            act_bytes += au(C * static_cast<size_t>(H_) * sizeof(float));    // d_pxn_
+        // Dedicated persistent SpecDec Verify Rollback-Log buffers (must survive verify -> commit!)
+        if (can_verify_batch_ && num_ssm_ > 0) {
+            act_bytes += au(static_cast<size_t>(num_ssm_) * mxw_cuda::kQwen35ConvRingRows *
+                            static_cast<size_t>(lin_conv_dim_) * sizeof(float)); // d_verify_conv_ring_
+            act_bytes += au(static_cast<size_t>(num_ssm_) * 4u *
+                            static_cast<size_t>(lin_conv_dim_) * sizeof(float)); // d_verify_replay_qkv_
+            act_bytes += au(static_cast<size_t>(num_ssm_) * 4u *
+                            static_cast<size_t>(2 * lin_nv_) * sizeof(float));   // d_verify_replay_ba_
+            act_bytes += au(static_cast<size_t>(num_ssm_) * static_cast<size_t>(lin_nv_) * sizeof(float)); // d_ssm_a_log_all_
+            act_bytes += au(static_cast<size_t>(num_ssm_) * static_cast<size_t>(lin_nv_) * sizeof(float)); // d_ssm_dt_bias_all_
+        }
 
-            size_t slab_deltanet = 0;
-            if (num_ssm_ > 0) {
-                slab_deltanet += au(C * static_cast<size_t>(lin_conv_dim_) * sizeof(float)); // d_pqkv_
-                slab_deltanet += au(C * static_cast<size_t>(lin_val_dim_)  * sizeof(float)); // d_pz_
-                slab_deltanet += au(C * static_cast<size_t>(2 * lin_nv_)   * sizeof(float)); // d_pba_
-                slab_deltanet += au(C * static_cast<size_t>(lin_val_dim_)  * sizeof(float)); // d_pssm_out_
+        // Prefill + Verify shared persistent & Union-Slab (d_px_, d_pxn_, d_pslab_)
+        size_t pslab_bytes = 0;
+        const size_t px_rows = static_cast<size_t>(std::max(prefill_chunk_ >= 8 ? prefill_chunk_ : 0,
+                                                            can_verify_batch_ ? 4 : 0));
+        if (px_rows > 0) {
+            act_bytes += au(px_rows * static_cast<size_t>(H_) * sizeof(float)); // d_px_ (also d_vx_)
+            act_bytes += au(px_rows * static_cast<size_t>(H_) * sizeof(float)); // d_pxn_ (also d_vxn_)
+
+            if (prefill_chunk_ >= 8) {
+                const size_t C = static_cast<size_t>(prefill_chunk_);
+                size_t slab_deltanet = 0;
+                if (num_ssm_ > 0) {
+                    slab_deltanet += au(C * static_cast<size_t>(lin_conv_dim_) * sizeof(float));
+                    slab_deltanet += au(C * static_cast<size_t>(lin_val_dim_)  * sizeof(float));
+                    slab_deltanet += au(C * static_cast<size_t>(2 * lin_nv_)   * sizeof(float));
+                    slab_deltanet += au(C * static_cast<size_t>(lin_val_dim_)  * sizeof(float));
+                }
+                size_t slab_attn = 0;
+                if (num_full_attn_ > 0) {
+                    slab_attn += au(C * q_dim  * sizeof(float));
+                    slab_attn += au(C * q_dim  * sizeof(float));
+                    slab_attn += au(C * kv_dim * sizeof(float));
+                    slab_attn += au(C * kv_dim * sizeof(float));
+                    slab_attn += au(C * q_dim  * sizeof(float));
+                }
+                const size_t slab_ffn = au(C * static_cast<size_t>(I_) * sizeof(float)) +
+                                        au(C * static_cast<size_t>(I_) * sizeof(float));
+                pslab_bytes = std::max({pslab_bytes, slab_deltanet, slab_attn, slab_ffn});
             }
-            size_t slab_attn = 0;
-            if (num_full_attn_ > 0) {
-                slab_attn += au(C * q_dim  * sizeof(float));                 // d_pq_
-                slab_attn += au(C * q_dim  * sizeof(float));                 // d_pgate_
-                slab_attn += au(C * kv_dim * sizeof(float));                 // d_pk_
-                slab_attn += au(C * kv_dim * sizeof(float));                 // d_pv_
-                slab_attn += au(C * q_dim  * sizeof(float));                 // d_pattn_
+            if (can_verify_batch_) {
+                size_t v_ssm = (num_ssm_ > 0) ? (2u * au(4u * static_cast<size_t>(lin_val_dim_) * sizeof(float))) : 0u;
+                size_t v_attn = 0u;
+                if (num_full_attn_ > 0) {
+                    v_attn += 3u * au(4u * q_dim * sizeof(float));
+                    v_attn += 2u * au(4u * kv_dim * sizeof(float));
+                    v_attn += au(4u * static_cast<size_t>(nH_) * max_splits * D_ * sizeof(float));
+                    v_attn += 2u * au(4u * static_cast<size_t>(nH_) * max_splits * sizeof(float));
+                }
+                const size_t v_ffn = au(4u * static_cast<size_t>(I_) * sizeof(float));
+                const size_t v_log = au(4u * static_cast<size_t>(V_) * sizeof(float));
+                pslab_bytes = std::max({pslab_bytes, v_ssm, v_attn, v_ffn, v_log});
             }
-            const size_t slab_ffn = au(C * static_cast<size_t>(I_) * sizeof(float)) +
-                                    au(C * static_cast<size_t>(I_) * sizeof(float)); // d_pffn_gate_ + d_pffn_up_
-            pslab_bytes = std::max({slab_deltanet, slab_attn, slab_ffn});
             act_bytes += pslab_bytes;
         }
 
@@ -335,9 +369,9 @@ public:
         CK35(cudaStreamCreate(&stream_), "cudaStreamCreate");
 
         // Allocate pinned host buffers (0 B VRAM)
-        const size_t host_small_bytes = sizeof(int) + 2u * static_cast<size_t>(max_seq_) * sizeof(uint32_t);
+        const size_t host_small_bytes = 4u * sizeof(int) + 2u * static_cast<size_t>(max_seq_) * sizeof(uint32_t);
         CK35(cudaMallocHost(&h_scalar_, host_small_bytes), "cudaMallocHost(h_scalar)");
-        h_tokens_     = reinterpret_cast<uint32_t*>(h_scalar_ + 1);
+        h_tokens_     = reinterpret_cast<uint32_t*>(h_scalar_ + 4);
         h_pen_tokens_ = h_tokens_ + max_seq_;
         if (state_region_bytes_ > 0) {
             CK35(cudaMallocHost(&h_state_snap_, state_region_bytes_), "cudaMallocHost(h_state_snap)");
@@ -525,7 +559,7 @@ public:
             d_part_m_    = arena_.alloc_n<float>(static_cast<size_t>(nH_) * max_splits);
             d_part_l_    = arena_.alloc_n<float>(static_cast<size_t>(nH_) * max_splits);
             d_inv_freq_  = arena_.alloc_n<double>(mxw_cuda::kQwen35AttnRotPairs);
-            const size_t cs_rows = static_cast<size_t>(std::max(1, prefill_chunk_));
+            const size_t cs_rows = static_cast<size_t>(std::max({4, prefill_chunk_}));
             d_cs_        = arena_.alloc_n<float>(cs_rows * mxw_cuda::kQwen35AttnRotDim);
         }
         d_ffn_            = arena_.alloc_n<float>(I_);
@@ -534,10 +568,13 @@ public:
         d_pen_tokens_     = arena_.alloc_n<uint32_t>(max_seq_);
         d_argmax_         = arena_.alloc_n<int>(1);
         d_sample_         = arena_.alloc_n<int>(1);
+        d_vsample_        = arena_.alloc_n<int>(4);
+        d_lmhead_scratch_ = static_cast<mxw_cuda::LmHeadArgmaxScratch*>(
+            arena_.alloc(sizeof(mxw_cuda::LmHeadArgmaxScratch)));
         d_sample_scratch_ = static_cast<mxw_cuda::SampleScratch*>(arena_.alloc(sizeof(mxw_cuda::SampleScratch)));
 
         if (!d_x_ || !d_xn_ || !d_ffn_ || !d_logits_ || !d_ptok_ || !d_pen_tokens_ ||
-            !d_argmax_ || !d_sample_ || !d_sample_scratch_) {
+            !d_argmax_ || !d_sample_ || !d_vsample_ || !d_lmhead_scratch_ || !d_sample_scratch_) {
             set_err(err, "arena overflow (decode activations)");
             return false;
         }
@@ -551,38 +588,86 @@ public:
             return false;
         }
 
-        // Prefill persistent + Union-Slab views (all 256-byte aligned)
-        if (prefill_chunk_ >= 8) {
-            const size_t C = static_cast<size_t>(prefill_chunk_);
-            d_px_    = arena_.alloc_n<float>(C * H_);
-            d_pxn_   = arena_.alloc_n<float>(C * H_);
-            d_pslab_ = static_cast<char*>(arena_.alloc(pslab_bytes));
-            if (!d_px_ || !d_pxn_ || !d_pslab_) {
-                set_err(err, "arena overflow (prefill slab)");
+        // Dedicated persistent SpecDec Verify Rollback-Log buffers
+        if (can_verify_batch_ && num_ssm_ > 0) {
+            d_verify_conv_ring_  = arena_.alloc_n<float>(static_cast<size_t>(num_ssm_) * mxw_cuda::kQwen35ConvRingRows * lin_conv_dim_);
+            d_verify_replay_qkv_ = arena_.alloc_n<float>(static_cast<size_t>(num_ssm_) * 4u * lin_conv_dim_);
+            d_verify_replay_ba_  = arena_.alloc_n<float>(static_cast<size_t>(num_ssm_) * 4u * (2 * lin_nv_));
+            d_ssm_a_log_all_     = arena_.alloc_n<float>(static_cast<size_t>(num_ssm_) * lin_nv_);
+            d_ssm_dt_bias_all_   = arena_.alloc_n<float>(static_cast<size_t>(num_ssm_) * lin_nv_);
+            if (!d_verify_conv_ring_ || !d_verify_replay_qkv_ || !d_verify_replay_ba_ ||
+                !d_ssm_a_log_all_ || !d_ssm_dt_bias_all_) {
+                set_err(err, "arena overflow (verify rollback buffers)");
                 return false;
             }
-            // View 1: DeltaNet
-            if (num_ssm_ > 0) {
-                size_t off = 0;
-                d_pqkv_     = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * lin_conv_dim_ * sizeof(float));
-                d_pz_       = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * lin_val_dim_  * sizeof(float));
-                d_pba_      = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * (2 * lin_nv_) * sizeof(float));
-                d_pssm_out_ = reinterpret_cast<float*>(d_pslab_ + off);
+            // Pack contiguous A_log_all & dt_bias_all for single-launch deltanet_commit_verify_f32
+            for (int l = 0; l < L_; ++l) {
+                const auto& w = layers_[l];
+                if (w.layer_type == MXW_LAYER_GATED_DELTANET) {
+                    const size_t off_p = static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
+                    CK35(cudaMemcpyAsync(d_ssm_a_log_all_ + off_p, w.ssm_a_log,
+                                         static_cast<size_t>(lin_nv_) * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, stream_), "D2D ssm_a_log_all");
+                    CK35(cudaMemcpyAsync(d_ssm_dt_bias_all_ + off_p, w.ssm_dt_bias,
+                                         static_cast<size_t>(lin_nv_) * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, stream_), "D2D ssm_dt_bias_all");
+                }
             }
-            // View 2: Full Attention
-            if (num_full_attn_ > 0) {
-                size_t off = 0;
-                d_pq_    = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * q_dim  * sizeof(float));
-                d_pgate_ = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * q_dim  * sizeof(float));
-                d_pk_    = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * kv_dim * sizeof(float));
-                d_pv_    = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * kv_dim * sizeof(float));
-                d_pattn_ = reinterpret_cast<float*>(d_pslab_ + off);
+        }
+
+        // Prefill + Verify shared persistent & Union-Slab views (all 256-byte aligned)
+        if (px_rows > 0) {
+            d_px_    = arena_.alloc_n<float>(px_rows * H_);
+            d_pxn_   = arena_.alloc_n<float>(px_rows * H_);
+            d_pslab_ = static_cast<char*>(arena_.alloc(pslab_bytes));
+            if (!d_px_ || !d_pxn_ || !d_pslab_) {
+                set_err(err, "arena overflow (prefill/verify slab)");
+                return false;
             }
-            // View 3: SwiGLU FFN
-            {
-                size_t off = 0;
-                d_pffn_gate_ = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * I_ * sizeof(float));
-                d_pffn_up_   = reinterpret_cast<float*>(d_pslab_ + off);
+            if (prefill_chunk_ >= 8) {
+                const size_t C = static_cast<size_t>(prefill_chunk_);
+                if (num_ssm_ > 0) {
+                    size_t off = 0;
+                    d_pqkv_     = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * lin_conv_dim_ * sizeof(float));
+                    d_pz_       = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * lin_val_dim_  * sizeof(float));
+                    d_pba_      = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * (2 * lin_nv_) * sizeof(float));
+                    d_pssm_out_ = reinterpret_cast<float*>(d_pslab_ + off);
+                }
+                if (num_full_attn_ > 0) {
+                    size_t off = 0;
+                    d_pq_    = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * q_dim  * sizeof(float));
+                    d_pgate_ = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * q_dim  * sizeof(float));
+                    d_pk_    = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * kv_dim * sizeof(float));
+                    d_pv_    = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * kv_dim * sizeof(float));
+                    d_pattn_ = reinterpret_cast<float*>(d_pslab_ + off);
+                }
+                {
+                    size_t off = 0;
+                    d_pffn_gate_ = reinterpret_cast<float*>(d_pslab_ + off); off += au(C * I_ * sizeof(float));
+                    d_pffn_up_   = reinterpret_cast<float*>(d_pslab_ + off);
+                }
+            }
+            if (can_verify_batch_) {
+                d_vx_  = d_px_;
+                d_vxn_ = d_pxn_;
+                if (num_ssm_ > 0) {
+                    size_t off = 0;
+                    d_vz_       = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * lin_val_dim_ * sizeof(float));
+                    d_vssm_out_ = reinterpret_cast<float*>(d_pslab_ + off);
+                }
+                if (num_full_attn_ > 0) {
+                    size_t off = 0;
+                    d_vq_      = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * q_dim  * sizeof(float));
+                    d_vgate_   = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * q_dim  * sizeof(float));
+                    d_vk_      = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * kv_dim * sizeof(float));
+                    d_vv_      = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * kv_dim * sizeof(float));
+                    d_vattn_   = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * q_dim  * sizeof(float));
+                    d_vpart_o_ = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * static_cast<size_t>(nH_) * max_splits * D_ * sizeof(float));
+                    d_vpart_m_ = reinterpret_cast<float*>(d_pslab_ + off); off += au(4u * static_cast<size_t>(nH_) * max_splits * sizeof(float));
+                    d_vpart_l_ = reinterpret_cast<float*>(d_pslab_ + off);
+                }
+                d_vffn_    = reinterpret_cast<float*>(d_pslab_);
+                d_vlogits_ = reinterpret_cast<float*>(d_pslab_); // written ONLY after Layer L-1!
             }
         }
 
@@ -610,6 +695,24 @@ public:
 
         loaded_ = true;
         reset_kv_cache();
+        // Warm up CUDA module cubin pages during load() so lazy driver mapping does not
+        // appear as a runtime allocation after load().
+        if (can_verify_batch_) {
+            const uint32_t dummy_toks[4] = {0u, 0u, 0u, 0u};
+            const SamplingParams dummy_sp{};
+            uint32_t dummy_out[4] = {0u, 0u, 0u, 0u};
+            forward_token(0u, 0, true, nullptr);
+            reset_kv_cache();
+            for (int b = 2; b <= 4; ++b) {
+                forward_verify_sample(dummy_toks, b, 0, dummy_sp, nullptr, 0, dummy_out, nullptr);
+                reset_kv_cache();
+            }
+            if (prefill_chunk_ >= 33 && max_seq_ >= 33) {
+                std::vector<uint32_t> ptoks(33, 0u);
+                prefill(ptoks.data(), 33, 0, nullptr);
+                reset_kv_cache();
+            }
+        }
         CK35(cudaStreamSynchronize(stream_), "load sync");
         return true;
     }
@@ -630,10 +733,11 @@ public:
         snapshot_history_len_ = 0;
         sample_counter_ = 0;
         last_seed_ = ~0ull;
+        verify_pending_ = false;
     }
 
     bool save_state_snapshot() override {
-        if (!loaded_) return false;
+        if (!loaded_ || verify_pending_) return false;
         if (state_region_bytes_ > 0) {
             if (cudaMemcpyAsync(h_state_snap_, d_state_region_, state_region_bytes_,
                                 cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
@@ -661,6 +765,7 @@ public:
         sample_counter_ = snapshot_sample_counter_;
         last_seed_      = snapshot_last_seed_;
         pen_dirty_      = true;
+        verify_pending_ = false;
         return true;
     }
 
@@ -672,6 +777,7 @@ public:
         if (!loaded_) { set_err(err, "engine not loaded"); return false; }
         if (token >= static_cast<uint32_t>(V_)) { set_err(err, "token out of range"); return false; }
         if (pos >= static_cast<uint32_t>(max_seq_)) { set_err(err, "pos out of range"); return false; }
+        verify_pending_ = false;
 
         namespace K = mxw_cuda;
         cudaStream_t st = stream_;
@@ -691,8 +797,8 @@ public:
             CK35(K::rmsnorm_zc_f32(d_x_, w.in_norm, d_xn_, H_, eps_, st), "in_norm");
 
             if (w.layer_type == MXW_LAYER_GATED_DELTANET) {
-                CK35(K::gemv_v3_f32(w.ssm_in_qkv, d_xn_, nullptr, nullptr, d_qkv_, lin_conv_dim_, H_, eps_, st), "ssm_in_qkv");
-                CK35(K::gemv_v3_f32(w.ssm_in_z,   d_xn_, nullptr, nullptr, d_z_,   lin_val_dim_,  H_, eps_, st), "ssm_in_z");
+                CK35(K::gemv_pair_v3_f32(w.ssm_in_qkv, w.ssm_in_z, d_xn_, d_qkv_, d_z_,
+                                         lin_conv_dim_, lin_val_dim_, H_, st), "ssm_in_qkv_z");
                 CK35(K::gemv_v3_f32(w.ssm_in_ba,  d_xn_, nullptr, nullptr, d_ba_,  2 * lin_nv_,   H_, eps_, st), "ssm_in_ba");
 
                 float* cstate = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
@@ -707,10 +813,10 @@ public:
                 CK35(K::gemv_v3_f32(w.ssm_out_proj, d_ssm_out_, nullptr, d_x_, d_x_,
                                     H_, lin_val_dim_, eps_, st), "ssm_out_proj");
             } else {
-                CK35(K::gemv_v3_f32(w.q_proj,         d_xn_, nullptr, nullptr, d_q_,         q_dim,  H_, eps_, st), "q_proj");
-                CK35(K::gemv_v3_f32(w.attn_gate_proj, d_xn_, nullptr, nullptr, d_attn_gate_, q_dim,  H_, eps_, st), "attn_gate_proj");
-                CK35(K::gemv_v3_f32(w.k_proj,         d_xn_, nullptr, nullptr, d_k_,         kv_dim, H_, eps_, st), "k_proj");
-                CK35(K::gemv_v3_f32(w.v_proj,         d_xn_, nullptr, nullptr, d_v_,         kv_dim, H_, eps_, st), "v_proj");
+                CK35(K::gemv_pair_v3_f32(w.q_proj, w.attn_gate_proj, d_xn_, d_q_, d_attn_gate_,
+                                         q_dim, q_dim, H_, st), "q_gate_proj");
+                CK35(K::gemv_pair_v3_f32(w.k_proj, w.v_proj, d_xn_, d_k_, d_v_,
+                                         kv_dim, kv_dim, H_, st), "kv_proj");
 
                 if (kv_dtype_ == KvCacheDtype::HYBRID) {
                     const HybridKvPointers kv_l = kv_hyb_.layer_view(w.kv_idx, nKV_, max_seq_);
@@ -743,8 +849,13 @@ public:
 
         if (compute_logits) {
             CK35(K::rmsnorm_zc_f32(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_norm");
-            CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st), "lmhead_v3");
-            CK35(K::argmax_logits(d_logits_, V_, d_argmax_, st), "argmax_logits");
+            if (lm_head_.dtype == MXW_DTYPE_TIERED_VOCAB) {
+                CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st,
+                                             d_argmax_, d_lmhead_scratch_, true), "lmhead_v3");
+            } else {
+                CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st), "lmhead_v3");
+                CK35(K::argmax_logits(d_logits_, V_, d_argmax_, st), "argmax_logits");
+            }
         }
         record_token(token, pos);
         return true;
@@ -761,6 +872,7 @@ public:
         for (size_t i = 0; i < count; ++i) {
             if (tokens[i] >= static_cast<uint32_t>(V_)) { set_err(err, "token out of range"); return false; }
         }
+        verify_pending_ = false;
 
         static constexpr int kMinChunk = 8;
         if (prefill_chunk_ < kMinChunk || count < static_cast<size_t>(kMinChunk)) {
@@ -857,19 +969,30 @@ public:
                     CK35(K::gemm_v3_f32(w.o_proj, d_pattn_, d_px_, d_px_, H_, C, q_dim, st), "p_o_proj");
                 }
 
-                // SwiGLU FFN (in-place swiglu_batched on d_pffn_gate_, fused residual on down_proj)
+                // SwiGLU FFN (fused 128x64 gateup_swiglu for C > 32 on IQ3_300/Q4_K32)
                 CK35(K::rmsnorm_zc_batched_f32(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "p_post_norm");
-                CK35(K::gemm_v3_f32(w.gate_proj, d_pxn_, d_pffn_gate_, nullptr, I_, C, H_, st), "p_gate");
-                CK35(K::gemm_v3_f32(w.up_proj,   d_pxn_, d_pffn_up_,   nullptr, I_, C, H_, st), "p_up");
-                CK35(K::swiglu_batched(d_pffn_gate_, d_pffn_up_, C * I_, st), "p_swiglu");
+                if (C > 32 && w.gate_proj.dtype == w.up_proj.dtype &&
+                    (w.gate_proj.dtype == MXW_DTYPE_IQ3_300 || w.gate_proj.dtype == MXW_DTYPE_Q4_K32)) {
+                    CK35(K::gemm_gateup_swiglu_v3_f32(w.gate_proj, w.up_proj, d_pxn_, d_pffn_gate_,
+                                                      I_, C, H_, st), "p_gateup_swiglu");
+                } else {
+                    CK35(K::gemm_v3_f32(w.gate_proj, d_pxn_, d_pffn_gate_, nullptr, I_, C, H_, st), "p_gate");
+                    CK35(K::gemm_v3_f32(w.up_proj,   d_pxn_, d_pffn_up_,   nullptr, I_, C, H_, st), "p_up");
+                    CK35(K::swiglu_batched(d_pffn_gate_, d_pffn_up_, C * I_, st), "p_swiglu");
+                }
                 CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_, d_px_, d_px_, H_, C, I_, st), "p_down");
             }
 
             if (is_last) {
                 const float* last_x = d_px_ + static_cast<size_t>(C - 1) * static_cast<size_t>(H_);
                 CK35(K::rmsnorm_zc_f32(last_x, final_norm_, d_xn_, H_, eps_, st), "p_final_norm");
-                CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st), "p_lmhead_v3");
-                CK35(K::argmax_logits(d_logits_, V_, d_argmax_, st), "p_argmax");
+                if (lm_head_.dtype == MXW_DTYPE_TIERED_VOCAB) {
+                    CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st,
+                                                 d_argmax_, d_lmhead_scratch_, true), "p_lmhead_v3");
+                } else {
+                    CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st), "p_lmhead_v3");
+                    CK35(K::argmax_logits(d_logits_, V_, d_argmax_, st), "p_argmax");
+                }
             }
             off += static_cast<size_t>(C);
         }
@@ -965,7 +1088,313 @@ public:
                cudaStreamSynchronize(stream_) == cudaSuccess;
     }
 
+    bool supports_verify_batch() const override {
+        return loaded_ && can_verify_batch_;
+    }
+
+    bool forward_verify_sample(const uint32_t* tokens, int B, int pos,
+                               const SamplingParams& sp,
+                               const uint32_t* rep_history, int rep_len,
+                               uint32_t* out_sampled, std::string* err) override {
+        if (!supports_verify_batch()) { set_err(err, "verify batch not supported"); return false; }
+        if (!tokens || !out_sampled) { set_err(err, "null tokens/out_sampled"); return false; }
+        if (B < 2 || B > 4) { set_err(err, "verify B must be in {2, 3, 4}"); return false; }
+        if (pos < 0 || pos + B > max_seq_) { set_err(err, "verify pos out of range"); return false; }
+        if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f ||
+            !std::isfinite(sp.top_p) || sp.top_p < 0.0f || sp.top_p > 1.0f ||
+            !(sp.repetition_penalty > 0.0f) || !std::isfinite(sp.repetition_penalty) ||
+            !std::isfinite(sp.presence_penalty)) {
+            set_err(err, "invalid sampling parameters");
+            return false;
+        }
+        const bool penalties_active = (sp.presence_penalty != 0.0f || sp.repetition_penalty != 1.0f);
+        const bool stochastic       = (sp.temperature > 0.0f && sp.top_k != 1u);
+        const bool want_argmax      = (!stochastic && !penalties_active);
+        const bool write_logits     = (penalties_active || stochastic);
+
+        bool ok = false;
+        if (B == 2)      ok = forward_verify_batch_impl<2>(tokens, pos, want_argmax, write_logits, true, err);
+        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, want_argmax, write_logits, true, err);
+        else             ok = forward_verify_batch_impl<4>(tokens, pos, want_argmax, write_logits, true, err);
+        if (!ok) return false;
+
+        namespace K = mxw_cuda;
+        cudaStream_t st = stream_;
+
+        if (penalties_active) {
+            int base_n = 0;
+            const bool use_external = (rep_history != nullptr);
+            if (use_external) {
+                if (++seen_epoch_ == 0u) {
+                    std::fill(seen_stamp_.begin(), seen_stamp_.end(), 0u);
+                    seen_epoch_ = 1u;
+                }
+                const int rlen = std::max(0, rep_len);
+                for (int i = 0; i < rlen && base_n < max_seq_; ++i) {
+                    const uint32_t t = rep_history[i];
+                    if (t < static_cast<uint32_t>(V_) && seen_stamp_[t] != seen_epoch_) {
+                        seen_stamp_[t] = seen_epoch_;
+                        h_pen_tokens_[base_n++] = t;
+                    }
+                }
+                pen_dirty_ = true;
+            } else {
+                if (pen_dirty_ || history_len_ != pos) {
+                    if (++seen_epoch_ == 0u) {
+                        std::fill(seen_stamp_.begin(), seen_stamp_.end(), 0u);
+                        seen_epoch_ = 1u;
+                    }
+                    pen_unique_count_ = 0;
+                    const int hlen = std::min(pos, history_len_);
+                    for (int i = 0; i < hlen && pen_unique_count_ < max_seq_; ++i) {
+                        const uint32_t t = h_history_[i];
+                        if (t < static_cast<uint32_t>(V_) && seen_stamp_[t] != seen_epoch_) {
+                            seen_stamp_[t] = seen_epoch_;
+                            h_pen_tokens_[pen_unique_count_++] = t;
+                        }
+                    }
+                    pen_synced_count_ = 0;
+                    pen_dirty_ = (history_len_ != pos);
+                }
+                base_n = pen_unique_count_;
+            }
+
+            // Append speculative tokens[0..B-1] without mutating seen_stamp_ so rollback stays clean.
+            int total_n = base_n;
+            int slot_n[4] = {0, 0, 0, 0};
+            for (int b = 0; b < B; ++b) {
+                const uint32_t t = tokens[b];
+                bool seen = (seen_stamp_[t] == seen_epoch_);
+                for (int j = 0; !seen && j < b; ++j) {
+                    if (tokens[j] == t) seen = true;
+                }
+                if (!seen && total_n < max_seq_) {
+                    h_pen_tokens_[total_n++] = t;
+                }
+                slot_n[b] = total_n;
+            }
+
+            if (use_external) {
+                if (total_n > 0) {
+                    CK35(cudaMemcpyAsync(d_pen_tokens_, h_pen_tokens_,
+                                         static_cast<size_t>(total_n) * sizeof(uint32_t),
+                                         cudaMemcpyHostToDevice, st), "H2D verify pen");
+                }
+            } else {
+                if (pen_synced_count_ < total_n) {
+                    const size_t diff = static_cast<size_t>(total_n - pen_synced_count_);
+                    CK35(cudaMemcpyAsync(d_pen_tokens_ + pen_synced_count_,
+                                         h_pen_tokens_ + pen_synced_count_,
+                                         diff * sizeof(uint32_t),
+                                         cudaMemcpyHostToDevice, st), "H2D verify pen");
+                    pen_synced_count_ = std::min(base_n, total_n);
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                if (slot_n[b] > 0) {
+                    CK35(K::apply_penalties(d_vlogits_ + static_cast<size_t>(b) * static_cast<size_t>(V_),
+                                            V_, d_pen_tokens_, slot_n[b],
+                                            sp.presence_penalty, sp.repetition_penalty, st),
+                         "verify apply_penalties");
+                }
+            }
+        }
+
+        verify_was_stochastic_ = stochastic;
+        if (stochastic) {
+            if (sp.seed != last_seed_) { last_seed_ = sp.seed; sample_counter_ = 0; }
+            verify_base_counter_ = sample_counter_;
+            for (int b = 0; b < B; ++b) {
+                CK35(K::sample_logits(d_vlogits_ + static_cast<size_t>(b) * static_cast<size_t>(V_),
+                                      V_, sp.temperature, static_cast<int>(sp.top_k), sp.top_p,
+                                      sp.seed, sample_counter_++, d_vsample_ + b, d_sample_scratch_, st),
+                     "verify sample_logits");
+            }
+        } else {
+            verify_base_counter_ = sample_counter_;
+            if (penalties_active) {
+                for (int b = 0; b < B; ++b) {
+                    CK35(K::argmax_logits(d_vlogits_ + static_cast<size_t>(b) * static_cast<size_t>(V_),
+                                          V_, d_vsample_ + b, st), "verify argmax_logits");
+                }
+            }
+        }
+
+        // Single 8..16 byte D2H transfer for all B sampled token IDs.
+        CK35(cudaMemcpyAsync(h_scalar_, d_vsample_, static_cast<size_t>(B) * sizeof(int),
+                             cudaMemcpyDeviceToHost, st), "D2H verify sample");
+        CK35(cudaStreamSynchronize(st), "verify sync");
+        for (int b = 0; b < B; ++b) {
+            const int tok = h_scalar_[b];
+            if (tok < 0 || tok >= V_) { set_err(err, "sampled token out of range"); return false; }
+            out_sampled[b] = static_cast<uint32_t>(tok);
+        }
+        return true;
+    }
+
+    bool commit_verify(int n_commit, std::string* err, bool commit_sampled = true) override {
+        if (!supports_verify_batch()) { set_err(err, "verify batch not supported"); return false; }
+        if (!verify_pending_) { set_err(err, "no pending verify batch to commit"); return false; }
+        if (n_commit < 1 || n_commit > verify_B_) { set_err(err, "n_commit out of range"); return false; }
+
+        if (num_ssm_ > 0) {
+            CK35(mxw_cuda::conv1d_k4_commit_f32(d_verify_conv_ring_, d_ssm_conv_state_,
+                                                num_ssm_, n_commit, lin_conv_dim_, stream_),
+                 "conv1d_k4_commit");
+            CK35(mxw_cuda::deltanet_commit_verify_f32(d_verify_replay_qkv_, d_verify_replay_ba_,
+                                                      d_ssm_a_log_all_, d_ssm_dt_bias_all_,
+                                                      d_ssm_state_, num_ssm_, 4, n_commit,
+                                                      1e-6f, stream_),
+                 "deltanet_commit_verify");
+        }
+        for (int i = 0; i < n_commit; ++i) {
+            record_token(verify_tokens_[i], static_cast<uint32_t>(verify_pos_ + i));
+        }
+        sample_counter_ = verify_base_counter_ +
+                          ((verify_was_stochastic_ && commit_sampled) ? static_cast<uint64_t>(n_commit) : 0ull);
+        verify_pending_ = false;
+        return true;
+    }
+
+    bool forward_verify_logits(const uint32_t* tokens, int B, int pos,
+                               float* host_logits_out, std::string* err) override {
+        if (!supports_verify_batch()) { set_err(err, "verify batch not supported"); return false; }
+        if (!tokens || !host_logits_out) { set_err(err, "null tokens/host_logits_out"); return false; }
+        if (B < 2 || B > 4) { set_err(err, "verify B must be in {2, 3, 4}"); return false; }
+        if (pos < 0 || pos + B > max_seq_) { set_err(err, "verify pos out of range"); return false; }
+
+        bool ok = false;
+        if (B == 2)      ok = forward_verify_batch_impl<2>(tokens, pos, false, true, false, err);
+        else if (B == 3) ok = forward_verify_batch_impl<3>(tokens, pos, false, true, false, err);
+        else             ok = forward_verify_batch_impl<4>(tokens, pos, false, true, false, err);
+        if (!ok) return false;
+
+        verify_pending_ = false;
+        CK35(cudaMemcpyAsync(host_logits_out, d_vlogits_,
+                             static_cast<size_t>(B) * static_cast<size_t>(V_) * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_), "D2H verify logits");
+        CK35(cudaStreamSynchronize(stream_), "verify logits sync");
+        return true;
+    }
+
 private:
+    template <int B>
+    bool forward_verify_batch_impl(const uint32_t* tokens, int pos,
+                                   bool want_argmax, bool write_logits,
+                                   bool mark_pending, std::string* err) {
+        for (int b = 0; b < B; ++b) {
+            if (tokens[b] >= static_cast<uint32_t>(V_)) {
+                set_err(err, "verify token out of range");
+                return false;
+            }
+        }
+        namespace K = mxw_cuda;
+        cudaStream_t st = stream_;
+        const int q_dim  = nH_ * D_;
+        const int kv_dim = nKV_ * D_;
+        const size_t ssm_layer_elems  = static_cast<size_t>(lin_nv_) * lin_dk_ * lin_dv_;
+        const size_t conv_layer_elems = static_cast<size_t>(lin_hist_) * lin_conv_dim_;
+        const size_t ring_layer_elems = static_cast<size_t>(K::kQwen35ConvRingRows) * lin_conv_dim_;
+        const size_t rqkv_layer_elems = 4u * static_cast<size_t>(lin_conv_dim_);
+        const size_t rba_layer_elems  = 4u * static_cast<size_t>(2 * lin_nv_);
+        const size_t kv_f32_layer     = static_cast<size_t>(nKV_) * max_seq_ * D_;
+
+        const uint32_t t0 = tokens[0];
+        const uint32_t t1 = (B > 1) ? tokens[1] : 0u;
+        const uint32_t t2 = (B > 2) ? tokens[2] : 0u;
+        const uint32_t t3 = (B > 3) ? tokens[3] : 0u;
+        CK35(K::embed_lookup_verify_v3(embed_, t0, t1, t2, t3, d_vx_, B, V_, H_, st), "v_embed");
+        if (num_full_attn_ > 0) {
+            CK35(K::rope_table_qwen35_batched(pos, B, d_inv_freq_, d_cs_, st), "v_rope");
+        }
+
+        for (int l = 0; l < L_; ++l) {
+            const Qwen35LayerW& w = layers_[l];
+            CK35(K::rmsnorm_zc_batched_f32(d_vx_, w.in_norm, d_vxn_, B, H_, eps_, st), "v_in_norm");
+
+            if (w.layer_type == MXW_LAYER_GATED_DELTANET) {
+                float* qkv_dst = d_verify_replay_qkv_ + static_cast<size_t>(w.ssm_idx) * rqkv_layer_elems;
+                float* ba_dst  = d_verify_replay_ba_  + static_cast<size_t>(w.ssm_idx) * rba_layer_elems;
+                float* cring   = d_verify_conv_ring_  + static_cast<size_t>(w.ssm_idx) * ring_layer_elems;
+                float* cstate  = d_ssm_conv_state_    + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                float* sstate  = d_ssm_state_         + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+
+                CK35(K::gemv_v3_multi_f32(w.ssm_in_qkv, d_vxn_, nullptr, qkv_dst, lin_conv_dim_, H_, B, st), "v_ssm_qkv");
+                CK35(K::gemv_v3_multi_f32(w.ssm_in_z,   d_vxn_, nullptr, d_vz_,   lin_val_dim_,  H_, B, st), "v_ssm_z");
+                CK35(K::gemv_v3_multi_f32(w.ssm_in_ba,  d_vxn_, nullptr, ba_dst,  2 * lin_nv_,   H_, B, st), "v_ssm_ba");
+
+                CK35(K::conv1d_silu_k4_verify_f32(qkv_dst, w.ssm_conv1d, w.ssm_conv_bias,
+                                                  cstate, cring, qkv_dst, B, lin_conv_dim_, st), "v_conv1d");
+                CK35(K::deltanet_recurrence_f32(qkv_dst, ba_dst, w.ssm_a_log, w.ssm_dt_bias,
+                                                sstate, d_vssm_out_, B, /*write_state=*/false, 1e-6f, st,
+                                                lin_nk_, lin_nv_, lin_dk_, lin_dv_), "v_deltanet_rec");
+                CK35(K::deltanet_rmsnorm_gated_silu_f32(d_vssm_out_, d_vz_, w.ssm_norm, d_vssm_out_,
+                                                        B, eps_, st, lin_nv_, lin_dv_), "v_deltanet_norm");
+                CK35(K::gemv_v3_multi_f32(w.ssm_out_proj, d_vssm_out_, d_vx_, d_vx_,
+                                          H_, lin_val_dim_, B, st), "v_ssm_out");
+            } else {
+                CK35(K::gemv_v3_multi_f32(w.q_proj,         d_vxn_, nullptr, d_vq_,    q_dim,  H_, B, st), "v_q_proj");
+                CK35(K::gemv_v3_multi_f32(w.attn_gate_proj, d_vxn_, nullptr, d_vgate_, q_dim,  H_, B, st), "v_attn_gate");
+                CK35(K::gemv_v3_multi_f32(w.k_proj,         d_vxn_, nullptr, d_vk_,    kv_dim, H_, B, st), "v_k_proj");
+                CK35(K::gemv_v3_multi_f32(w.v_proj,         d_vxn_, nullptr, d_vv_,    kv_dim, H_, B, st), "v_v_proj");
+
+                if (kv_dtype_ == KvCacheDtype::HYBRID) {
+                    const HybridKvPointers kv_l = kv_hyb_.layer_view(w.kv_idx, nKV_, max_seq_);
+                    CK35(K::qknorm_partial_rope_kv_hybrid_v3(d_vq_, d_vk_, d_vv_, w.q_norm, w.k_norm,
+                                                             d_cs_, kv_l, pos, B, max_seq_, nH_, nKV_, eps_, st),
+                         "v_qknorm_hyb");
+                    CK35(K::attention_verify_d256_hybrid_v3(d_vq_, kv_l, d_vgate_, d_vattn_,
+                                                            d_vpart_o_, d_vpart_m_, d_vpart_l_,
+                                                            pos, B, max_seq_, nH_, nKV_, st),
+                         "v_attn_hyb");
+                } else {
+                    float* kc_l = kc_f32_ + static_cast<size_t>(w.kv_idx) * kv_f32_layer;
+                    float* vc_l = vc_f32_ + static_cast<size_t>(w.kv_idx) * kv_f32_layer;
+                    CK35(K::qknorm_partial_rope_kv_f32_v3(d_vq_, d_vk_, d_vv_, w.q_norm, w.k_norm,
+                                                          d_cs_, kc_l, vc_l, pos, B, max_seq_, nH_, nKV_, eps_, st),
+                         "v_qknorm_f32");
+                    CK35(K::attention_verify_d256_f32_v3(d_vq_, kc_l, vc_l, d_vgate_, d_vattn_,
+                                                         d_vpart_o_, d_vpart_m_, d_vpart_l_,
+                                                         pos, B, max_seq_, nH_, nKV_, st),
+                         "v_attn_f32");
+                }
+                CK35(K::gemv_v3_multi_f32(w.o_proj, d_vattn_, d_vx_, d_vx_, H_, q_dim, B, st), "v_o_proj");
+            }
+
+            // SwiGLU FFN
+            CK35(K::rmsnorm_zc_batched_f32(d_vx_, w.post_norm, d_vxn_, B, H_, eps_, st), "v_post_norm");
+            CK35(K::gateup_swiglu_v3_multi_f32(w.gate_proj, w.up_proj, d_vxn_, d_vffn_, I_, H_, B, st), "v_gateup");
+            CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_, d_vx_, d_vx_, H_, I_, B, st), "v_down");
+        }
+
+        // Final norm + LM-Head (writes into d_vlogits_ inside d_pslab_ only after Layer L-1)
+        CK35(K::rmsnorm_zc_batched_f32(d_vx_, final_norm_, d_vxn_, B, H_, eps_, st), "v_final_norm");
+        if (lm_head_.dtype == MXW_DTYPE_TIERED_VOCAB) {
+            CK35(K::lmhead_tiered_v3_multi_f32(lm_head_, d_vxn_, write_logits ? d_vlogits_ : nullptr,
+                                               V_, H_, B, st,
+                                               want_argmax ? d_vsample_ : nullptr,
+                                               d_lmhead_scratch_, write_logits), "v_lmhead_v3");
+        } else {
+            CK35(K::gemv_v3_multi_f32(lm_head_, d_vxn_, nullptr, d_vlogits_, V_, H_, B, st), "v_lmhead_gen");
+            if (want_argmax) {
+                for (int b = 0; b < B; ++b) {
+                    CK35(K::argmax_logits(d_vlogits_ + static_cast<size_t>(b) * static_cast<size_t>(V_),
+                                          V_, d_vsample_ + b, st), "v_argmax_gen");
+                }
+            }
+        }
+
+        if (mark_pending) {
+            verify_pending_ = true;
+            verify_B_       = B;
+            verify_pos_     = pos;
+            for (int b = 0; b < B; ++b) verify_tokens_[b] = tokens[b];
+        } else {
+            verify_pending_ = false;
+        }
+        return true;
+    }
+
     void release_resources() {
         if (stream_) {
             cudaStreamSynchronize(stream_);
@@ -1054,9 +1483,30 @@ private:
     float* d_pq_ = nullptr, *d_pgate_ = nullptr, *d_pk_ = nullptr, *d_pv_ = nullptr, *d_pattn_ = nullptr;
     float* d_pffn_gate_ = nullptr, *d_pffn_up_ = nullptr;
 
+    // SpecDec Verify dedicated rollback-log buffers + Union-Slab aliases
+    bool   can_verify_batch_ = false;
+    bool   verify_pending_   = false;
+    bool   verify_was_stochastic_ = false;
+    int    verify_B_ = 0, verify_pos_ = 0;
+    uint32_t verify_tokens_[4] = {0, 0, 0, 0};
+    uint64_t verify_base_counter_ = 0;
+
+    float* d_verify_conv_ring_  = nullptr;
+    float* d_verify_replay_qkv_ = nullptr;
+    float* d_verify_replay_ba_  = nullptr;
+    float* d_ssm_a_log_all_     = nullptr;
+    float* d_ssm_dt_bias_all_   = nullptr;
+
+    float* d_vx_ = nullptr, *d_vxn_ = nullptr;
+    float* d_vz_ = nullptr, *d_vssm_out_ = nullptr;
+    float* d_vq_ = nullptr, *d_vgate_ = nullptr, *d_vk_ = nullptr, *d_vv_ = nullptr, *d_vattn_ = nullptr;
+    float* d_vpart_o_ = nullptr, *d_vpart_m_ = nullptr, *d_vpart_l_ = nullptr;
+    float* d_vffn_ = nullptr, *d_vlogits_ = nullptr;
+
     // Tokens, penalties, sampling
     uint32_t* d_ptok_ = nullptr, *d_pen_tokens_ = nullptr;
-    int*      d_argmax_ = nullptr, *d_sample_ = nullptr;
+    int*      d_argmax_ = nullptr, *d_sample_ = nullptr, *d_vsample_ = nullptr;
+    mxw_cuda::LmHeadArgmaxScratch* d_lmhead_scratch_ = nullptr;
     mxw_cuda::SampleScratch* d_sample_scratch_ = nullptr;
 
     int*      h_scalar_ = nullptr;
