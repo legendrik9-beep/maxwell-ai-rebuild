@@ -1,9 +1,13 @@
 # STATUS – maxwell-llm
 
 ## Aktuelle Phase
-- **Release `v1.1` abgeschlossen (Branch `v1.1`)** (Loader-Hardening, `ext/-8.0`, `eval_ppl`, exakter Qwen2/3-UTF-8-Pre-Tokenizer, `C < 8`, `kInvalidToken`, `<|endoftext|>`, `<think>`-Stripping, isolierter INT8-Attention-Test, Presence-/Repetition-Penalty + Fast Bitonic Top-K/Top-P GPU-Sampler)
+- **`v4.0 — Qwen/Qwen3.5-4B (.mxw v3)` auf Branch `feat/qwen35-4b` (Web-Cutover & Integrationstest abgeschlossen)**
+  - `.mxw v3` (`IQ3_300`, `NF3_K32`, `Q4_K32`, `Q5_K32`, `Q5_S32_F16`, `TIERED_VOCAB`), `HYBRID`-KV-Cache (`max_seq = 8192`) + `50,25 MiB` FP32-DeltaNet/Conv-State.
+  - Verifizierte K620-Werte: Datei `1.718,51 MiB`, Single-Arena @ `8k` `1.869,99 MiB` (`0 B` Spill, `0 B` Laufzeit-Allokation), `eval_ppl = 7,8311`, `pp512 = 64,30 tok/s`, `tg128 = 8,00 tok/s`, `decode @ 8k = 7,68 tok/s`, SpecDec Burst `9,56 tok/s` (`24/24` Seed-Identity), Host-RAM-Session-Switch `43,5 ms` (`395×`).
+  - Web-Backend (`web/worker.py`, `web/server.py`, `web/tools.py`, `web/search.py`) & Frontend (`web/static/`) auf `Qwen3.5-4B` (`8k`, `hybrid`, Thinking-Budgets `256/512/1024/2048`, `cached_tok`-Telemetrie, englische Tool-/Synthese-Direktiven) umgestellt; End-to-End-Suite `tests/test_web_qwen35.py` verifiziert.
+- **Historische Baselines erhalten:** `v1.1` (`Qwen3-0.6B`/`1.7B`, `.mxw v1`) & `v3.5` (`LFM3-1.7B`, `.mxw v2`).
 - **Hartes Kernel-Gate (Phase 4):** `>= 19,5 GB/s` (75 % der gemessenen 26,0 GB/s Netto-DDR3-Bandbreite)
-- **Letzte Aktualisierung:** 2026-12-23
+- **Letzte Aktualisierung:** 2026-12-29
 
 ## System-Status (Verifiziert)
 - **OS / Kernel:** Ubuntu 24.04.5 LTS (`noble`), Kernel `6.8.0-163-generic`
@@ -60,3 +64,7 @@
   - `e81b250` (Block 2): Prefill Break-Even (`C < 8`), `kInvalidToken`-Sampler-Sentinel, `<|endoftext|>`-Stop, `<think>`-Stripping im Multi-Turn-REPL (`src/cli/main.cpp`), isolierter INT8-Attention-Test (`tests/test_cuda_kernels.cu`, `rel_err <= 1.118e-07`)
   - `2ebb17f` (Block 3): Presence-/Repetition-Penalty (`apply_penalties` + `argmax_logits`, positionssynchronisierte Token-History inkl. Rewind-Parity-Test), Fast Bitonic Top-K/Top-P GPU-Sampler (`0.089 ms/call` vs. `+1,41 ms/tok` zuvor), CLI-Flags `--presence-penalty` & `--rep-penalty`
   - **Finale Verifikation (`v1.1`, K620):** Clean-Release-Build (`0` Compiler-Warnings, ohne `-mavx2`/`-mfma`/`-mbmi2`), `test_cpu_ref` / `test_cuda_kernels` / `test_cuda_engine` (0.6B & 1.7B `--gen 64`) alle `PASS`; `run_benchmarks.sh`: `0.6B` `pp128=438.43`, `pp512=354.25`, `tg128=40.89`, `2k=30.78`, `4k=25.06 tok/s`, `695 MiB`; `1.7B` `pp128=157.16`, `pp512=145.70`, `tg128=16.99`, `2k=14.94`, `4k=13.45 tok/s`, `1443 MiB`; `eval_ppl` `ppl_eval_10k.txt` (`--second-half`, `kv=int8`): `0.6B` **`22.9061 ± 1.1083`**, `1.7B` **`20.4942 ± 1.1073`** (`ppl_eval_1536.txt`: `0.6B v1.0 = 15.7518` → `v1.1 = 15.1717`, `llama.cpp Q4_K_M = 13.9380`); `mxw_chat` 1.7B Sampling: `16.90` (`temp=0`) / `16.91` (`T=0.6,k=20,p=0.95`) / `16.88 tok/s` (`T=0.7,k=20,p=0.8,presence=1.5`)
+- [x] **`v4.0 — Qwen/Qwen3.5-4B (.mxw v3)` (Branch `feat/qwen35-4b`):**
+  - `.mxw v3` Mixed-Precision (`IQ3_300`, `NF3_K32`, `Q4_K32`, `Q5_K32`, `Q5_S32_F16`, `TIERED_VOCAB`), Gated DeltaNet + Full Attention, `HYBRID`-KV (`8k`) + `50,25 MiB` FP32-DeltaNet/Conv-State (`1.718,51 MiB` Datei, `1.869,99 MiB` Single-Arena @ `8k`, `0 B` Spill, `0 B` Laufzeit-Allokation)
+  - Verifiziert auf Quadro K620: `eval_ppl = 7,8311`, `pp512 = 64,30 tok/s`, `tg128 = 8,00 tok/s`, `decode @ 8k = 7,68 tok/s`, SpecDec Burst `9,56 tok/s` (`24/24` Seed-Identity), Host-RAM-Session-Switch `43,5 ms` (`395×`)
+  - CLI (`mxw_chat --stdio-json` + Host-RAM Prefix-LRU-Cache) und Web-Stack (`web/`, `scripts/run_web.sh`, `tests/test_web_qwen35.py`) auf `Qwen3.5-4B` (`8k`, `hybrid`) umgestellt; `maxwell-web.service`-Cutover vorbereitet

@@ -56,7 +56,7 @@ USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
     "Gecko/20100101 Firefox/128.0"
 )
-ACCEPT_LANGUAGE = "de-DE,de;q=0.9,en;q=0.8"
+ACCEPT_LANGUAGE = "en-US,en;q=0.9,de;q=0.7"
 
 UNUSABLE_PAGE_MSG = (
     "Could not extract useful content (likely JavaScript-rendered or blocked). "

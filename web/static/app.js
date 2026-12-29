@@ -141,6 +141,9 @@
       const prefillSec = stats.prefill_tok / stats.prefill_tps;
       parts.push("Prefill " + prefillSec.toFixed(1) + "s");
     }
+    if (stats.cached_tok > 0) {
+      parts.push("Cache " + stats.cached_tok + " tok");
+    }
     if (stats.finish_reason === "aborted") {
       parts.push("Abgebrochen");
     }
@@ -303,10 +306,10 @@
     }
     const busy = Boolean(s.busy || state.generating);
     el.statusDot.className = "status-dot " + (!s.ready ? "error" : busy ? "busy" : "ready");
-    el.statusModel.textContent = s.arch || "LFM3";
+    el.statusModel.textContent = s.arch || "Qwen3.5-4B";
     el.statusState.textContent = !s.ready ? "Offline" : busy ? "Generating" : "Ready";
     const ctx = Number(s.ctx || 0);
-    const maxSeq = Number(s.max_seq || 16384);
+    const maxSeq = Number(s.max_seq || 8192);
     el.statusCtx.textContent = ctx + " / " + maxSeq;
     const pct = maxSeq > 0 ? Math.min(100, (ctx / maxSeq) * 100) : 0;
     el.ctxFill.style.width = pct.toFixed(1) + "%";

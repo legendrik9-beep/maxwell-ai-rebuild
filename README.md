@@ -1,26 +1,36 @@
 # maxwell-llm
 
-Schlanke C++17/CUDA-Inference-Engine für Qwen3-Modelle ohne Laufzeit-Framework-Abhängigkeiten (nur C++17-Standardbibliothek + CUDA Runtime), gezielt entwickelt für NVIDIA Maxwell 1.0 (`sm_50`).
+Schlanke C++17/CUDA-Inference-Engine ohne Laufzeit-Framework-Abhängigkeiten (nur C++17-Standardbibliothek + CUDA Runtime), gezielt entwickelt für NVIDIA Maxwell 1.0 (`sm_50`) mit minimalem VRAM.
+
+Aktuelles Produktiv-Zielmodell (**`v4.0`**): **`Qwen/Qwen3.5-4B` (`.mxw v3`)** — **100 % resident in 2 GiB VRAM** auf einer NVIDIA Quadro K620 (`8k` Kontext, `0 B` Register-Spill, `0 B` Laufzeit-Allokation).
 
 ## Hardware-Ziel
-- **GPU:** NVIDIA Quadro K620 (GM107, `sm_50`, 384 CUDA-Cores, 2.048 MB DDR3 / ~1.993 MiB nutzbar, 28,8 GB/s brutto, ~26,0 GB/s netto)
-- **Architektur-Constraints:** Kein schnelles FP16, kein `dp4a`, keine Tensor Cores — sämtliche Akkumulatoren und Block-Scales arbeiten in **FP32**.
-- **Host-CPU:** Intel Core i5-2500K (Sandy Bridge: SSE4.2 + AVX; **kein AVX2, kein FMA, kein BMI2**).
+- **GPU:** NVIDIA Quadro K620 (GM107, `sm_50`, 384 CUDA-Cores, 2.048 MiB DDR3 / ~1.993 MiB nutzbar, 28,8 GB/s brutto, ~26,0 GB/s netto)
+- **Architektur-Constraints:** Kein schnelles FP16, kein `dp4a`, keine Tensor Cores — sämtliche Akkumulatoren und Scale-Multiplikationen arbeiten in **FP32**.
+- **Host-CPU:** Intel Core i5-2500K (Sandy Bridge: SSE4.2 + AVX1; **kein AVX2, kein FMA, kein BMI2, kein F16C**).
 
-## Architektur-Highlights
-- **`.mxw`-Format (Split-Stream SoA):** 256-Byte-alignte Gewichts-Tensoren ohne Runtime-Repacking. Layer-Linears in `Q4_S` (symmetrische 4-Bit-Gewichte, Blockgröße 32, FP32-Scales), tied `embed_tokens`/`lm_head` in `Q8_S`.
-- **Single-Arena-Speichermodell (`DeviceArena`):** Genau ein `cudaMalloc` beim Laden (Zero-Allocation-Hot-Path während Prefill und Decode). Beim Decode wandern nur 4 Byte (Token-ID) per D2H über PCIe.
-- **Custom `Q4_S` / `Q8_S` GEMV & `Q4_S` GEMM (kein cuBLAS):**
-  - Decode (`gemv_q4_f32` / `gemv_q8_f32`): bis `25,70 GB/s` (98,9 % der gemessenen Netto-DDR3-Bandbreite).
-  - Chunked Prefill (`gemm_q4_f32`): Tiled `128×64×32` mit Software-Prefetch + `64×32`-Small-N-Pfad, `0 B` Register-Spill, bis `498,04 GFLOP/s` auf GM107.
-- **INT8-KV Split-K Flash-Decoding:** Symmetrischer per-head-per-token INT8-KV-Cache (`231,0 MiB` für 4k Kontext) mit Online-Softmax + Combine-Kernel für GQA 2:1.
+## Architektur-Highlights (`v4.0` — `Qwen/Qwen3.5-4B`, `.mxw v3`)
+- **Hybrid-Architektur (Gated DeltaNet + Full Attention):** 24 Gated-DeltaNet-Layer + 8 Full-Attention-Layer (`GQA`) mit **`HYBRID`-KV-Cache** für `max_seq = 8192` und **`50,25 MiB` FP32-DeltaNet/Conv-State**.
+- **`.mxw v3` Mixed-Precision-Quantisierung (Split-Stream SoA, 256B-aligned):**
+  - `IQ3_300` (3,00 bpw Codebook), `NF3_K32` (3-Bit NormalFloat, Blockgröße 32), `Q4_K32`, `Q5_K32`, `Q5_S32_F16` sowie **`TIERED_VOCAB`** für `embed_tokens`/`lm_head`.
+  - Kompakte Modellgröße: **`1.718,51 MiB`** (100 % VRAM-resident ohne Host-Offloading).
+- **Single-Arena-Speichermodell (`DeviceArena`):** Genau ein `cudaMalloc` beim Laden — **`1.869,99 MiB` Single-Arena @ `8k`** (`0 B` Laufzeit-Allokation, **`0 B` Register-Spill** über alle CUDA-Kernels). Beim Decode wandern nur 4 Byte (Token-ID) per D2H über PCIe.
+- **Zero-VRAM-Overhead Multi-Chat Host-RAM-LRU-Cache:** Schnelles Umschalten zwischen Chats in **`43,5 ms`** (**`395×`** schneller als Cold-Replay) bei `0 B` zusätzlichem GPU-VRAM.
+- **Prompt-Lookup Speculative Decoding (SpecDec):** Burst-Decode bis **`9,56 tok/s`** mit **`24/24` Seed-Identity** (verlustfrei).
+- **Lokales Web-UI (`web/`):** FastAPI + Vanilla-JS-SPA (100 % offline) mit SSE-Streaming, 4-stufigem Thinking-Effort (`fast`/`standard`/`long`/`very_long`), Custom-Ordnern (inkl. Drag-&-Drop), SQLite-Persistenz, Abort/Disconnect-Drain und SSRF-gehärteter Web-Suche (SearXNG / DuckDuckGo).
 
-## Highlights (`v1.1`)
-- **`.mxw`-Qualität (`ext/-8.0`):** Signed-`-8`-`Q4_S`-Scaling im Exporter (`tools/export_mxw.py`) — messbar bessere Perplexity auf `Qwen3-0.6B` (`15.7518` → `15.1717` auf `ppl_eval_1536.txt`), gehärteter `.mxw`-Loader.
-- **Exakter Qwen2/3-UTF-8-Pre-Tokenizer:** Korrekte UTF-8-Zeichenklassen-Zerlegung für präzise Tokenisierung und reproduzierbare Perplexity-Messung (`eval_ppl`).
-- **Fast Bitonic Top-K/Top-P GPU-Sampler:** 8-way Threshold-Narrowing + Shared-Memory-Bitonic-Sort (`0.089 ms/call` bei `V=151936`, `top_k=20`, `top_p=0.95`; Overhead-Drop von `+1,41 ms/tok`).
-- **Presence- & Repetition-Penalty:** Positionssynchronisierte Token-History in CPU- und CUDA-Engine (Rewind-sicher für `<think>`-Stripping im Multi-Turn-REPL).
-- **Chat-Polish:** Prefill Break-Even (`C < 8`), `kInvalidToken`-Sampler-Sentinel, `<|endoftext|>`-Stop-Handling, `<think>`-Stripping im REPL und isolierter INT8-Attention-Kernel-Test.
+## Verifizierte K620-Kennzahlen (`Qwen/Qwen3.5-4B`, `.mxw v3`, `8k`)
+
+| Metrik | Gemessener Wert (Quadro K620, `sm_50`) | Hinweis |
+|---|---:|---|
+| Modell-Datei (`artifacts/qwen35-4b-v3.mxw`) | **`1.718,51 MiB`** | `.mxw v3` (`IQ3_300`/`NF3_K32`/`Q4_K32`/`Q5_K32`/`Q5_S32_F16`/`TIERED_VOCAB`) |
+| Single-Arena-VRAM (`max_seq = 8192`, `kv = hybrid`) | **`1.869,99 MiB`** | `1 × cudaMalloc`, `50,25 MiB` FP32-DeltaNet/Conv-State, `0 B` Spill |
+| Perplexity (`eval_ppl`, `--second-half`) | **`7,8311`** | `artifacts/qwen35-4b-v3.mxw` |
+| Prefill (`pp512`) | **`64,30 tok/s`** | Custom `sm_50` Tiled GEMM + DeltaNet/Attention |
+| Decode (`tg128`) | **`8,00 tok/s`** | 100 % VRAM-resident |
+| Decode @ `8k` Kontext | **`7,68 tok/s`** | Minimaler Abfall dank `HYBRID`-KV + Gated DeltaNet |
+| SpecDec Burst-Decode | **`9,56 tok/s`** | `24/24` Seed-Identity |
+| Host-RAM-Session-Switch (LRU-Cache) | **`43,5 ms`** | **`395×`** Speedup, `0 B` Zusatz-VRAM |
 
 ## Build-Anleitung
 Voraussetzungen: `cmake >= 3.18`, `gcc`/`g++` (C++17), CUDA Toolkit `12.6–12.9` (`sm_50`), NVIDIA-Treiber R580.
@@ -30,54 +40,63 @@ cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
-Gebaute Targets: `test_cpu_ref`, `test_cuda_kernels`, `test_cuda_engine`, `mxw_chat`, `eval_ppl`.
+Wichtige Targets: `mxw_chat`, `eval_ppl`, `test_qwen35_cpu`, `test_qwen35_cuda`, `test_cuda_qwen35_ops`, `test_cuda_kernels_v3`, sowie die historischen `v1`/`v2`-Test-Targets.
 
-## Modell-Export (`.mxw`)
-Exportiert HuggingFace-`safetensors` (Standard: `Q4_S` mit `ext/-8.0` für Linears, `Q8_S` für `embed_tokens`/`lm_head`):
-
+## Download & `.mxw v3`-Export (`Qwen/Qwen3.5-4B`)
 ```bash
-python3 tools/export_mxw.py \
-  --model-dir artifacts/qwen3-1.7b \
-  --output artifacts/qwen3-1.7b.mxw
+# 1. HuggingFace-Gewichte & Tokenizer laden
+./artifacts/venv/bin/python tools/download_qwen35.py \
+  --out-dir artifacts/qwen3.5-4b
+
+# 2. Optional: Importance-Matrix kalibrieren & .mxw v3 exportieren
+./artifacts/venv/bin/python tools/export_mxw_v3.py \
+  --model-dir artifacts/qwen3.5-4b \
+  --imatrix artifacts/qwen35-4b-imatrix.bin \
+  --out artifacts/qwen35-4b-v3.mxw
 ```
 
-## `mxw_chat`-Beispiele
+## `mxw_chat`-Beispiele (`Qwen3.5-4B`)
 Single-Shot-Prompt mit Performance-Statistiken:
 ```bash
 ./build/mxw_chat \
-  --model artifacts/qwen3-1.7b.mxw \
-  --tokenizer artifacts/qwen3-1.7b \
+  --model artifacts/qwen35-4b-v3.mxw \
+  --tokenizer artifacts/qwen3.5-4b \
+  --kv hybrid --max-seq 8192 \
   --no-think --stats \
-  --temp 0.7 --top-k 20 --top-p 0.8 --presence-penalty 1.5 \
+  --temp 0.6 --top-k 20 --top-p 0.95 \
   --prompt "Explain why Maxwell sm_50 needs FP32 accumulators in 3 sentences."
 ```
 
-Wichtige Sampling-Flags:
-- `--temp <float>` (Default: `0.6`; `0` = Greedy Fast-Path)
-- `--top-k <int>` (Default: `20`), `--top-p <float>` (Default: `0.95`)
-- `--presence-penalty <float>` (Default: `0.0`; **Empfehlung für Qwen3 `--no-think`: `--presence-penalty 1.5`**)
-- `--rep-penalty <float>` (Default: `1.0`)
-
-Interaktive Multi-Turn-REPL (KV-Cache-Reuse per Delta-Prefill, `<think>`-Stripping, Befehle `/reset`, `/stats`, `/quit`):
+Interaktive Multi-Turn-REPL (Stateful Hybrid-KV + DeltaNet, `<think>`-Stripping, Befehle `/reset`, `/stats`, `/quit`):
 ```bash
 ./build/mxw_chat \
-  --model artifacts/qwen3-1.7b.mxw \
-  --tokenizer artifacts/qwen3-1.7b \
-  --kv int8 --max-seq 4096 --stats
+  --model artifacts/qwen35-4b-v3.mxw \
+  --tokenizer artifacts/qwen3.5-4b \
+  --kv hybrid --max-seq 8192 --think-budget 512 --stats
+```
+
+## Web-UI starten (`http://0.0.0.0:8080`)
+`scripts/run_web.sh` startet standardmäßig `Qwen3.5-4B` (`artifacts/qwen35-4b-v3.mxw`, `max_seq=8192`, `kv=hybrid`) und respektiert alle `MXW_*`-Umgebungsvariablen (`MXW_MODEL`, `MXW_TOKENIZER`, `MXW_MAX_SEQ`, `MXW_KV`, `MXW_PORT`, `MXW_SEARCH_PROVIDER`, `MXW_SEARXNG_URL`):
+
+```bash
+./scripts/run_web.sh
+```
+
+End-to-End Web/SSE-Integrationstest (mit isolierter `/tmp/`-SQLite-DB):
+```bash
+./artifacts/venv/bin/python tests/test_web_qwen35.py
 ```
 
 ## Perplexity-Evaluation (`eval_ppl`)
-Reproduzierbare Teacher-Forced-Perplexity mit `--second-half` (analog zu `llama-perplexity`, optional `--dump-nll <file>`):
-
 ```bash
 ./build/eval_ppl \
-  --model artifacts/qwen3-1.7b.mxw \
-  --tokenizer artifacts/qwen3-1.7b \
+  --model artifacts/qwen35-4b-v3.mxw \
+  --tokenizer artifacts/qwen3.5-4b \
   --file artifacts/ppl_eval_10k.txt \
-  --kv int8 --second-half --quiet
+  --kv hybrid --second-half --quiet
 ```
 
-## Benchmarks vs. `llama.cpp` (Quadro K620, `sm_50`)
+## Historische Baseline: `v1.1` (`Qwen3`) vs. `llama.cpp` (Quadro K620, `sm_50`)
 Reproduzierbar über `./scripts/run_benchmarks.sh` (`v1.1`, `INT8 KV`, `max_seq=4096`, `chunk=128`; `llama.cpp` Commit `1e7cca6`, `Q4_K_M`, `-ngl 99 -t 4`):
 
 | Modell | Engine / Quant | `pp128` (tok/s) | `pp512` (tok/s) | `tg128` (tok/s) | `2k` / `4k` Decode (tok/s) | Peak VRAM (`nvidia-smi`) |
