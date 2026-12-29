@@ -238,8 +238,10 @@ class MxwWorker:
             await self.start()
 
     def abort(self) -> bool:
-        """Send SIGUSR1 to the running mxw_chat child process to abort active decoding."""
+        """Send SIGUSR1 to the running mxw_chat child process only when a C++ command is in flight."""
         if self._proc is None or self._proc.returncode is not None:
+            return False
+        if not self._turn_in_flight and not self._reset_in_flight:
             return False
         try:
             self._proc.send_signal(signal.SIGUSR1)
@@ -247,7 +249,7 @@ class MxwWorker:
         except ProcessLookupError:
             return False
 
-    async def abort_and_drain(self, timeout: float = 5.0) -> bool:
+    async def abort_and_drain(self, timeout: float = 12.0) -> bool:
         """Abort an in-flight turn/reset and drain stdout until its terminal event.
 
         If draining times out, hits EOF, or encounters a protocol error, restart the
@@ -267,7 +269,7 @@ class MxwWorker:
             await self._restart_after_desync("worker exited during disconnect")
             return False
 
-        if was_turn:
+        if was_turn or was_reset:
             self.abort()
 
         loop = asyncio.get_running_loop()
@@ -281,6 +283,9 @@ class MxwWorker:
                 ev_type = ev.get("type")
                 if was_turn and ev_type == "done":
                     self.ctx_pos = int(ev.get("ctx", self.ctx_pos))
+                    if self.ctx_pos == 0:
+                        self.active_chat_id = None
+                        self.active_web_search = None
                     self._turn_in_flight = False
                     return True
                 if was_reset and ev_type == "reset_ok":
@@ -482,6 +487,9 @@ class MxwWorker:
                 if ev_type == "done":
                     self._turn_in_flight = False
                     self.ctx_pos = int(ev.get("ctx", self.ctx_pos))
+                    if self.ctx_pos == 0:
+                        self.active_chat_id = None
+                        self.active_web_search = None
                     yield ev
                     return
                 if ev_type == "error":

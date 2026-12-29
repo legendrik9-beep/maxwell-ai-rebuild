@@ -22,7 +22,7 @@ inline uint64_t splitmix64_cpu(uint64_t z) {
     return z ^ (z >> 31);
 }
 
-/* Portable IEEE-754 binary32 -> binary16 conversion (no F16C instruction required). */
+/* Portable IEEE-754 binary32 -> binary16 conversion with Round-to-Nearest-Even (no F16C). */
 inline uint16_t fp32_to_fp16_cpu(float f) {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
@@ -34,17 +34,28 @@ inline uint16_t fp32_to_fp16_cpu(float f) {
         return static_cast<uint16_t>(sign | 0x7C00u);
     }
     if (abs_bits < 0x38800000u) {
-        // Subnormal or zero
+        // Subnormal or zero (RNE)
         if (abs_bits < 0x33000000u) return static_cast<uint16_t>(sign);
         const uint32_t exp = abs_bits >> 23;
         const uint32_t mant = (abs_bits & 0x007FFFFFu) | 0x00800000u;
         const uint32_t shift = 126u - exp;
-        const uint32_t half_mant = (mant + (1u << (shift - 1u))) >> shift;
+        if (shift > 24u) return static_cast<uint16_t>(sign);
+        uint32_t half_mant = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t halfway = 1u << (shift - 1u);
+        if (rem > halfway || (rem == halfway && (half_mant & 1u) != 0u)) {
+            ++half_mant;
+        }
         return static_cast<uint16_t>(sign | half_mant);
     }
     const uint32_t exp = (abs_bits >> 23) - 112u;
     const uint32_t mant = abs_bits & 0x007FFFFFu;
-    const uint32_t rounded = ((exp << 10) | (mant >> 13)) + ((mant >> 12) & 1u);
+    uint32_t rounded = (exp << 10) | (mant >> 13);
+    const uint32_t round_bit = (mant >> 12) & 1u;
+    const uint32_t sticky = mant & 0xFFFu;
+    if (round_bit && (sticky != 0u || (rounded & 1u) != 0u)) {
+        ++rounded;
+    }
     return static_cast<uint16_t>(sign | rounded);
 }
 
@@ -187,8 +198,10 @@ private:
                 total_rows = cur_rows_;
             }
             const uint32_t nt = num_threads_;
-            const uint32_t r0 = (total_rows * tid) / nt;
-            const uint32_t r1 = (tid + 1u == nt) ? total_rows : ((total_rows * (tid + 1u)) / nt);
+            const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(total_rows) * tid) / nt);
+            const uint32_t r1 = (tid + 1u == nt)
+                                    ? total_rows
+                                    : static_cast<uint32_t>((static_cast<uint64_t>(total_rows) * (tid + 1u)) / nt);
             if (r1 > r0) {
                 fn(r0, r1, ctx);
             }
@@ -1197,6 +1210,66 @@ public:
             return false;
         }
 
+        // Determine valid_vocab_ (mask trailing zero-padding rows such as 248070..248319 in Qwen3.5-4B)
+        valid_vocab_ = h.vocab_size;
+        if (cfg_.active_vocab_size > 0 && cfg_.active_vocab_size <= h.vocab_size) {
+            valid_vocab_ = cfg_.active_vocab_size;
+        } else if (h.active_vocab_size > 0 && h.active_vocab_size <= h.vocab_size) {
+            valid_vocab_ = h.active_vocab_size;
+        } else if (lm_head_->dtype == MXW_DTYPE_TIERED_VOCAB) {
+            const uint32_t min_valid = std::max(h.think_end_token_id, h.im_end_token_id) + 1u;
+            const uint8_t* base = file_.tensor_qs(*lm_head_);
+            const uint32_t tier_h = static_cast<uint32_t>(lm_head_->num_blocks);
+            const MxwTieredVocabLayout L = mxw_tiered_vocab_layout(lm_head_->rows, lm_head_->cols, tier_h);
+            const uint32_t* row_map = reinterpret_cast<const uint32_t*>(base + L.row_map_off);
+            const uint32_t* ksc_h = reinterpret_cast<const uint32_t*>(base + L.tier_h_kscale_off);
+            const uint32_t* ksc_l = reinterpret_cast<const uint32_t*>(base + L.tier_l_kscale_off);
+            const uint32_t nsb_row = lm_head_->cols / MXW_SUPERBLOCK_SIZE;
+            auto row_ksc = [&](uint32_t r) -> const uint32_t* {
+                const uint32_t rm = row_map[r];
+                const bool is_l = (rm & 0x80000000u) != 0u;
+                const uint32_t pr = rm & 0x7FFFFFFFu;
+                return (is_l ? ksc_l : ksc_h) + static_cast<size_t>(pr) * nsb_row;
+            };
+            if (h.vocab_size > min_valid) {
+                const uint32_t* last_ksc = row_ksc(h.vocab_size - 1u);
+                bool last_all_zero = true;
+                for (uint32_t sb = 0; sb < nsb_row; ++sb) {
+                    if ((last_ksc[sb] & 0x7FFFu) != 0u) { last_all_zero = false; break; }
+                }
+                uint32_t v_end = h.vocab_size - 1u;
+                while (v_end > min_valid) {
+                    const uint32_t* ksc = row_ksc(v_end - 1u);
+                    if (last_all_zero) {
+                        bool all_zero = true;
+                        for (uint32_t sb = 0; sb < nsb_row; ++sb) {
+                            if ((ksc[sb] & 0x7FFFu) != 0u) { all_zero = false; break; }
+                        }
+                        if (!all_zero) break;
+                    } else {
+                        if (std::memcmp(ksc, last_ksc, static_cast<size_t>(nsb_row) * sizeof(uint32_t)) != 0) break;
+                    }
+                    --v_end;
+                }
+                if (last_all_zero) {
+                    valid_vocab_ = v_end;
+                } else if (h.arch_id == MXW_ARCH_QWEN3_5 && min_valid > 0u &&
+                           min_valid < h.vocab_size && (h.vocab_size - min_valid) <= 512u &&
+                           (row_map[min_valid - 1u] & 0x80000000u) == 0u) {
+                    bool tail_all_tier_l = true;
+                    for (uint32_t r = min_valid; r < h.vocab_size; ++r) {
+                        if ((row_map[r] & 0x80000000u) == 0u) {
+                            tail_all_tier_l = false;
+                            break;
+                        }
+                    }
+                    if (tail_all_tier_l) valid_vocab_ = min_valid;
+                }
+            }
+        }
+        sample_cands_.reserve(h.vocab_size);
+        sample_cdf_.reserve(h.vocab_size);
+
         num_full_attn_ = 0;
         num_swa_attn_  = 0;
         num_conv_      = 0;
@@ -1598,7 +1671,8 @@ public:
                     const float beta = 1.0f / (1.0f + std::exp(-b_ptr[hv]));
                     const float u = a_ptr[hv] + dt_bias[hv];
                     const float sp = (u > 20.0f) ? u : std::log1p(std::exp(u));
-                    const float g = -std::exp(a_log[hv]) * sp;
+                    const float neg_exp_a = -std::exp(a_log[hv]);
+                    const float g = (sp == 0.0f) ? 0.0f : (neg_exp_a * sp);
                     const float decay = std::exp(g);
 
                     // Pass 1: decay S and compute kv_mem[dv] = sum_dk (S[dk, dv] * decay) * kh[dk]
@@ -1778,6 +1852,9 @@ public:
             }
             if (compute_logits) {
                 matvec(pool_, logits_.data(), file_, *lm_head_, xb_.data());
+                for (uint32_t i = valid_vocab_; i < h.vocab_size; ++i) {
+                    logits_[i] = -std::numeric_limits<float>::infinity();
+                }
             }
         }
 
@@ -1841,56 +1918,51 @@ public:
         }
         const uint64_t counter = sample_counter_++;
 
-        struct Cand {
-            float val;
-            uint32_t idx;
-        };
-        std::vector<Cand> cands;
-        cands.reserve(V);
+        sample_cands_.clear();
         for (size_t i = 0; i < V; ++i) {
             const float v = logits_[i];
-            if (std::isfinite(v)) cands.push_back(Cand{v, static_cast<uint32_t>(i)});
+            if (std::isfinite(v)) sample_cands_.push_back(SampleCand{v, static_cast<uint32_t>(i)});
         }
-        if (cands.empty()) return 0u;
+        if (sample_cands_.empty()) return 0u;
 
-        const auto better = [](const Cand& a, const Cand& b) {
+        const auto better = [](const SampleCand& a, const SampleCand& b) {
             return (a.val > b.val) || (a.val == b.val && a.idx < b.idx);
         };
 
-        const size_t n_finite = cands.size();
+        const size_t n_finite = sample_cands_.size();
         size_t k_eff = n_finite;
         bool sorted = false;
         if (params.top_k > 0 && static_cast<size_t>(params.top_k) < n_finite) {
             k_eff = static_cast<size_t>(params.top_k);
-            std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k_eff), cands.end(), better);
-            cands.resize(k_eff);
+            std::partial_sort(sample_cands_.begin(), sample_cands_.begin() + static_cast<std::ptrdiff_t>(k_eff), sample_cands_.end(), better);
+            sample_cands_.resize(k_eff);
             sorted = true;
         } else if (params.top_p < 1.0f) {
-            std::sort(cands.begin(), cands.end(), better);
+            std::sort(sample_cands_.begin(), sample_cands_.end(), better);
             sorted = true;
         }
 
         if (params.top_p <= 0.0f || k_eff == 1) {
             if (!sorted) {
-                auto it = std::min_element(cands.begin(), cands.end(), better);
+                auto it = std::min_element(sample_cands_.begin(), sample_cands_.end(), better);
                 return it->idx;
             }
-            return cands[0].idx;
+            return sample_cands_[0].idx;
         }
 
-        float max_l = cands[0].val;
+        float max_l = sample_cands_[0].val;
         if (!sorted) {
             for (size_t i = 1; i < k_eff; ++i) {
-                if (cands[i].val > max_l) max_l = cands[i].val;
+                if (sample_cands_[i].val > max_l) max_l = sample_cands_[i].val;
             }
         }
 
         const double inv_t = 1.0 / static_cast<double>(params.temperature);
-        std::vector<double> cdf(k_eff);
+        sample_cdf_.resize(k_eff);
         double acc = 0.0;
         for (size_t i = 0; i < k_eff; ++i) {
-            acc += std::exp(static_cast<double>(cands[i].val - max_l) * inv_t);
-            cdf[i] = acc;
+            acc += std::exp(static_cast<double>(sample_cands_[i].val - max_l) * inv_t);
+            sample_cdf_[i] = acc;
         }
 
         size_t m = k_eff;
@@ -1899,7 +1971,7 @@ public:
             size_t l = 0, r = k_eff - 1;
             while (l < r) {
                 const size_t mid = (l + r) >> 1;
-                if (cdf[mid] >= target) r = mid;
+                if (sample_cdf_[mid] >= target) r = mid;
                 else l = mid + 1;
             }
             m = l + 1;
@@ -1907,14 +1979,14 @@ public:
 
         const double u01 = static_cast<double>(splitmix64_cpu(params.seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) *
                            (1.0 / 16777216.0);
-        const double u = u01 * cdf[m - 1];
+        const double u = u01 * sample_cdf_[m - 1];
         size_t l = 0, r = m - 1;
         while (l < r) {
             const size_t mid = (l + r) >> 1;
-            if (cdf[mid] > u) r = mid;
+            if (sample_cdf_[mid] > u) r = mid;
             else l = mid + 1;
         }
-        return cands[l].idx;
+        return sample_cands_[l].idx;
     }
 
     bool copy_logits(float* out_logits, size_t vocab_size) const override {
@@ -1991,6 +2063,14 @@ private:
     std::vector<uint32_t> seen_stamp_;
     size_t history_len_ = 0;
     uint32_t seen_epoch_ = 0;
+    uint32_t valid_vocab_ = 0;
+
+    struct SampleCand {
+        float val;
+        uint32_t idx;
+    };
+    std::vector<SampleCand> sample_cands_;
+    std::vector<double> sample_cdf_;
 
     CpuTapCallback tap_cb_ = nullptr;
     void* tap_user_data_ = nullptr;

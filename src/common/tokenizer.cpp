@@ -106,19 +106,25 @@ uint32_t decode_utf8_cp(const std::string& s, size_t pos, size_t& out_len) {
     if ((b0 & 0xE0u) == 0xC0u && pos + 1 < n) {
         const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
         if ((b1 & 0xC0u) == 0x80u) {
-            out_len = 2;
-            return ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
-                    static_cast<uint32_t>(b1 & 0x3Fu));
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
+                                 static_cast<uint32_t>(b1 & 0x3Fu));
+            if (cp >= 0x80u) {
+                out_len = 2;
+                return cp;
+            }
         }
     }
     if ((b0 & 0xF0u) == 0xE0u && pos + 2 < n) {
         const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
         const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
         if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
-            out_len = 3;
-            return ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
-                    static_cast<uint32_t>(b2 & 0x3Fu));
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+                                 static_cast<uint32_t>(b2 & 0x3Fu));
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                out_len = 3;
+                return cp;
+            }
         }
     }
     if ((b0 & 0xF8u) == 0xF0u && pos + 3 < n) {
@@ -126,15 +132,180 @@ uint32_t decode_utf8_cp(const std::string& s, size_t pos, size_t& out_len) {
         const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
         const unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
         if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
-            out_len = 4;
-            return ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
-                    (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
-                    (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
-                    static_cast<uint32_t>(b3 & 0x3Fu));
+            const uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+                                 (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+                                 static_cast<uint32_t>(b3 & 0x3Fu));
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                out_len = 4;
+                return cp;
+            }
         }
     }
     out_len = 1;
-    return b0;
+    return 0xFFFDu;
+}
+
+uint8_t nfc_ccc(uint32_t cp) {
+    if (cp < 0x0300u || cp > 0x036Fu) return 0;
+    if (cp == 0x0327u || cp == 0x0328u) return 202; // Cedilla / Ogonek
+    if (cp >= 0x0316u && cp <= 0x0333u) return 220; // Below marks
+    if (cp >= 0x0334u && cp <= 0x0338u) return 1;   // Overlay
+    return 230; // Above marks (grave, acute, circumflex, tilde, macron, breve, dot, diaeresis, ring, caron, ...)
+}
+
+uint32_t nfc_compose_pair(uint32_t a, uint32_t b) {
+    // 1. Canonical Hangul Jamo composition
+    constexpr uint32_t kSBase = 0xAC00u, kLBase = 0x1100u, kVBase = 0x1161u, kTBase = 0x11A7u;
+    constexpr uint32_t kLCount = 19u, kVCount = 21u, kTCount = 28u, kNCount = kVCount * kTCount;
+    constexpr uint32_t kSCount = kLCount * kNCount;
+    if (a >= kLBase && a < kLBase + kLCount && b >= kVBase && b < kVBase + kVCount) {
+        return kSBase + ((a - kLBase) * kVCount + (b - kVBase)) * kTCount;
+    }
+    if (a >= kSBase && a < kSBase + kSCount && ((a - kSBase) % kTCount) == 0u &&
+        b > kTBase && b < kTBase + kTCount) {
+        return a + (b - kTBase);
+    }
+    if (b < 0x0300u || b > 0x036Fu) return 0;
+
+    // 2. Common Latin-1, Latin Extended-A, Greek, Cyrillic & Vietnamese compositions
+    struct Pair { uint32_t base; uint16_t mark; uint16_t comp; };
+    static constexpr Pair kTable[] = {
+        // Latin-1 Supplement (U+00C0..U+00FF)
+        {'A', 0x0300, 0x00C0}, {'A', 0x0301, 0x00C1}, {'A', 0x0302, 0x00C2}, {'A', 0x0303, 0x00C3},
+        {'A', 0x0308, 0x00C4}, {'A', 0x030A, 0x00C5}, {'C', 0x0327, 0x00C7},
+        {'E', 0x0300, 0x00C8}, {'E', 0x0301, 0x00C9}, {'E', 0x0302, 0x00CA}, {'E', 0x0308, 0x00CB},
+        {'I', 0x0300, 0x00CC}, {'I', 0x0301, 0x00CD}, {'I', 0x0302, 0x00CE}, {'I', 0x0308, 0x00CF},
+        {'N', 0x0303, 0x00D1},
+        {'O', 0x0300, 0x00D2}, {'O', 0x0301, 0x00D3}, {'O', 0x0302, 0x00D4}, {'O', 0x0303, 0x00D5}, {'O', 0x0308, 0x00D6},
+        {'U', 0x0300, 0x00D9}, {'U', 0x0301, 0x00DA}, {'U', 0x0302, 0x00DB}, {'U', 0x0308, 0x00DC},
+        {'Y', 0x0301, 0x00DD},
+        {'a', 0x0300, 0x00E0}, {'a', 0x0301, 0x00E1}, {'a', 0x0302, 0x00E2}, {'a', 0x0303, 0x00E3},
+        {'a', 0x0308, 0x00E4}, {'a', 0x030A, 0x00E5}, {'c', 0x0327, 0x00E7},
+        {'e', 0x0300, 0x00E8}, {'e', 0x0301, 0x00E9}, {'e', 0x0302, 0x00EA}, {'e', 0x0308, 0x00EB},
+        {'i', 0x0300, 0x00EC}, {'i', 0x0301, 0x00ED}, {'i', 0x0302, 0x00EE}, {'i', 0x0308, 0x00EF},
+        {'n', 0x0303, 0x00F1},
+        {'o', 0x0300, 0x00F2}, {'o', 0x0301, 0x00F3}, {'o', 0x0302, 0x00F4}, {'o', 0x0303, 0x00F5}, {'o', 0x0308, 0x00F6},
+        {'u', 0x0300, 0x00F9}, {'u', 0x0301, 0x00FA}, {'u', 0x0302, 0x00FB}, {'u', 0x0308, 0x00FC},
+        {'y', 0x0301, 0x00FD}, {'y', 0x0308, 0x00FF},
+        // Latin Extended-A (U+0100..U+017F)
+        {'A', 0x0304, 0x0100}, {'a', 0x0304, 0x0101}, {'A', 0x0306, 0x0102}, {'a', 0x0306, 0x0103},
+        {'A', 0x0328, 0x0104}, {'a', 0x0328, 0x0105},
+        {'C', 0x0301, 0x0106}, {'c', 0x0301, 0x0107}, {'C', 0x0302, 0x0108}, {'c', 0x0302, 0x0109},
+        {'C', 0x0307, 0x010A}, {'c', 0x0307, 0x010B}, {'C', 0x030C, 0x010C}, {'c', 0x030C, 0x010D},
+        {'D', 0x030C, 0x010E}, {'d', 0x030C, 0x010F},
+        {'E', 0x0304, 0x0112}, {'e', 0x0304, 0x0113}, {'E', 0x0306, 0x0114}, {'e', 0x0306, 0x0115},
+        {'E', 0x0307, 0x0116}, {'e', 0x0307, 0x0117}, {'E', 0x0328, 0x0118}, {'e', 0x0328, 0x0119},
+        {'E', 0x030C, 0x011A}, {'e', 0x030C, 0x011B},
+        {'G', 0x0302, 0x011C}, {'g', 0x0302, 0x011D}, {'G', 0x0306, 0x011E}, {'g', 0x0306, 0x011F},
+        {'G', 0x0307, 0x0120}, {'g', 0x0307, 0x0121}, {'G', 0x0327, 0x0122}, {'g', 0x0327, 0x0123},
+        {'H', 0x0302, 0x0124}, {'h', 0x0302, 0x0125},
+        {'I', 0x0303, 0x0128}, {'i', 0x0303, 0x0129}, {'I', 0x0304, 0x012A}, {'i', 0x0304, 0x012B},
+        {'I', 0x0306, 0x012C}, {'i', 0x0306, 0x012D}, {'I', 0x0328, 0x012E}, {'i', 0x0328, 0x012F},
+        {'I', 0x0307, 0x0130}, {'J', 0x0302, 0x0134}, {'j', 0x0302, 0x0135},
+        {'K', 0x0327, 0x0136}, {'k', 0x0327, 0x0137},
+        {'L', 0x0301, 0x0139}, {'l', 0x0301, 0x013A}, {'L', 0x0327, 0x013B}, {'l', 0x0327, 0x013C},
+        {'L', 0x030C, 0x013D}, {'l', 0x030C, 0x013E},
+        {'N', 0x0301, 0x0143}, {'n', 0x0301, 0x0144}, {'N', 0x0327, 0x0145}, {'n', 0x0327, 0x0146},
+        {'N', 0x030C, 0x0147}, {'n', 0x030C, 0x0148},
+        {'O', 0x0304, 0x014C}, {'o', 0x0304, 0x014D}, {'O', 0x0306, 0x014E}, {'o', 0x0306, 0x014F},
+        {'O', 0x030B, 0x0150}, {'o', 0x030B, 0x0151},
+        {'R', 0x0301, 0x0154}, {'r', 0x0301, 0x0155}, {'R', 0x0327, 0x0156}, {'r', 0x0327, 0x0157},
+        {'R', 0x030C, 0x0158}, {'r', 0x030C, 0x0159},
+        {'S', 0x0301, 0x015A}, {'s', 0x0301, 0x015B}, {'S', 0x0302, 0x015C}, {'s', 0x0302, 0x015D},
+        {'S', 0x0327, 0x015E}, {'s', 0x0327, 0x015F}, {'S', 0x030C, 0x0160}, {'s', 0x030C, 0x0161},
+        {'T', 0x0327, 0x0162}, {'t', 0x0327, 0x0163}, {'T', 0x030C, 0x0164}, {'t', 0x030C, 0x0165},
+        {'U', 0x0303, 0x0168}, {'u', 0x0303, 0x0169}, {'U', 0x0304, 0x016A}, {'u', 0x0304, 0x016B},
+        {'U', 0x0306, 0x016C}, {'u', 0x0306, 0x016D}, {'U', 0x030A, 0x016E}, {'u', 0x030A, 0x016F},
+        {'U', 0x030B, 0x0170}, {'u', 0x030B, 0x0171}, {'U', 0x0328, 0x0172}, {'u', 0x0328, 0x0173},
+        {'W', 0x0302, 0x0174}, {'w', 0x0302, 0x0175}, {'Y', 0x0302, 0x0176}, {'y', 0x0302, 0x0177},
+        {'Y', 0x0308, 0x0178},
+        {'Z', 0x0301, 0x0179}, {'z', 0x0301, 0x017A}, {'Z', 0x0307, 0x017B}, {'z', 0x0307, 0x017C},
+        {'Z', 0x030C, 0x017D}, {'z', 0x030C, 0x017E},
+        // Cyrillic & Greek common
+        {0x0415, 0x0308, 0x0401}, {0x0435, 0x0308, 0x0451},
+        {0x0418, 0x0306, 0x0419}, {0x0438, 0x0306, 0x0439},
+        {0x0406, 0x0308, 0x0407}, {0x0456, 0x0308, 0x0457},
+        {0x0391, 0x0301, 0x0386}, {0x0395, 0x0301, 0x0388}, {0x0397, 0x0301, 0x0389},
+        {0x0399, 0x0301, 0x038A}, {0x039F, 0x0301, 0x038C}, {0x03A5, 0x0301, 0x038E}, {0x03A9, 0x0301, 0x038F},
+        {0x03B1, 0x0301, 0x03AC}, {0x03B5, 0x0301, 0x03AD}, {0x03B7, 0x0301, 0x03AE},
+        {0x03B9, 0x0301, 0x03AF}, {0x03BF, 0x0301, 0x03CC}, {0x03C5, 0x0301, 0x03CD}, {0x03C9, 0x0301, 0x03CE},
+    };
+    for (const auto& e : kTable) {
+        if (e.base == a && e.mark == b) return e.comp;
+    }
+    return 0;
+}
+
+std::string normalize_nfc(const std::string& s) {
+    // Fast path: pure ASCII needs no NFC work
+    bool has_non_ascii = false;
+    for (unsigned char c : s) {
+        if (c >= 0x80u) { has_non_ascii = true; break; }
+    }
+    if (!has_non_ascii) return s;
+
+    // Decode valid UTF-8; if any invalid byte sequence exists, preserve raw bytes untouched.
+    std::vector<uint32_t> cps;
+    cps.reserve(s.size());
+    for (size_t pos = 0; pos < s.size(); ) {
+        size_t len = 0;
+        const uint32_t cp = decode_utf8_cp(s, pos, len);
+        if (cp == 0xFFFDu && !(pos + 2 < s.size() &&
+                               static_cast<unsigned char>(s[pos]) == 0xEFu &&
+                               static_cast<unsigned char>(s[pos + 1]) == 0xBFu &&
+                               static_cast<unsigned char>(s[pos + 2]) == 0xBDu)) {
+            return s;
+        }
+        cps.push_back(cp);
+        pos += len;
+    }
+
+    // Canonical ordering of combining mark runs
+    for (size_t i = 0; i < cps.size(); ) {
+        if (nfc_ccc(cps[i]) == 0) { ++i; continue; }
+        size_t j = i + 1;
+        while (j < cps.size() && nfc_ccc(cps[j]) != 0) ++j;
+        for (size_t a = i + 1; a < j; ++a) {
+            const uint32_t key = cps[a];
+            const uint8_t kc = nfc_ccc(key);
+            size_t b = a;
+            while (b > i && nfc_ccc(cps[b - 1]) > kc) {
+                cps[b] = cps[b - 1];
+                --b;
+            }
+            cps[b] = key;
+        }
+        i = j;
+    }
+
+    // Canonical composition
+    std::vector<uint32_t> out_cps;
+    out_cps.reserve(cps.size());
+    int starter_idx = -1;
+    uint8_t last_cc = 0;
+    for (uint32_t ch : cps) {
+        const uint8_t cc = nfc_ccc(ch);
+        if (starter_idx >= 0 && (last_cc == 0 || last_cc < cc)) {
+            const uint32_t comp = nfc_compose_pair(out_cps[static_cast<size_t>(starter_idx)], ch);
+            if (comp != 0) {
+                out_cps[static_cast<size_t>(starter_idx)] = comp;
+                continue;
+            }
+        }
+        if (cc == 0) {
+            starter_idx = static_cast<int>(out_cps.size());
+            last_cc = 0;
+        } else {
+            last_cc = cc;
+        }
+        out_cps.push_back(ch);
+    }
+
+    std::string out;
+    out.reserve(s.size());
+    for (uint32_t cp : out_cps) append_utf8(cp, out);
+    return out;
 }
 
 bool is_nl_cp(uint32_t cp) {
@@ -168,21 +339,59 @@ bool is_letter_cp(uint32_t cp) {
            (cp >= 0x066Eu && cp <= 0x066Fu) ||
            (cp >= 0x0671u && cp <= 0x06D3u) ||
            (cp >= 0x0904u && cp <= 0x0939u) ||
+           (cp >= 0x0958u && cp <= 0x0961u) ||
+           (cp >= 0x0971u && cp <= 0x097Fu) ||
+           (cp >= 0x0985u && cp <= 0x09B9u) ||
+           (cp >= 0x0A05u && cp <= 0x0A39u) ||
+           (cp >= 0x0A85u && cp <= 0x0AB9u) ||
+           (cp >= 0x0B85u && cp <= 0x0BB9u) ||
+           (cp >= 0x0C05u && cp <= 0x0C39u) ||
+           (cp >= 0x0C85u && cp <= 0x0CB9u) ||
+           (cp >= 0x0D05u && cp <= 0x0D3Au) ||
+           (cp >= 0x0E01u && cp <= 0x0E30u) ||
+           (cp >= 0x0E32u && cp <= 0x0E33u) ||
+           (cp >= 0x0E40u && cp <= 0x0E46u) ||
+           (cp >= 0x0E81u && cp <= 0x0EAEu) ||
+           (cp >= 0x1000u && cp <= 0x102Au) ||
+           (cp >= 0x10A0u && cp <= 0x10FFu) ||
+           (cp >= 0x1100u && cp <= 0x11FFu) ||
+           (cp >= 0x1C90u && cp <= 0x1CBFu) ||
            (cp >= 0x1E00u && cp <= 0x1FFFu) ||
+           (cp >= 0x2D00u && cp <= 0x2D2Fu) ||
            (cp >= 0x3041u && cp <= 0x3096u) ||
            (cp >= 0x30A1u && cp <= 0x30FAu) ||
+           (cp >= 0x3131u && cp <= 0x318Eu) ||
            (cp >= 0x3400u && cp <= 0x4DBFu) ||
            (cp >= 0x4E00u && cp <= 0x9FFFu) ||
            (cp >= 0xAC00u && cp <= 0xD7AFu) ||
            (cp >= 0xF900u && cp <= 0xFAFFu) ||
+           (cp >= 0xFF21u && cp <= 0xFF3Au) ||
+           (cp >= 0xFF41u && cp <= 0xFF5Au) ||
+           (cp >= 0xFF66u && cp <= 0xFFDCu) ||
+           (cp >= 0x1D400u && cp <= 0x1D7C9u) ||
            (cp >= 0x20000u && cp <= 0x2FFFFu);
 }
 
 bool is_mark_cp(uint32_t cp) {
     return (cp >= 0x0300u && cp <= 0x036Fu) ||
+           (cp >= 0x0591u && cp <= 0x05BDu) ||
+           cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u ||
+           cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u ||
+           (cp >= 0x0610u && cp <= 0x061Au) ||
+           (cp >= 0x064Bu && cp <= 0x065Fu) ||
+           cp == 0x0670u ||
+           (cp >= 0x06D6u && cp <= 0x06EDu) ||
+           (cp >= 0x0900u && cp <= 0x0903u) ||
+           (cp >= 0x093Au && cp <= 0x094Fu) ||
+           (cp >= 0x0951u && cp <= 0x0957u) ||
+           (cp >= 0x0962u && cp <= 0x0963u) ||
+           cp == 0x0E31u ||
+           (cp >= 0x0E34u && cp <= 0x0E3Au) ||
+           (cp >= 0x0E47u && cp <= 0x0E4Eu) ||
            (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
            (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
            (cp >= 0x20D0u && cp <= 0x20FFu) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
            (cp >= 0xFE20u && cp <= 0xFE2Fu);
 }
 
@@ -843,11 +1052,12 @@ void Tokenizer::encode_bpe_chunk(const std::string& chunk, std::vector<uint32_t>
 }
 
 void Tokenizer::encode_plain_segment(const std::string& seg, std::vector<uint32_t>& out) const {
+    const std::string norm = use_nfc_ ? normalize_nfc(seg) : seg;
     size_t i = 0;
-    const size_t n = seg.size();
+    const size_t n = norm.size();
     while (i < n) {
-        const size_t clen = next_chunk_len(seg, i, max_number_digits_);
-        encode_bpe_chunk(seg.substr(i, clen), out);
+        const size_t clen = next_chunk_len(norm, i, max_number_digits_);
+        encode_bpe_chunk(norm.substr(i, clen), out);
         i += clen;
     }
 }

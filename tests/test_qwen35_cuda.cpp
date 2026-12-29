@@ -33,6 +33,10 @@ double to_mib(size_t bytes) {
 double cosine_sim(const float* a, const float* b, size_t n) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < n; ++i) {
+        const bool a_ninf = std::isinf(a[i]) && a[i] < 0.0f;
+        const bool b_ninf = std::isinf(b[i]) && b[i] < 0.0f;
+        if (a_ninf && b_ninf) continue;
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 0.0;
         const double va = static_cast<double>(a[i]);
         const double vb = static_cast<double>(b[i]);
         dot += va * vb;
@@ -46,6 +50,9 @@ double cosine_sim(const float* a, const float* b, size_t n) {
 float max_abs_diff(const float* a, const float* b, size_t n) {
     float mx = 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        const bool a_ninf = std::isinf(a[i]) && a[i] < 0.0f;
+        const bool b_ninf = std::isinf(b[i]) && b[i] < 0.0f;
+        if (a_ninf && b_ninf) continue;
         if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e9f;
         mx = std::max(mx, std::fabs(a[i] - b[i]));
     }
@@ -63,7 +70,7 @@ uint32_t argmax_f32(const float* a, size_t n) {
 
 bool all_finite(const std::vector<float>& v) {
     for (float x : v) {
-        if (!std::isfinite(x)) return false;
+        if (!std::isfinite(x) && !(std::isinf(x) && x < 0.0f)) return false;
     }
     return true;
 }
@@ -1042,6 +1049,105 @@ int main() {
                         (g1 == gs) ? "EXACT" : "DIFF");
             if (g1 != gs) all_ok = false;
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Section 4b: v4.1 Hardening Regressions (Padding Mask, Penalty Effect,
+    //             Odd Prefill Alignment, export_session_state Guard)
+    // ------------------------------------------------------------------------
+    {
+        std::printf("\n====================================================================\n");
+        std::printf("[SECTION 4b] v4.1 Hardening Regressions\n");
+        std::printf("====================================================================\n");
+        bool reg_ok = true;
+
+        // 1) Padding-token masking: logits[248070..248319] == -INFINITY, argmax < 248070
+        gpu->reset_kv_cache();
+        std::vector<uint32_t> pad_p = tok.encode("Hello world");
+        if (!gpu->prefill(pad_p.data(), pad_p.size(), 0, &err)) {
+            std::fprintf(stderr, "  FAIL: padding-mask prefill: %s\n", err.c_str());
+            reg_ok = false;
+        } else {
+            std::vector<float> pl(V);
+            gpu->copy_logits(pl.data(), V);
+            bool pad_ok = true;
+            for (size_t i = 0; i < 248070u && i < V; ++i) {
+                if (!std::isfinite(pl[i])) { pad_ok = false; break; }
+            }
+            for (size_t i = 248070u; i < V; ++i) {
+                if (!(std::isinf(pl[i]) && pl[i] < 0.0f)) { pad_ok = false; break; }
+            }
+            mxw::SamplingParams sp0;
+            sp0.temperature = 0.0f;
+            const uint32_t top1 = gpu->sample_next_token(sp0);
+            if (top1 >= 248070u) pad_ok = false;
+            std::printf("  padding_mask      : %s (top1=%u < 248070)\n", pad_ok ? "PASS" : "FAIL", top1);
+            reg_ok = reg_ok && pad_ok;
+        }
+
+        // 2) export_session_state guard: seq_len != history_len must fail
+        {
+            std::vector<uint8_t> bad_blob;
+            std::string exp_err;
+            const bool rejected = !gpu->export_session_state(static_cast<uint32_t>(pad_p.size()) + 1u, bad_blob, &exp_err);
+            std::printf("  export_len_guard  : %s (%s)\n", rejected ? "PASS" : "FAIL", exp_err.c_str());
+            reg_ok = reg_ok && rejected;
+        }
+
+        // 3) Real penalty effect: presence_penalty=2.0f changes output vs 0.0f AND B=1 == SpecDec
+        {
+            const std::vector<uint32_t> pp_ids = tok.encode(
+                build_chatml_prompt("Write a short paragraph about mountains, rivers, and forests.", false));
+            mxw::SamplingParams sp_no;
+            sp_no.temperature = 0.0f;
+            sp_no.presence_penalty = 0.0f;
+            mxw::SamplingParams sp_hi;
+            sp_hi.temperature = 0.0f;
+            sp_hi.presence_penalty = 2.0f;
+
+            const std::vector<uint32_t> g_no = run_b1_gen(*gpu, pp_ids, sp_no, 48);
+            const std::vector<uint32_t> g_hi = run_b1_gen(*gpu, pp_ids, sp_hi, 48);
+            SpecDecStats st_hi{};
+            const std::vector<uint32_t> g_hi_sd = run_specdec_gen(*gpu, proto_drafter, stop_toks, pp_ids, sp_hi, 48, &st_hi);
+            const bool pen_ok = (g_no != g_hi) && (g_hi == g_hi_sd);
+            std::printf("  penalty_effect    : %s (diff_vs_0=%s, B1==SpecDec=%s)\n",
+                        pen_ok ? "PASS" : "FAIL",
+                        (g_no != g_hi) ? "YES" : "NO",
+                        (g_hi == g_hi_sd) ? "EXACT" : "DIFF");
+            reg_ok = reg_ok && pen_ok;
+        }
+
+        // 4) Odd prefill(start_pos=137, count=71) vs forward_token parity
+        {
+            std::vector<uint32_t> odd_seq(208);
+            for (size_t i = 0; i < odd_seq.size(); ++i) odd_seq[i] = static_cast<uint32_t>(100u + (i * 37u) % 5000u);
+            gpu->reset_kv_cache();
+            for (size_t i = 0; i < odd_seq.size(); ++i) {
+                if (!gpu->forward_token(odd_seq[i], static_cast<uint32_t>(i), i + 1 == odd_seq.size(), &err)) {
+                    reg_ok = false; break;
+                }
+            }
+            std::vector<float> l_dec(V), l_pre(V);
+            gpu->copy_logits(l_dec.data(), V);
+
+            gpu->reset_kv_cache();
+            if (!gpu->prefill(odd_seq.data(), 137, 0, &err) ||
+                !gpu->prefill(odd_seq.data() + 137, 71, 137, &err)) {
+                std::fprintf(stderr, "  FAIL: odd prefill: %s\n", err.c_str());
+                reg_ok = false;
+            } else {
+                gpu->copy_logits(l_pre.data(), V);
+                const double cos_odd = cosine_sim(l_dec.data(), l_pre.data(), V);
+                const float err_odd = max_abs_diff(l_dec.data(), l_pre.data(), V);
+                const bool odd_ok = (cos_odd >= 0.9999) && (argmax_f32(l_dec.data(), V) == argmax_f32(l_pre.data(), V));
+                std::printf("  odd_prefill_137+71: %s (cos=%.6f, max_err=%.3e)\n",
+                            odd_ok ? "PASS" : "FAIL", cos_odd, err_odd);
+                reg_ok = reg_ok && odd_ok;
+            }
+        }
+
+        std::printf("  Section 4b: %s\n", reg_ok ? "PASS" : "FAIL");
+        all_ok = all_ok && reg_ok;
     }
 
     // ------------------------------------------------------------------------

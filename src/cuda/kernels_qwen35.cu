@@ -612,14 +612,14 @@ k_qknorm_partial_rope_kv_v3(float* __restrict__ q,
         const float inv = rsqrtf(ss * (1.0f / 256.0f) + eps);
         const float4 wa = __ldg(reinterpret_cast<const float4*>(norm_w + d0 + 0));
         const float4 wb = __ldg(reinterpret_cast<const float4*>(norm_w + d0 + 4));
-        x[0] *= inv * (1.0f + wa.x);
-        x[1] *= inv * (1.0f + wa.y);
-        x[2] *= inv * (1.0f + wa.z);
-        x[3] *= inv * (1.0f + wa.w);
-        x[4] *= inv * (1.0f + wb.x);
-        x[5] *= inv * (1.0f + wb.y);
-        x[6] *= inv * (1.0f + wb.z);
-        x[7] *= inv * (1.0f + wb.w);
+        const float vn0 = x[0] * inv; x[0] = fmaf(vn0, wa.x, vn0);
+        const float vn1 = x[1] * inv; x[1] = fmaf(vn1, wa.y, vn1);
+        const float vn2 = x[2] * inv; x[2] = fmaf(vn2, wa.z, vn2);
+        const float vn3 = x[3] * inv; x[3] = fmaf(vn3, wa.w, vn3);
+        const float vn4 = x[4] * inv; x[4] = fmaf(vn4, wb.x, vn4);
+        const float vn5 = x[5] * inv; x[5] = fmaf(vn5, wb.y, vn5);
+        const float vn6 = x[6] * inv; x[6] = fmaf(vn6, wb.z, vn6);
+        const float vn7 = x[7] * inv; x[7] = fmaf(vn7, wb.w, vn7);
     }
 
     // Split-Half Partial RoPE on dims [0..63]: pair (j, j+32) == (lane, lane ^ 4)
@@ -819,10 +819,9 @@ __device__ __forceinline__ void store_gated_out_d256(float* __restrict__ out,
     *reinterpret_cast<float4*>(dst + 4) = make_float4(r[4], r[5], r[6], r[7]);
 }
 
-// Branchless 3-instruction FP16->FP32 for non-negative KV scales (normal or zero; <6e-5 flushes to 0)
+// Exact IEEE-754 FP16->FP32 conversion (preserves subnormals, 0 B spill)
 __device__ __forceinline__ float fast_fp16_scale_to_f32(uint16_t h) {
-    const uint32_t u = static_cast<uint32_t>(h);
-    return (u < 0x0400u) ? 0.0f : __uint_as_float((u + 0x1C000u) << 13);
+    return __half2float(__ushort_as_half(h));
 }
 
 __device__ __forceinline__ void unpack_i4x8_raw(uint32_t w, float4& o0, float4& o1) {

@@ -280,6 +280,11 @@ bool MxwFile::open(const std::string& path, std::string* err) {
             return false;
         }
         const uint64_t elems = static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols);
+        if (elems > (UINT64_MAX / 4u)) {
+            set_err(err, "Tensor element count overflow");
+            close();
+            return false;
+        }
         if (t.dtype == MXW_DTYPE_FP32) {
             if (t.scales_offset != 0 || t.num_blocks != 0 || t.data_bytes < mxw_fp32_total_bytes(elems)) {
                 set_err(err, "Invalid FP32 tensor descriptor metadata");
@@ -419,13 +424,18 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 return false;
             }
         } else if (t.dtype == MXW_DTYPE_TIERED_VOCAB) {
+            if (t.role != MXW_TENSOR_EMBED_TOKENS && t.role != MXW_TENSOR_LM_HEAD) {
+                set_err(err, "TIERED_VOCAB dtype is only valid for EMBED_TOKENS or LM_HEAD");
+                close();
+                return false;
+            }
             if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
                 set_err(err, "TIERED_VOCAB tensor cols not divisible by 128");
                 close();
                 return false;
             }
             const uint64_t tier_h = header_->vocab_tier_h_rows;
-            if (tier_h == 0 || tier_h >= t.rows) {
+            if (tier_h == 0 || tier_h > t.rows) {
                 set_err(err, "Invalid header.vocab_tier_h_rows for TIERED_VOCAB");
                 close();
                 return false;
@@ -438,6 +448,44 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 set_err(err, "Invalid TIERED_VOCAB tensor descriptor metadata");
                 close();
                 return false;
+            }
+            // O(V) bijection and bounds validation for row_map <-> inv_map
+            const uint8_t* tbase = mapped_ + t.data_offset;
+            const uint32_t* row_map = reinterpret_cast<const uint32_t*>(tbase + L.row_map_off);
+            const uint32_t* inv_map = reinterpret_cast<const uint32_t*>(tbase + L.inv_map_off);
+            const uint32_t tier_h32 = static_cast<uint32_t>(tier_h);
+            const uint32_t tier_l32 = t.rows - tier_h32;
+            for (uint32_t r = 0; r < t.rows; ++r) {
+                const uint32_t rm = row_map[r];
+                const bool is_l = (rm & 0x80000000u) != 0u;
+                const uint32_t phys = rm & 0x7FFFFFFFu;
+                if (!is_l) {
+                    if (phys >= tier_h32 || inv_map[phys] != r) {
+                        set_err(err, "TIERED_VOCAB row_map/inv_map Tier-H bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                } else {
+                    if (phys >= tier_l32 || inv_map[tier_h32 + phys] != r) {
+                        set_err(err, "TIERED_VOCAB row_map/inv_map Tier-L bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t p = 0; p < t.rows; ++p) {
+                const uint32_t r = inv_map[p];
+                if (r >= t.rows) {
+                    set_err(err, "TIERED_VOCAB inv_map entry out of bounds");
+                    close();
+                    return false;
+                }
+                const uint32_t expected_rm = (p < tier_h32) ? p : (0x80000000u | (p - tier_h32));
+                if (row_map[r] != expected_rm) {
+                    set_err(err, "TIERED_VOCAB inv_map/row_map inverse mismatch");
+                    close();
+                    return false;
+                }
             }
         } else {
             set_err(err, "Unsupported tensor dtype in .mxw file");

@@ -160,7 +160,8 @@ typedef struct MxwHeader {
     uint32_t linear_value_head_dim;           /* Offset 224: Gated DeltaNet head_v_dim (128 for Qwen3.5-4B) */
     uint32_t linear_conv_kernel_dim;          /* Offset 228: Gated DeltaNet conv kernel size (4 for Qwen3.5-4B) */
     uint32_t vocab_tier_h_rows;               /* Offset 232: Tier-H row count for TIERED_VOCAB (32768) */
-    uint8_t  reserved_v3[20];                 /* Offset 236..255: Zero-filled padding to 256 bytes */
+    uint32_t active_vocab_size;               /* Offset 236: Valid non-padding vocab size (0 = auto/full vocab_size) */
+    uint8_t  reserved_v3[16];                 /* Offset 240..255: Zero-filled padding to 256 bytes */
 } MxwHeader;
 
 /* Fixed-size 64-byte tensor descriptor (little-endian). */
@@ -190,6 +191,7 @@ static_assert(offsetof(MxwHeader, linear_key_head_dim) == 220, "linear_key_head_
 static_assert(offsetof(MxwHeader, linear_value_head_dim) == 224, "linear_value_head_dim must be at offset 224");
 static_assert(offsetof(MxwHeader, linear_conv_kernel_dim) == 228, "linear_conv_kernel_dim must be at offset 228");
 static_assert(offsetof(MxwHeader, vocab_tier_h_rows) == 232, "vocab_tier_h_rows must be at offset 232");
+static_assert(offsetof(MxwHeader, active_vocab_size) == 236, "active_vocab_size must be at offset 236");
 #else
 _Static_assert(sizeof(MxwHeader) == 256, "MxwHeader must be exactly 256 bytes");
 _Static_assert(sizeof(MxwTensorDesc) == 64, "MxwTensorDesc must be exactly 64 bytes");
@@ -197,6 +199,7 @@ _Static_assert(offsetof(MxwHeader, sliding_window) == 120, "sliding_window must 
 _Static_assert(offsetof(MxwHeader, layer_types) == 148, "layer_types must be at offset 148");
 _Static_assert(offsetof(MxwHeader, linear_num_key_heads) == 212, "linear_num_key_heads must be at offset 212");
 _Static_assert(offsetof(MxwHeader, vocab_tier_h_rows) == 232, "vocab_tier_h_rows must be at offset 232");
+_Static_assert(offsetof(MxwHeader, active_vocab_size) == 236, "active_vocab_size must be at offset 236");
 #endif
 
 /* ============================================================================
@@ -204,7 +207,9 @@ _Static_assert(offsetof(MxwHeader, vocab_tier_h_rows) == 232, "vocab_tier_h_rows
  * ============================================================================ */
 
 static inline uint64_t mxw_align256(uint64_t n) {
-    return (n + (uint64_t)(MXW_ALIGNMENT - 1u)) & ~(uint64_t)(MXW_ALIGNMENT - 1u);
+    const uint64_t mask = (uint64_t)(MXW_ALIGNMENT - 1u);
+    if (n > UINT64_MAX - mask) return UINT64_MAX;
+    return (n + mask) & ~mask;
 }
 
 static inline uint64_t mxw_fp32_total_bytes(uint64_t num_elements) {
@@ -277,7 +282,8 @@ static inline int mxw_dtype_is_q8(uint32_t dtype) {
 }
 
 static inline int mxw_dtype_has_f16_scales(uint32_t dtype) {
-    return dtype == MXW_DTYPE_Q4_S_F16 || dtype == MXW_DTYPE_Q8_S_F16 || dtype == MXW_DTYPE_Q8_SP_F16;
+    return dtype == MXW_DTYPE_Q4_S_F16 || dtype == MXW_DTYPE_Q8_S_F16 ||
+           dtype == MXW_DTYPE_Q8_SP_F16 || dtype == MXW_DTYPE_Q5_S32_F16;
 }
 
 /* Exact IEEE-754 binary16 -> binary32 conversion (for CPU reference & host tools). */
@@ -342,8 +348,11 @@ static const float kMxwNf3Lut[8] = {
  * Low 16 bits: positive IEEE-754 FP16 d_super.
  * High 16 bits: 4 x 4-bit multipliers m_b in [0..15] at bits [16+4*b .. 19+4*b]. */
 static inline float mxw_k32_subblock_scale(uint32_t kscale, uint32_t b) {
+    if (b >= 4u) return 0.0f;
     uint16_t d_bits = (uint16_t)(kscale & 0xFFFFu);
-    if (d_bits == 0u) return 0.0f;
+    if ((d_bits & 0x7FFFu) == 0u) return 0.0f;        /* +0.0 / -0.0 */
+    if ((d_bits & 0x8000u) != 0u) return 0.0f;        /* negative scale rejected */
+    if ((d_bits & 0x7C00u) == 0x7C00u) return 0.0f;   /* Inf / NaN rejected */
     float d_super = mxw_fp16_to_fp32(d_bits);
     uint32_t m_b = (kscale >> (16u + (b << 2))) & 0xFu;
     return d_super * ((float)(m_b + 1u) * (1.0f / 16.0f));

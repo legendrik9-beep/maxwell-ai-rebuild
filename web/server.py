@@ -38,7 +38,9 @@ def _env_int(name: str, default: int) -> int:
 
 
 MAX_TOOL_ROUNDS = _env_int("MXW_MAX_TOOL_ROUNDS", 3)
+MAX_TOOL_CALLS_PER_ROUND = _env_int("MXW_MAX_TOOL_CALLS_PER_ROUND", 3)
 MAX_FETCH_PAGES = _env_int("MXW_MAX_FETCH_PAGES", 2)
+MIN_TOOL_ROUND_REMAINING_CTX = 384
 THINK_EFFORT_BUDGETS: dict[str, int] = {
     "fast": 256,
     "standard": 512,
@@ -121,7 +123,68 @@ def _db_path() -> str:
 
 worker = MxwWorker()
 _active_abort_event: asyncio.Event | None = None
-PIPE_DRAIN_TIMEOUT_S = 5.0
+PIPE_DRAIN_TIMEOUT_S = 12.0
+
+
+class LeadingThinkCloseFilter:
+    """Strips only a stray leading '</think>' (and optional '\\n\\n') at the very start of
+    the content channel, even if split across chunks. Once the first real content char
+    has been emitted, all subsequent text (including literal '<think>'/'</think>') passes
+    through untouched 1:1.
+    """
+
+    _TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._done = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self._done:
+            return chunk
+        self._buf += chunk
+        # Check if buffer still starts with (a prefix of) optional leading whitespace + "</think>"
+        stripped = self._buf.lstrip(" \t\r\n")
+        if not stripped:
+            # Only whitespace so far; keep waiting only if short, else emit
+            if len(self._buf) <= 8:
+                return ""
+            self._done = True
+            out = self._buf
+            self._buf = ""
+            return out
+        if stripped.startswith(self._TAG):
+            rest = stripped[len(self._TAG):]
+            # Strip up to two leading newlines after stray </think>
+            if rest.startswith("\r\n\r\n"):
+                rest = rest[4:]
+            elif rest.startswith("\n\n"):
+                rest = rest[2:]
+            elif rest.startswith("\r\n"):
+                rest = rest[2:]
+            elif rest.startswith("\n"):
+                rest = rest[1:]
+            self._buf = ""
+            self._done = True
+            return rest
+        if self._TAG.startswith(stripped):
+            # Partial prefix of "</think>" (e.g. "</" or "</thi"); hold for next chunk
+            return ""
+        # First real content token! Pass everything through from now on.
+        self._done = True
+        out = self._buf
+        self._buf = ""
+        return out
+
+    def flush(self) -> str:
+        if self._done or not self._buf:
+            return ""
+        self._done = True
+        out = self._buf
+        self._buf = ""
+        return out
 
 
 async def _await_uninterruptible(coro: Any) -> None:
@@ -329,6 +392,11 @@ async def api_update_chat(chat_id: str, body: UpdateChatRequest) -> dict[str, An
 
 @app.delete("/api/chats/{chat_id}")
 async def api_delete_chat(chat_id: str) -> dict[str, Any]:
+    if worker.busy and worker.active_chat_id == chat_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete chat while it is actively generating on the GPU",
+        )
     deleted = db.delete_chat(chat_id, db_path=_db_path())
     if not deleted:
         raise HTTPException(status_code=404, detail="Chat not found")
@@ -438,13 +506,19 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     max_seq=last_max_seq,
                     max_tokens=req.max_tokens,
                 )
+                avail_for_gen = last_max_seq - last_ctx - round_think_budget - 32
+                if avail_for_gen < 16:
+                    finish_reason = "length"
+                    break
+                round_max_tokens = min(req.max_tokens, avail_for_gen)
                 round_done: dict[str, Any] | None = None
                 round_has_think = False
+                content_filter = LeadingThinkCloseFilter()
                 async for ev in worker.stream_turn(
                     next_cmd,
                     next_payload,
                     think=round_think,
-                    max_tokens=req.max_tokens,
+                    max_tokens=round_max_tokens,
                     think_budget=round_think_budget,
                     temp=req.temp,
                     top_k=req.top_k,
@@ -473,14 +547,17 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                             thinking_parts.append(txt)
                             yield _sse("think", {"text": txt})
                         elif ch == "content":
-                            if "<think>" in txt or "</think>" in txt:
-                                txt = txt.replace("<think>", "").replace("</think>", "")
-                                if not txt:
-                                    continue
-                            content_parts.append(txt)
-                            yield _sse("content", {"text": txt})
+                            filtered = content_filter.feed(txt)
+                            if not filtered:
+                                continue
+                            content_parts.append(filtered)
+                            yield _sse("content", {"text": filtered})
                         # "tool" channel tokens are collected in done.tool_call_raw and emitted cleanly
                     elif ev_type == "done":
+                        tail_txt = content_filter.flush()
+                        if tail_txt:
+                            content_parts.append(tail_txt)
+                            yield _sse("content", {"text": tail_txt})
                         round_done = ev
                         break
                     elif ev_type == "error":
@@ -517,9 +594,29 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     break
 
                 if finish_reason == "tool_call" and req.web_search:
+                    remaining_ctx_now = last_max_seq - last_ctx
+                    if remaining_ctx_now < 96:
+                        finish_reason = "length"
+                        break
+                    if remaining_ctx_now < MIN_TOOL_ROUND_REMAINING_CTX and not forced_synthesis:
+                        forced_synthesis = True
+                        yield _sse(
+                            "status",
+                            {
+                                "phase": "tool_response",
+                                "round": tool_round,
+                                "synthesis": True,
+                                "ctx": last_ctx,
+                                "max_seq": last_max_seq,
+                            },
+                        )
+                        next_cmd = "tool_response"
+                        next_payload = format_tool_context([], final=True)
+                        continue
+
                     if not forced_synthesis and tool_round < MAX_TOOL_ROUNDS:
                         raw_calls = str(round_done.get("tool_call_raw", ""))
-                        parsed_calls = parse_tool_calls(raw_calls)
+                        parsed_calls = parse_tool_calls(raw_calls)[:MAX_TOOL_CALLS_PER_ROUND]
                         if not parsed_calls:
                             break
 

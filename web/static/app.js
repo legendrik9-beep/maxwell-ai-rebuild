@@ -980,7 +980,23 @@
       }
     }
 
+    let thinkRaf = null;
+    let thinkDirty = false;
+
+    function flushThinkRender() {
+      if (thinkRaf !== null) {
+        cancelAnimationFrame(thinkRaf);
+        thinkRaf = null;
+      }
+      if (thinkDirty) {
+        thinkDirty = false;
+        thinkContent.textContent = rawThink;
+        scrollToBottom(false);
+      }
+    }
+
     function finishThinking() {
+      flushThinkRender();
       if (thinkFinished) return;
       thinkFinished = true;
       if (thinkTimer) {
@@ -1007,11 +1023,21 @@
       }
       if (!thinkFinished) startThinkTimer();
       rawThink += chunk;
-      thinkContent.textContent = rawThink;
-      scrollToBottom(false);
+      thinkDirty = true;
+      if (thinkRaf === null) {
+        thinkRaf = requestAnimationFrame(() => {
+          thinkRaf = null;
+          flushThinkRender();
+        });
+      }
     }
 
     function setThinking(fullText, isLive) {
+      if (thinkRaf !== null) {
+        cancelAnimationFrame(thinkRaf);
+        thinkRaf = null;
+      }
+      thinkDirty = false;
       rawThink = fullText || "";
       if (!rawThink) return;
       thinkBox.hidden = false;
@@ -1116,7 +1142,7 @@
       scrollToBottom(false);
     }
 
-    const RENDER_INTERVAL_MS = 65;
+    const RENDER_INTERVAL_MS = 160;
     let renderTimer = null;
     let renderRaf = null;
     let lastRenderTs = 0;

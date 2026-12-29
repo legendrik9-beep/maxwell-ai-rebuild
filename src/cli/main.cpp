@@ -3,6 +3,7 @@
 #include "prompt_lookup.h"
 #include "tokenizer.h"
 
+#include <charconv>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -90,16 +91,19 @@ struct SpecialIds {
 
 mxw::PromptLookupDrafter::StopTokens make_stop_tokens(const SpecialIds& sid,
                                                       const MxwHeader& hdr,
-                                                      bool is_lfm3) {
+                                                      bool is_lfm3,
+                                                      uint32_t valid_vocab) {
     mxw::PromptLookupDrafter::StopTokens st;
     st.im_end = sid.im_end;
     st.eot = sid.eot;
+    st.pad = hdr.pad_token_id;
     st.im_start = sid.im_start;
     st.bos = sid.bos;
     st.think_start = sid.think_start;
     st.think_end = sid.think_end;
     st.tool_call_start = sid.tool_call_start;
     st.tool_call_end = sid.tool_call_end;
+    st.valid_vocab = (valid_vocab > 0 && valid_vocab <= hdr.vocab_size) ? valid_vocab : hdr.vocab_size;
     if (!is_lfm3) st.eos = hdr.eos_token_id;
     return st;
 }
@@ -703,7 +707,8 @@ bool run_turn(mxw::InferenceEngine& engine,
     sampling.seed = opts.seed;
 
     const bool specdec_active = !opts.no_specdec && engine.supports_verify_batch();
-    const mxw::PromptLookupDrafter::StopTokens stop_tokens = make_stop_tokens(sid, hdr, is_lfm3);
+    const mxw::PromptLookupDrafter::StopTokens stop_tokens =
+        make_stop_tokens(sid, hdr, is_lfm3, static_cast<uint32_t>(tok.vocab_size()));
     const bool greedy_like = (sampling.temperature <= 0.2f);
     int accept_streak = 0;
 
@@ -904,7 +909,8 @@ bool run_turn(mxw::InferenceEngine& engine,
         int n_draft = 0;
         if (specdec_active && state.current_pos + 4u < opts.max_seq && remaining >= 2u) {
             const int max_d = static_cast<int>((remaining - 1u < 3u) ? (remaining - 1u) : 3u);
-            n_draft = drafter.draft_next(pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts);
+            n_draft = drafter.draft_next(pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts,
+                                         /*high_verify_cost=*/is_qwen35);
         }
 
         if (n_draft >= 1) {
@@ -1342,14 +1348,19 @@ bool json_parse_string(const std::string& s, size_t& pos, std::string& out) {
                     uint32_t cp = 0;
                     if (!json_parse_hex4(s, pos, cp)) return false;
                     pos += 4;
-                    if (cp >= 0xD800u && cp <= 0xDBFFu && pos + 6 <= s.size() &&
-                        s[pos] == '\\' && s[pos + 1] == 'u') {
-                        uint32_t low = 0;
-                        if (!json_parse_hex4(s, pos + 2, low)) return false;
-                        if (low >= 0xDC00u && low <= 0xDFFFu) {
-                            pos += 6;
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                    if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        return false; // Unpaired low surrogate
+                    }
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos + 6 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u') {
+                            return false; // Unpaired high surrogate
                         }
+                        uint32_t low = 0;
+                        if (!json_parse_hex4(s, pos + 2, low) || low < 0xDC00u || low > 0xDFFFu) {
+                            return false; // Invalid low surrogate
+                        }
+                        pos += 6;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
                     }
                     json_append_utf8(cp, out);
                     break;
@@ -1357,6 +1368,7 @@ bool json_parse_string(const std::string& s, size_t& pos, std::string& out) {
                 default: return false;
             }
         } else {
+            if (static_cast<unsigned char>(c) < 0x20u) return false; // Raw unescaped control char
             out.push_back(c);
         }
     }
@@ -1444,12 +1456,14 @@ bool json_parse_value(const std::string& s, size_t& pos, JsonVal& out) {
         return true;
     }
     if (c == '-' || (c >= '0' && c <= '9')) {
-        char* end = nullptr;
-        const double val = std::strtod(s.c_str() + pos, &end);
-        if (!end || end == s.c_str() + pos) return false;
+        const char* first = s.data() + pos;
+        const char* last  = s.data() + s.size();
+        double val = 0.0;
+        const auto res = std::from_chars(first, last, val);
+        if (res.ec != std::errc{} || res.ptr == first || !std::isfinite(val)) return false;
         out.kind = JsonVal::Kind::Number;
         out.num = val;
-        pos = static_cast<size_t>(end - s.c_str());
+        pos = static_cast<size_t>(res.ptr - s.data());
         return true;
     }
     if (c == '{' || c == '[') {
@@ -1811,8 +1825,36 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 
     std::string err;
     const auto t_prefill_start = Clock::now();
-    if (!engine.prefill(delta.data(), delta.size(), prefill_start, &err)) {
-        emit_json_error("prefill failed: " + err);
+    constexpr size_t kAbortPrefillChunk = 128;
+    bool prefill_aborted = false;
+    for (size_t off = 0; off < delta.size(); off += kAbortPrefillChunk) {
+        if (g_stdio_abort != 0) {
+            prefill_aborted = true;
+            break;
+        }
+        const size_t n_chunk = std::min(kAbortPrefillChunk, delta.size() - off);
+        if (!engine.prefill(delta.data() + off, n_chunk,
+                            prefill_start + static_cast<uint32_t>(off), &err)) {
+            emit_json_error("prefill failed: " + err);
+            return;
+        }
+    }
+    if (!prefill_aborted && g_stdio_abort != 0) {
+        prefill_aborted = true;
+    }
+    if (prefill_aborted) {
+        engine.reset_kv_cache();
+        state = ReplState{};
+        drafter.reset();
+        g_stdio_abort = 0;
+        char done_buf[320];
+        std::snprintf(done_buf, sizeof(done_buf),
+                      "{\"type\":\"done\",\"finish_reason\":\"aborted\",\"tool_call_raw\":\"\","
+                      "\"ctx\":0,\"max_seq\":%u,\"prefill_tok\":0,\"prefill_tps\":0.00,"
+                      "\"decode_tok\":0,\"decode_tps\":0.00,\"think_tok\":0,\"think_forced\":false,"
+                      "\"spec_rounds\":0,\"spec_drafted\":0,\"spec_accepted\":0}",
+                      base_opts.max_seq);
+        emit_json_line(done_buf);
         return;
     }
 
@@ -1863,7 +1905,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     st.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
 
     const bool specdec_active = !base_opts.no_specdec && engine.supports_verify_batch();
-    const mxw::PromptLookupDrafter::StopTokens stop_tokens = make_stop_tokens(sid, hdr, is_lfm3);
+    const mxw::PromptLookupDrafter::StopTokens stop_tokens =
+        make_stop_tokens(sid, hdr, is_lfm3, static_cast<uint32_t>(tok.vocab_size()));
     const bool greedy_like = (sampling.temperature <= 0.2f);
     int accept_streak = 0;
 
@@ -2090,12 +2133,16 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 in_think = true;
                 emitter.set_channel("think");
             }
-        } else if (!in_tool_call && tok_id == sid.think_end && in_think) {
+        } else if (!in_tool_call && tok_id == sid.think_end && (in_think || think_forced)) {
             flush_tag_buf_raw(/*count_tok=*/false);
             emitter.flush_all();
-            in_think = false;
-            think_guard_done = true;
-            emitter.set_channel("content");
+            if (in_think) {
+                in_think = false;
+                think_guard_done = true;
+                emitter.set_channel("content");
+            }
+            // Swallow at most one stray </think> special token if think_budget force-closed early.
+            think_forced = false;
         } else if (!in_think && sid.tool_call_start != mxw::kInvalidToken && tok_id == sid.tool_call_start) {
             flush_tag_buf_raw(/*count_tok=*/false);
             emitter.set_channel("tool");
@@ -2175,7 +2222,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                 const int max_d = static_cast<int>((rem - 1u < 3u) ? (rem - 1u) : 3u);
                 uint32_t drafts[mxw::PromptLookupDrafter::kMaxDrafts];
                 const int n_draft = drafter.draft_next(
-                    pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts);
+                    pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts,
+                    /*high_verify_cost=*/is_qwen35);
 
                 if (n_draft >= 1) {
                     const int B = n_draft + 1;
@@ -2314,6 +2362,10 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
 
             const auto t0 = Clock::now();
             for (size_t i = 0; i < close_seq.size(); ++i) {
+                if (g_stdio_abort != 0) {
+                    aborted = true;
+                    break;
+                }
                 if (state.current_pos >= base_opts.max_seq - 1) {
                     hit_ctx_limit = true;
                     break;
@@ -2336,7 +2388,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             const auto t1 = Clock::now();
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-            if (hit_ctx_limit) {
+            if (aborted || hit_ctx_limit) {
                 break;
             }
             has_pending = false;
@@ -2397,7 +2449,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     tag_buf.clear();
     emitter.flush_all();
 
-    const bool aborted_in_think = (aborted && in_think && !completed_tool_call && !in_tool_call);
+    const bool aborted_in_think =
+        (aborted && (in_think || (think_forced && visible_tokens == 0)) && !completed_tool_call && !in_tool_call);
 
     if (aborted_in_think) {
         // Aborted before any visible content/tool call: rewind state to assistant_content_start
@@ -2912,6 +2965,7 @@ int main(int argc, char** argv) {
     mxw::EngineConfig cfg;
     cfg.max_seq_len = opts.max_seq;
     cfg.kv_dtype = opts.kv_dtype;
+    cfg.active_vocab_size = static_cast<uint32_t>(tok.vocab_size());
 
     if (!engine->load(opts.model_path, cfg, &err)) {
         std::fprintf(stderr, "Error loading model '%s': %s\n",

@@ -368,13 +368,69 @@ async def run_suite() -> None:
             if p.exists():
                 p.unlink()
 
-    # 6. Verify production DB was never touched
+    # 6. Unit regressions for v4.1 hardening (LeadingThinkCloseFilter, RFC-6598 SSRF, markdown.js, tools.py)
+    print("[6a] Testing v4.1 unit regressions (think filter, RFC-6598, tools.py, markdown.js)...")
+    from web.search import _is_forbidden_ip
+    from web.server import LeadingThinkCloseFilter
+    from web.tools import parse_tool_calls
+
+    # LeadingThinkCloseFilter: strips leading split </think>\n\n, preserves literal <think>code</think> after first char
+    flt = LeadingThinkCloseFilter()
+    out_chunks = [
+        flt.feed("</th"),
+        flt.feed("ink>\n\nHello "),
+        flt.feed("<think>code</think>"),
+        flt.feed(" end"),
+        flt.flush(),
+    ]
+    joined = "".join(out_chunks)
+    assert_cond(
+        joined == "Hello <think>code</think> end",
+        f"LeadingThinkCloseFilter mismatch: {joined!r}",
+    )
+
+    # RFC-6598 CGNAT / Tailscale 100.64.0.1 must be blocked
+    assert_cond(_is_forbidden_ip("100.64.0.1"), "RFC-6598 100.64.0.1 must be blocked")
+    assert_cond(not _is_forbidden_ip("93.184.216.34"), "Public IP 93.184.216.34 must be allowed")
+
+    # tools.py: quoted names + multiple functions + truncated trailing </tool_call>
+    raw_tc = (
+        '<tool_call>\n<function="web_search">\n<parameter="query">test1</parameter>\n</function>\n'
+        '<function=fetch_page>\n<parameter=url>https://example.com</parameter>\n</function>\n</tool_call>\n'
+        '<tool_call>\n<function=web_search>\n<parameter=query>rescued</parameter>\n</function>'
+    )
+    parsed_tc = parse_tool_calls(raw_tc)
+    assert_cond(len(parsed_tc) == 3, f"Expected 3 parsed tool calls, got {parsed_tc}")
+    assert_cond(parsed_tc[0]["name"] == "web_search" and parsed_tc[0]["arguments"]["query"] == "test1", str(parsed_tc))
+    assert_cond(parsed_tc[2]["arguments"]["query"] == "rescued", str(parsed_tc))
+
+    # markdown.js URL protection check (via node if installed, otherwise static check)
+    import shutil
+    md_js = REPO_ROOT / "web" / "static" / "markdown.js"
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_probe = (
+            f'const fs=require("fs"); const vm=require("vm"); const ctx={{window:{{}}}}; '
+            f'vm.runInNewContext(fs.readFileSync({json.dumps(str(md_js))},"utf8"), ctx); '
+            f'const r1=ctx.window.MxwMarkdown.render("See https://docs.python.org/3/library/__main__.html"); '
+            f'const r2=ctx.window.MxwMarkdown.render("[Py](https://en.wikipedia.org/wiki/Python_(programming_language))"); '
+            f'if(!r1.includes(\'href="https://docs.python.org/3/library/__main__.html"\') || r1.includes("<strong>")) process.exit(2); '
+            f'if(!r2.includes(\'href="https://en.wikipedia.org/wiki/Python_(programming_language)"\')) process.exit(3);'
+        )
+        res_node = subprocess.run([node_bin, "-e", js_probe], check=False)
+        assert_cond(res_node.returncode == 0, f"markdown.js node check failed with rc={res_node.returncode}")
+    else:
+        md_src = md_js.read_text(encoding="utf-8")
+        assert_cond("\\u0000LK" in md_src and "trimBalancedUrl" in md_src, "markdown.js missing LK placeholder/paren balancer")
+    print("  [6a] PASS: v4.1 unit regressions passed.")
+
+    # 7. Verify production DB was never touched
     prod_after = snapshot_prod_db()
     assert_cond(
         prod_before == prod_after,
         f"CRITICAL: Production DB changed!\nbefore={prod_before}\nafter={prod_after}",
     )
-    print("[6] PASS: web/data/chat.db* SHA256/mtime 100% unchanged and /tmp DB cleaned up.")
+    print("[7] PASS: web/data/chat.db* SHA256/mtime 100% unchanged and /tmp DB cleaned up.")
     print("ALL TESTS PASSED!")
 
 

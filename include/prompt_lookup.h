@@ -41,6 +41,7 @@ public:
     struct StopTokens {
         uint32_t eos             = UINT32_MAX;
         uint32_t eot             = UINT32_MAX;
+        uint32_t pad             = UINT32_MAX;
         uint32_t im_end          = UINT32_MAX;
         uint32_t im_start        = UINT32_MAX;
         uint32_t bos             = UINT32_MAX;
@@ -48,9 +49,11 @@ public:
         uint32_t think_end       = UINT32_MAX;
         uint32_t tool_call_start = UINT32_MAX;
         uint32_t tool_call_end   = UINT32_MAX;
+        uint32_t valid_vocab     = UINT32_MAX;
 
         bool is_stop(uint32_t tok) const {
-            return tok == eos || tok == eot || tok == im_end ||
+            return tok >= valid_vocab || tok == pad ||
+                   tok == eos || tok == eot || tok == im_end ||
                    tok == im_start || tok == bos ||
                    tok == think_start || tok == think_end ||
                    tok == tool_call_start || tok == tool_call_end;
@@ -316,13 +319,13 @@ public:
 
         int want = 0;
         if (high_verify_cost) {
-            // Calibrated for Qwen3.5-4B on K620 (T(2)/T(1) ~ 1.55x, T(3)/T(1) ~ 1.79x, T(4)/T(1) ~ 2.95x cliff).
-            // B=3 (want=2) strictly dominates B=4; avoid speculative misses on noisy lcp=1/cold lcp=2 matches.
-            if (best_lcp >= 4 ||
-                (best_lcp == 3 && (accept_streak >= 1 || (greedy_like && c1 >= 0.85f) || c1 >= 0.95f))) {
+            // Calibrated for Qwen3.5-4B on K620 (T(2)/T(1) = 1.83x -> break-even >83%, T(3)/T(1) = 2.49x).
+            // No B=4 (want=3) in high_verify_cost while T(4)/T(1) > 3.0x.
+            if (best_lcp >= 5 && c0 >= 0.90f && c1 >= 0.85f &&
+                (accept_streak >= 1 || best_lcp >= 7)) {
                 want = 2;
-            } else if ((best_lcp >= 3 && c0 >= 0.75f) ||
-                       (best_lcp == 2 && accept_streak >= 1 && c0 >= 0.85f)) {
+            } else if ((best_lcp >= 4 && c0 >= 0.85f) ||
+                       (best_lcp == 3 && c0 >= 0.90f && (greedy_like || accept_streak >= 1))) {
                 want = 1;
             }
         } else {

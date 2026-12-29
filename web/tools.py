@@ -90,7 +90,17 @@ _TOOL_CALL_BLOCK_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+_TRAILING_UNCLOSED_TOOL_CALL_RE = re.compile(
+    r"<tool_call>\s*(.*?</function>)\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
 _FUNCTION_RE = re.compile(
+    r"<function\s*=\s*([^\s>]+)\s*>(.*?)</function>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_FUNCTION_FALLBACK_RE = re.compile(
     r"<function\s*=\s*([^\s>]+)\s*>(.*?)(?:</function>|$)",
     re.DOTALL | re.IGNORECASE,
 )
@@ -113,32 +123,56 @@ def _strip_single_boundary_newlines(value: str) -> str:
     return value
 
 
-def parse_tool_calls(raw: str) -> list[dict[str, Any]]:
-    """Parse one or more <tool_call><function=...><parameter=...> blocks.
-
-    Returns a list of dicts: {"name": str, "arguments": dict[str, str], "raw": str}.
-    """
-    if not raw:
-        return []
-
+def _extract_functions(block_inner: str, raw_block: str, *, require_closed: bool = False) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
-    for block_match in _TOOL_CALL_BLOCK_RE.finditer(raw):
-        block_inner = block_match.group(1)
-        func_match = _FUNCTION_RE.search(block_inner)
-        if not func_match:
+    matches = list(_FUNCTION_RE.finditer(block_inner))
+    if not matches and not require_closed:
+        m = _FUNCTION_FALLBACK_RE.search(block_inner)
+        if m:
+            matches = [m]
+    for func_match in matches:
+        func_name = func_match.group(1).strip().strip("\"'")
+        if not func_name:
             continue
-        func_name = func_match.group(1).strip()
         func_body = func_match.group(2)
         args: dict[str, Any] = {}
         for param_match in _PARAM_RE.finditer(func_body):
-            key = param_match.group(1).strip()
+            key = param_match.group(1).strip().strip("\"'")
+            if not key:
+                continue
             val = _strip_single_boundary_newlines(param_match.group(2))
             args[key] = val
         calls.append(
             {
                 "name": func_name,
                 "arguments": args,
-                "raw": block_match.group(0),
+                "raw": raw_block,
             }
         )
+    return calls
+
+
+def parse_tool_calls(raw: str) -> list[dict[str, Any]]:
+    """Parse one or more <tool_call><function=...><parameter=...> blocks.
+
+    Supports multiple <function=...> entries inside a single <tool_call>, strips
+    optional quotes around function/parameter names, and rescues a trailing
+    truncated <tool_call> without </tool_call> if </function> was closed.
+    """
+    if not raw:
+        return []
+
+    calls: list[dict[str, Any]] = []
+    last_end = 0
+    for block_match in _TOOL_CALL_BLOCK_RE.finditer(raw):
+        calls.extend(_extract_functions(block_match.group(1), block_match.group(0), require_closed=False))
+        last_end = block_match.end()
+
+    # Rescue a trailing truncated <tool_call> (cut off by max_tokens) if </function> is closed.
+    tail = raw[last_end:]
+    if "<tool_call>" in tail.lower():
+        m_tail = _TRAILING_UNCLOSED_TOOL_CALL_RE.search(tail)
+        if m_tail:
+            calls.extend(_extract_functions(m_tail.group(1), m_tail.group(0), require_closed=True))
+
     return calls

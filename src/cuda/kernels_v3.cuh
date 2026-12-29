@@ -99,13 +99,15 @@ cudaError_t lmhead_tiered_v3_f32(const V3WeightView& w, const float* xn,
                                  float* logits, int V, int K, cudaStream_t st = 0,
                                  int* out_argmax = nullptr,
                                  LmHeadArgmaxScratch* argmax_scratch = nullptr,
-                                 bool write_logits = true);
+                                 bool write_logits = true,
+                                 int valid_vocab = 0);
 
 cudaError_t lmhead_tiered_v3_multi_f32(const V3WeightView& w, const float* xn,
                                        float* logits, int V, int K, int B, cudaStream_t st = 0,
                                        int* out_argmax = nullptr,
                                        LmHeadArgmaxScratch* argmax_scratch = nullptr,
-                                       bool write_logits = true);
+                                       bool write_logits = true,
+                                       int valid_vocab = 0);
 
 // ============================================================================
 // 7. Kernel Attributes, Spill & Occupancy Verification

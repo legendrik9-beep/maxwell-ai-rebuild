@@ -396,6 +396,49 @@ def test_section_4_lru_cache() -> None:
         fresh.close()
 
 
+def test_section_5_mid_prefill_abort() -> None:
+    print("\n=== Section 5: Mid-Prefill SIGUSR1 Abort ===")
+    worker = StdioWorker()
+    try:
+        worker.reset(system="You are helpful.")
+        # Build a ~600-token prompt so chunked prefill (128-tok chunks) takes > 2s and can be aborted mid-prefill.
+        long_prompt = ("Summarize the following technical notes carefully: " +
+                       "Quadro K620 GM107 sm_50 2048 MiB DDR3 bandwidth 26 GB/s Gated DeltaNet HYBRID KV cache. " * 40)
+        t0 = time.monotonic()
+        worker.send({
+            "cmd": "user",
+            "content": long_prompt,
+            "think": False,
+            "max_tokens": 64,
+            "temp": 0.0,
+        })
+        time.sleep(0.35)
+        worker.proc.send_signal(signal.SIGUSR1)
+        done_ev = None
+        while True:
+            ev = worker.read_event()
+            if ev.get("type") == "done":
+                done_ev = ev
+                break
+            if ev.get("type") == "error":
+                raise AssertionError(f"Unexpected error on mid-prefill abort: {ev}")
+        elapsed = time.monotonic() - t0
+        assert_cond(done_ev is not None, "Missing done event after mid-prefill SIGUSR1")
+        assert_cond(done_ev.get("finish_reason") == "aborted",
+                    f"Expected finish_reason='aborted', got {done_ev}")
+        assert_cond(int(done_ev.get("ctx", -1)) == 0,
+                    f"Expected ctx=0 after mid-prefill abort reset, got {done_ev}")
+        assert_cond(elapsed < 6.0, f"Mid-prefill abort took too long: {elapsed:.2f}s")
+        print(f"  [PASS] Mid-prefill SIGUSR1 aborted cleanly in {elapsed:.2f}s (ctx={done_ev['ctx']})")
+
+        # Verify worker stays completely healthy for a subsequent turn
+        follow = worker.run_turn("user", "Say OK.", think=False, max_tokens=16, temp=0.0)
+        assert_cond(len(follow["content"].strip()) > 0, f"Follow-up turn failed after mid-prefill abort: {follow}")
+        print(f"  [PASS] Post-abort follow-up turn succeeded: {follow['content'].strip()!r}")
+    finally:
+        worker.close()
+
+
 def main() -> int:
     for p in (MXW_CHAT, MODEL_PATH, TOK_DIR):
         assert_cond(p.exists(), f"Required path missing: {p}")
@@ -403,6 +446,7 @@ def main() -> int:
     test_section_1_cli_singleshot()
     test_section_2_and_3_stdio_worker()
     test_section_4_lru_cache()
+    test_section_5_mid_prefill_abort()
     print("\nALL QWEN3.5 CLI & STDIO-JSON TESTS PASSED!")
     return 0
 

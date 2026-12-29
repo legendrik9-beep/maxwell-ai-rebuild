@@ -5,6 +5,7 @@
 //   - <= 32 KiB total Smem per CTA (>= 2 CTAs/SMM occupancy on GM107)
 //   - Exact bit-level parity with include/mxw_format.h & src/cpu/cpu_engine.cpp
 #include "kernels_v3.cuh"
+#include "kernels.cuh"
 #include "mxw_format.h"
 
 #include <cuda_fp16.h>
@@ -131,10 +132,14 @@ __device__ __forceinline__ void stage_x_single_normed(float4* xs4, const float* 
         const int idx = (b << 3) | (j ^ (b & 7));
         const float4 v = xs4[idx];
         const float4 w = __ldg(&w4[i]);
-        xs4[idx] = make_float4(v.x * inv * (1.0f + w.x),
-                               v.y * inv * (1.0f + w.y),
-                               v.z * inv * (1.0f + w.z),
-                               v.w * inv * (1.0f + w.w));
+        const float vnx = v.x * inv;
+        const float vny = v.y * inv;
+        const float vnz = v.z * inv;
+        const float vnw = v.w * inv;
+        xs4[idx] = make_float4(fmaf(vnx, w.x, vnx),
+                               fmaf(vny, w.y, vny),
+                               fmaf(vnz, w.z, vnz),
+                               fmaf(vnw, w.w, vnw));
     }
 }
 
@@ -149,10 +154,14 @@ __device__ __forceinline__ void stage_x_seg_normed(float4* xs4, const float* __r
         const float4 w = __ldg(&w4[i]);
         const int b = i >> 3;
         const int j = i & 7;
-        xs4[(b << 3) | (j ^ (b & 7))] = make_float4(v.x * inv * (1.0f + w.x),
-                                                    v.y * inv * (1.0f + w.y),
-                                                    v.z * inv * (1.0f + w.z),
-                                                    v.w * inv * (1.0f + w.w));
+        const float vnx = v.x * inv;
+        const float vny = v.y * inv;
+        const float vnz = v.z * inv;
+        const float vnw = v.w * inv;
+        xs4[(b << 3) | (j ^ (b & 7))] = make_float4(fmaf(vnx, w.x, vnx),
+                                                    fmaf(vny, w.y, vny),
+                                                    fmaf(vnz, w.z, vnz),
+                                                    fmaf(vnw, w.w, vnw));
     }
 }
 
@@ -363,10 +372,14 @@ k_rmsnorm_zc_f32(const float* __restrict__ x, const float* __restrict__ norm_w,
     for (int i = threadIdx.x; i < n4; i += V3_THREADS) {
         const float4 v = __ldg(&x4[i]);
         const float4 w = __ldg(&w4[i]);
-        o4[i] = make_float4(v.x * inv * (1.0f + w.x),
-                            v.y * inv * (1.0f + w.y),
-                            v.z * inv * (1.0f + w.z),
-                            v.w * inv * (1.0f + w.w));
+        const float vnx = v.x * inv;
+        const float vny = v.y * inv;
+        const float vnz = v.z * inv;
+        const float vnw = v.w * inv;
+        o4[i] = make_float4(fmaf(vnx, w.x, vnx),
+                            fmaf(vny, w.y, vny),
+                            fmaf(vnz, w.z, vnz),
+                            fmaf(vnw, w.w, vnw));
     }
 }
 
@@ -388,8 +401,12 @@ k_residual_add_f32(float* __restrict__ y, const float* __restrict__ x, int n) {
 // ============================================================================
 
 __device__ __forceinline__ void dequant_row_device(int dtype, const void* p0, const void* p1, const void* p2,
-                                                   MxwTieredVocabLayout L, int token, float* out, int H) {
+                                                   MxwTieredVocabLayout L, int token, int V, float* out, int H) {
     const int tid = threadIdx.x;
+    if (token < 0 || token >= V) {
+        for (int i = tid; i < H; i += blockDim.x) out[i] = 0.0f;
+        return;
+    }
     if (dtype == MXW_DTYPE_FP32) {
         const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(p0) + static_cast<size_t>(token) * H);
         float4* dst = reinterpret_cast<float4*>(out);
@@ -497,26 +514,26 @@ __device__ __forceinline__ void dequant_row_device(int dtype, const void* p0, co
 
 __global__ void __launch_bounds__(V3_THREADS, 2)
 k_embed_lookup_v3(int dtype, const void* p0, const void* p1, const void* p2,
-                  MxwTieredVocabLayout L, int token, float* out, int H) {
-    dequant_row_device(dtype, p0, p1, p2, L, token, out, H);
+                  MxwTieredVocabLayout L, int token, int V, float* out, int H) {
+    dequant_row_device(dtype, p0, p1, p2, L, token, V, out, H);
 }
 
 __global__ void __launch_bounds__(V3_THREADS, 2)
 k_embed_lookup_batched_v3(int dtype, const void* p0, const void* p1, const void* p2,
                           MxwTieredVocabLayout L, const uint32_t* __restrict__ tokens,
-                          float* out, int H) {
+                          int V, float* out, int H) {
     const int c = blockIdx.x;
     const int tok = static_cast<int>(__ldg(&tokens[c]));
-    dequant_row_device(dtype, p0, p1, p2, L, tok, out + static_cast<size_t>(c) * H, H);
+    dequant_row_device(dtype, p0, p1, p2, L, tok, V, out + static_cast<size_t>(c) * H, H);
 }
 
 __global__ void __launch_bounds__(V3_THREADS, 2)
 k_embed_lookup_verify_v3(int dtype, const void* p0, const void* p1, const void* p2,
                          MxwTieredVocabLayout L, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
-                         float* out, int H) {
+                         int V, float* out, int H) {
     const int c = blockIdx.x;
     const uint32_t tok = (c == 0) ? t0 : (c == 1) ? t1 : (c == 2) ? t2 : t3;
-    dequant_row_device(dtype, p0, p1, p2, L, static_cast<int>(tok),
+    dequant_row_device(dtype, p0, p1, p2, L, static_cast<int>(tok), V,
                        out + static_cast<size_t>(c) * H, H);
 }
 
@@ -730,8 +747,8 @@ template <int DTYPE, bool USE_NORM, bool USE_RESID, bool USE_INVMAP, bool SINGLE
 __global__ void __launch_bounds__(V3_THREADS, 2)
 k_gemv_v3_f32(const void* p0, const void* p1, const void* p2,
               const float* __restrict__ x, const float* __restrict__ norm_w,
-              const float* __restrict__ resid, const uint32_t* __restrict__ inv_map,
-              float* __restrict__ y, int M, int K, int k_seg, float eps) {
+              const float* resid, const uint32_t* __restrict__ inv_map,
+              float* y, int M, int K, int k_seg, float eps) {
     extern __shared__ float4 dyn_xs4[];
     __shared__ float smem_red[V3_WARPS];
     __shared__ uint32_t smem_lut[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
@@ -768,8 +785,8 @@ k_gemv_v3_f32(const void* p0, const void* p1, const void* p2,
                 }
                 if (lane == 0) {
                     if constexpr (USE_RESID) {
-                        acc0 += __ldg(&resid[row0]);
-                        if (row0 + 1 < M) acc1 += __ldg(&resid[row0 + 1]);
+                        acc0 += resid[row0];
+                        if (row0 + 1 < M) acc1 += resid[row0 + 1];
                     }
                     if constexpr (USE_INVMAP) {
                         y[__ldg(&inv_map[row0])] = acc0;
@@ -817,8 +834,8 @@ k_gemv_v3_f32(const void* p0, const void* p1, const void* p2,
             }
             if (lane == 0) {
                 if constexpr (USE_RESID) {
-                    acc0 += __ldg(&resid[row0]);
-                    if (row0 + 1 < M) acc1 += __ldg(&resid[row0 + 1]);
+                    acc0 += resid[row0];
+                    if (row0 + 1 < M) acc1 += resid[row0 + 1];
                 }
                 if constexpr (USE_INVMAP) {
                     y[__ldg(&inv_map[row0])] = acc0;
@@ -1382,8 +1399,8 @@ __device__ __forceinline__ void seg_dot2_multi_v3(const void* p0, const void* p1
 template <int DTYPE, int B, bool USE_RESID, bool USE_INVMAP>
 __global__ void __launch_bounds__(V3_THREADS, 2)
 k_gemv_v3_multi_f32(const void* p0, const void* p1, const void* p2,
-                    const float* __restrict__ x, const float* __restrict__ resid,
-                    const uint32_t* __restrict__ inv_map, float* __restrict__ y,
+                    const float* __restrict__ x, const float* resid,
+                    const uint32_t* __restrict__ inv_map, float* y,
                     int M, int K, int k_seg, int y_stride) {
     extern __shared__ float4 dyn_xs4[];
     __shared__ uint32_t smem_lut[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
@@ -1433,8 +1450,8 @@ k_gemv_v3_multi_f32(const void* p0, const void* p1, const void* p2,
                         float v0 = acc0[v];
                         float v1 = acc1[v];
                         if constexpr (USE_RESID) {
-                            v0 += __ldg(&resid[static_cast<size_t>(v) * M + row0]);
-                            if (row0 + 1 < M) v1 += __ldg(&resid[static_cast<size_t>(v) * M + row0 + 1]);
+                            v0 += resid[static_cast<size_t>(v) * M + row0];
+                            if (row0 + 1 < M) v1 += resid[static_cast<size_t>(v) * M + row0 + 1];
                         }
                         y[static_cast<size_t>(v) * y_stride + dst0] = v0;
                         if (row0 + 1 < M) y[static_cast<size_t>(v) * y_stride + dst1] = v1;
@@ -1488,8 +1505,8 @@ k_gemv_v3_multi_f32(const void* p0, const void* p1, const void* p2,
                 float v0 = acc0[v];
                 float v1 = acc1[v];
                 if constexpr (USE_RESID) {
-                    v0 += __ldg(&resid[static_cast<size_t>(v) * M + row0]);
-                    if (row0 + 1 < M) v1 += __ldg(&resid[static_cast<size_t>(v) * M + row0 + 1]);
+                    v0 += resid[static_cast<size_t>(v) * M + row0];
+                    if (row0 + 1 < M) v1 += resid[static_cast<size_t>(v) * M + row0 + 1];
                 }
                 y[static_cast<size_t>(v) * y_stride + dst0] = v0;
                 if (row0 + 1 < M) y[static_cast<size_t>(v) * y_stride + dst1] = v1;
@@ -1623,7 +1640,7 @@ k_lmhead_tier_v3_f32(const void* p0, const void* p1, const void* p2,
                      float* __restrict__ logits,
                      LmHeadArgmaxScratch* __restrict__ scratch,
                      int part_offset,
-                     int M, int K) {
+                     int M, int K, int valid_vocab) {
     extern __shared__ float4 dyn_xs4[];
     __shared__ float sm_bv[V3_WARPS];
     __shared__ int   sm_bi[V3_WARPS];
@@ -1654,15 +1671,17 @@ k_lmhead_tier_v3_f32(const void* p0, const void* p1, const void* p2,
             }
             if (lane == 0) {
                 const int tok0 = static_cast<int>(__ldg(&inv_map[row0]));
-                if constexpr (WRITE_LOGITS) logits[tok0] = acc0;
+                const bool ok0 = (tok0 >= 0 && tok0 < valid_vocab);
+                if constexpr (WRITE_LOGITS) logits[tok0] = ok0 ? acc0 : -INFINITY;
                 if constexpr (TRACK_ARGMAX) {
-                    if (argmax_is_better(acc0, tok0, best_v, best_i)) { best_v = acc0; best_i = tok0; }
+                    if (ok0 && argmax_is_better(acc0, tok0, best_v, best_i)) { best_v = acc0; best_i = tok0; }
                 }
                 if (row0 + 1 < M) {
                     const int tok1 = static_cast<int>(__ldg(&inv_map[row0 + 1]));
-                    if constexpr (WRITE_LOGITS) logits[tok1] = acc1;
+                    const bool ok1 = (tok1 >= 0 && tok1 < valid_vocab);
+                    if constexpr (WRITE_LOGITS) logits[tok1] = ok1 ? acc1 : -INFINITY;
                     if constexpr (TRACK_ARGMAX) {
-                        if (argmax_is_better(acc1, tok1, best_v, best_i)) { best_v = acc1; best_i = tok1; }
+                        if (ok1 && argmax_is_better(acc1, tok1, best_v, best_i)) { best_v = acc1; best_i = tok1; }
                     }
                 }
             }
@@ -1699,7 +1718,7 @@ k_lmhead_tier_v3_multi_f32(const void* p0, const void* p1, const void* p2,
                            float* __restrict__ logits,
                            LmHeadArgmaxScratch* __restrict__ scratch,
                            int part_offset,
-                           int M, int K, int k_seg, int y_stride) {
+                           int M, int K, int k_seg, int y_stride, int valid_vocab) {
     extern __shared__ float4 dyn_xs4[];
     __shared__ float sm_bv[B][V3_WARPS];
     __shared__ int   sm_bi[B][V3_WARPS];
@@ -1771,19 +1790,21 @@ k_lmhead_tier_v3_multi_f32(const void* p0, const void* p1, const void* p2,
             }
             if (lane == 0) {
                 const int tok0 = static_cast<int>(__ldg(&inv_map[row0]));
+                const bool ok0 = (tok0 >= 0 && tok0 < valid_vocab);
                 const bool has1 = (row0 + 1 < M);
                 const int tok1 = has1 ? static_cast<int>(__ldg(&inv_map[row0 + 1])) : 0;
+                const bool ok1 = has1 && (tok1 >= 0 && tok1 < valid_vocab);
 #pragma unroll
                 for (int v = 0; v < B; ++v) {
                     if constexpr (WRITE_LOGITS) {
-                        logits[static_cast<size_t>(v) * y_stride + tok0] = acc0[v];
-                        if (has1) logits[static_cast<size_t>(v) * y_stride + tok1] = acc1[v];
+                        logits[static_cast<size_t>(v) * y_stride + tok0] = ok0 ? acc0[v] : -INFINITY;
+                        if (has1) logits[static_cast<size_t>(v) * y_stride + tok1] = ok1 ? acc1[v] : -INFINITY;
                     }
                     if constexpr (TRACK_ARGMAX) {
                         float bv = sm_bv[v][warp];
                         int   bi = sm_bi[v][warp];
-                        if (argmax_is_better(acc0[v], tok0, bv, bi)) { bv = acc0[v]; bi = tok0; }
-                        if (has1 && argmax_is_better(acc1[v], tok1, bv, bi)) { bv = acc1[v]; bi = tok1; }
+                        if (ok0 && argmax_is_better(acc0[v], tok0, bv, bi)) { bv = acc0[v]; bi = tok0; }
+                        if (ok1 && argmax_is_better(acc1[v], tok1, bv, bi)) { bv = acc1[v]; bi = tok1; }
                         sm_bv[v][warp] = bv;
                         sm_bi[v][warp] = bi;
                     }
@@ -1825,7 +1846,16 @@ k_lmhead_argmax_final(const LmHeadArgmaxScratch* __restrict__ scratch, int num_p
                 bi = id;
             }
         }
-        out_argmax[b] = bi;
+        out_argmax[b] = (bi == 0x7FFFFFFF) ? 0 : bi;
+    }
+}
+
+__global__ void __launch_bounds__(256, 4)
+k_mask_logits_tail(float* __restrict__ logits, int V, int valid_vocab) {
+    const int b = blockIdx.y;
+    const int idx = valid_vocab + static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx < V) {
+        logits[static_cast<size_t>(b) * static_cast<size_t>(V) + idx] = -INFINITY;
     }
 }
 
@@ -1957,8 +1987,8 @@ __device__ __forceinline__ void dequant_16_to_As(float (&As)[32][64],
 template <int DTYPE, bool RESID>
 __global__ void __launch_bounds__(128, 2)
 k_gemm_v3_64x32(const void* p0, const void* p1, const void* p2,
-                const float* __restrict__ x, float* __restrict__ y,
-                const float* __restrict__ resid, int M, int N, int K) {
+                const float* __restrict__ x, float* y,
+                const float* resid, int M, int N, int K) {
     alignas(16) __shared__ float As[32][64];  // 8192 B
     alignas(16) __shared__ float Bs[32][32];  // 4096 B
     __shared__ uint32_t smem_lut[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
@@ -2211,8 +2241,8 @@ __device__ __forceinline__ void dequant_16_to_As128(float (&As)[32][128],
 template <int DTYPE, bool RESID, bool ALIGNED_MN>
 __global__ void __launch_bounds__(256, 2)
 k_gemm_v3_128x64(const void* p0, const void* p1, const void* p2,
-                 const float* __restrict__ x, float* __restrict__ y,
-                 const float* __restrict__ resid, int M, int N, int K) {
+                 const float* __restrict__ x, float* y,
+                 const float* resid, int M, int N, int K) {
     alignas(16) __shared__ float As[32][128]; // 16384 B
     alignas(16) __shared__ float Bs[32][64];  //  8192 B
     __shared__ uint32_t smem_lut[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
@@ -2602,7 +2632,7 @@ template <int DTYPE, int B>
 cudaError_t launch_gemv_v3_multi_typed(const V3WeightView& w, const float* x, const float* resid,
                                        const uint32_t* inv_map, float* y,
                                        int M, int K, int y_stride, cudaStream_t st) {
-    const int lut_b = (DTYPE == MXW_DTYPE_IQ3_300) ? 2048 : ((DTYPE == MXW_DTYPE_NF3_K32) ? 512 : 0);
+    const int lut_b = (DTYPE == MXW_DTYPE_IQ3_300) ? 512 : 0;
     const int k_seg = choose_k_seg_multi(K, B, lut_b);
     const size_t smem = static_cast<size_t>(B) * k_seg * sizeof(float);
     const int num_tiles = (M + V3_WARPS * 2 - 1) / (V3_WARPS * 2);
@@ -2651,7 +2681,7 @@ cudaError_t launch_gateup_v3_typed(const V3WeightView& g, const V3WeightView& u,
 template <int DTYPE, int B>
 cudaError_t launch_gateup_v3_multi_typed(const V3WeightView& g, const V3WeightView& u,
                                          const float* x, float* out, int M, int K, cudaStream_t st) {
-    const int lut_b = (DTYPE == MXW_DTYPE_IQ3_300) ? 4096 : ((DTYPE == MXW_DTYPE_NF3_K32) ? 512 : 0);
+    const int lut_b = (DTYPE == MXW_DTYPE_IQ3_300) ? 1024 : 0;
     const int k_seg = choose_k_seg_multi(K, B, lut_b);
     const size_t smem = static_cast<size_t>(B) * k_seg * sizeof(float);
     const int num_tiles = (M + V3_WARPS * 2 - 1) / (V3_WARPS * 2);
@@ -2691,18 +2721,19 @@ template <int DTYPE>
 cudaError_t launch_lmhead_tier_b1(const V3WeightView& v, const float* xn,
                                   const uint32_t* inv_map, float* logits,
                                   LmHeadArgmaxScratch* scratch, int part_offset,
-                                  int M, int K, int grid, bool write_logits, bool track_argmax,
+                                  int M, int K, int valid_vocab, int grid,
+                                  bool write_logits, bool track_argmax,
                                   cudaStream_t st) {
     const size_t smem = static_cast<size_t>(K) * sizeof(float);
     if (write_logits && track_argmax) {
         k_lmhead_tier_v3_f32<DTYPE, true, true><<<grid, V3_THREADS, smem, st>>>(
-            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K);
+            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, valid_vocab);
     } else if (write_logits && !track_argmax) {
         k_lmhead_tier_v3_f32<DTYPE, true, false><<<grid, V3_THREADS, smem, st>>>(
-            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K);
+            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, valid_vocab);
     } else {
         k_lmhead_tier_v3_f32<DTYPE, false, true><<<grid, V3_THREADS, smem, st>>>(
-            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K);
+            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, valid_vocab);
     }
     return cudaGetLastError();
 }
@@ -2711,20 +2742,20 @@ template <int DTYPE, int B>
 cudaError_t launch_lmhead_tier_multi_b(const V3WeightView& v, const float* xn,
                                        const uint32_t* inv_map, float* logits,
                                        LmHeadArgmaxScratch* scratch, int part_offset,
-                                       int M, int K, int y_stride, int grid,
+                                       int M, int K, int y_stride, int valid_vocab, int grid,
                                        bool write_logits, bool track_argmax, cudaStream_t st) {
-    const int lut_b = (DTYPE == MXW_DTYPE_NF3_K32) ? 1024 : 0;
+    const int lut_b = 0;
     const int k_seg = choose_k_seg_multi(K, B, lut_b + 256); // +256 for sm_bv/sm_bi
     const size_t smem = static_cast<size_t>(B) * k_seg * sizeof(float);
     if (write_logits && track_argmax) {
         k_lmhead_tier_v3_multi_f32<DTYPE, B, true, true><<<grid, V3_THREADS, smem, st>>>(
-            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, k_seg, y_stride);
+            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, k_seg, y_stride, valid_vocab);
     } else if (write_logits && !track_argmax) {
         k_lmhead_tier_v3_multi_f32<DTYPE, B, true, false><<<grid, V3_THREADS, smem, st>>>(
-            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, k_seg, y_stride);
+            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, k_seg, y_stride, valid_vocab);
     } else {
         k_lmhead_tier_v3_multi_f32<DTYPE, B, false, true><<<grid, V3_THREADS, smem, st>>>(
-            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, k_seg, y_stride);
+            v.p0, v.p1, v.p2, xn, inv_map, logits, scratch, part_offset, M, K, k_seg, y_stride, valid_vocab);
     }
     return cudaGetLastError();
 }
@@ -2733,11 +2764,11 @@ template <int DTYPE>
 cudaError_t launch_lmhead_tier_multi(const V3WeightView& v, const float* xn,
                                      const uint32_t* inv_map, float* logits,
                                      LmHeadArgmaxScratch* scratch, int part_offset,
-                                     int M, int K, int B, int y_stride, int grid,
+                                     int M, int K, int B, int y_stride, int valid_vocab, int grid,
                                      bool write_logits, bool track_argmax, cudaStream_t st) {
-    if (B == 2) return launch_lmhead_tier_multi_b<DTYPE, 2>(v, xn, inv_map, logits, scratch, part_offset, M, K, y_stride, grid, write_logits, track_argmax, st);
-    if (B == 3) return launch_lmhead_tier_multi_b<DTYPE, 3>(v, xn, inv_map, logits, scratch, part_offset, M, K, y_stride, grid, write_logits, track_argmax, st);
-    if (B == 4) return launch_lmhead_tier_multi_b<DTYPE, 4>(v, xn, inv_map, logits, scratch, part_offset, M, K, y_stride, grid, write_logits, track_argmax, st);
+    if (B == 2) return launch_lmhead_tier_multi_b<DTYPE, 2>(v, xn, inv_map, logits, scratch, part_offset, M, K, y_stride, valid_vocab, grid, write_logits, track_argmax, st);
+    if (B == 3) return launch_lmhead_tier_multi_b<DTYPE, 3>(v, xn, inv_map, logits, scratch, part_offset, M, K, y_stride, valid_vocab, grid, write_logits, track_argmax, st);
+    if (B == 4) return launch_lmhead_tier_multi_b<DTYPE, 4>(v, xn, inv_map, logits, scratch, part_offset, M, K, y_stride, valid_vocab, grid, write_logits, track_argmax, st);
     return cudaErrorInvalidValue;
 }
 
@@ -2776,7 +2807,7 @@ cudaError_t embed_lookup_v3(const V3WeightView& w, int token, float* x,
         L = mxw_tiered_vocab_layout(static_cast<uint64_t>(V), static_cast<uint64_t>(H),
                                     static_cast<uint64_t>(w.tier_h_rows));
     }
-    k_embed_lookup_v3<<<1, V3_THREADS, 0, st>>>(w.dtype, w.p0, w.p1, w.p2, L, token, x, H);
+    k_embed_lookup_v3<<<1, V3_THREADS, 0, st>>>(w.dtype, w.p0, w.p1, w.p2, L, token, V, x, H);
     return cudaGetLastError();
 }
 
@@ -2788,7 +2819,7 @@ cudaError_t embed_lookup_batched_v3(const V3WeightView& w, const uint32_t* token
         L = mxw_tiered_vocab_layout(static_cast<uint64_t>(V), static_cast<uint64_t>(H),
                                     static_cast<uint64_t>(w.tier_h_rows));
     }
-    k_embed_lookup_batched_v3<<<C, V3_THREADS, 0, st>>>(w.dtype, w.p0, w.p1, w.p2, L, tokens, x, H);
+    k_embed_lookup_batched_v3<<<C, V3_THREADS, 0, st>>>(w.dtype, w.p0, w.p1, w.p2, L, tokens, V, x, H);
     return cudaGetLastError();
 }
 
@@ -2802,7 +2833,7 @@ cudaError_t embed_lookup_verify_v3(const V3WeightView& w,
                                     static_cast<uint64_t>(w.tier_h_rows));
     }
     k_embed_lookup_verify_v3<<<B, V3_THREADS, 0, st>>>(w.dtype, w.p0, w.p1, w.p2, L,
-                                                       t0, t1, t2, t3, x, H);
+                                                       t0, t1, t2, t3, V, x, H);
     return cudaGetLastError();
 }
 
@@ -2958,9 +2989,22 @@ cudaError_t gemm_gateup_swiglu_v3_f32(const V3WeightView& gate_w, const V3Weight
 cudaError_t lmhead_tiered_v3_f32(const V3WeightView& w, const float* xn,
                                  float* logits, int V, int K, cudaStream_t st,
                                  int* out_argmax, LmHeadArgmaxScratch* argmax_scratch,
-                                 bool write_logits) {
+                                 bool write_logits, int valid_vocab) {
+    const int eff_valid = (valid_vocab > 0 && valid_vocab <= V) ? valid_vocab : V;
     if (w.dtype != MXW_DTYPE_TIERED_VOCAB) {
-        return gemv_v3_f32(w, xn, nullptr, nullptr, logits, V, K, 1e-6f, st);
+        if (!logits) return cudaErrorInvalidValue;
+        cudaError_t err = gemv_v3_f32(w, xn, nullptr, nullptr, logits, V, K, 1e-6f, st);
+        if (err != cudaSuccess) return err;
+        if (eff_valid < V) {
+            const dim3 grid(((V - eff_valid) + 255) / 256, 1);
+            k_mask_logits_tail<<<grid, 256, 0, st>>>(logits, V, eff_valid);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) return err;
+        }
+        if (out_argmax != nullptr) {
+            return argmax_logits(logits, V, out_argmax, st);
+        }
+        return cudaSuccess;
     }
     const bool do_write  = write_logits && (logits != nullptr);
     const bool do_argmax = (out_argmax != nullptr && argmax_scratch != nullptr);
@@ -2980,7 +3024,7 @@ cudaError_t lmhead_tiered_v3_f32(const V3WeightView& w, const float* xn,
         V3WeightView vh{MXW_DTYPE_Q5_K32, base + L.tier_h_lo4_off, base + L.tier_h_kscale_off,
                         base + L.tier_h_hi1_off, 0};
         cudaError_t err = launch_lmhead_tier_b1<MXW_DTYPE_Q5_K32>(
-            vh, xn, inv_map, logits, argmax_scratch, part_off, tier_h, K, grid_h, do_write, do_argmax, st);
+            vh, xn, inv_map, logits, argmax_scratch, part_off, tier_h, K, eff_valid, grid_h, do_write, do_argmax, st);
         if (err != cudaSuccess) return err;
         part_off += grid_h;
     }
@@ -2990,7 +3034,7 @@ cudaError_t lmhead_tiered_v3_f32(const V3WeightView& w, const float* xn,
         V3WeightView vl{MXW_DTYPE_NF3_K32, base + L.tier_l_lo2_off, base + L.tier_l_kscale_off,
                         base + L.tier_l_hi1_off, 0};
         cudaError_t err = launch_lmhead_tier_b1<MXW_DTYPE_NF3_K32>(
-            vl, xn, inv_map + tier_h, logits, argmax_scratch, part_off, tier_l, K, grid_l, do_write, do_argmax, st);
+            vl, xn, inv_map + tier_h, logits, argmax_scratch, part_off, tier_l, K, eff_valid, grid_l, do_write, do_argmax, st);
         if (err != cudaSuccess) return err;
         part_off += grid_l;
     }
@@ -3004,9 +3048,25 @@ cudaError_t lmhead_tiered_v3_f32(const V3WeightView& w, const float* xn,
 cudaError_t lmhead_tiered_v3_multi_f32(const V3WeightView& w, const float* xn,
                                        float* logits, int V, int K, int B, cudaStream_t st,
                                        int* out_argmax, LmHeadArgmaxScratch* argmax_scratch,
-                                       bool write_logits) {
+                                       bool write_logits, int valid_vocab) {
+    const int eff_valid = (valid_vocab > 0 && valid_vocab <= V) ? valid_vocab : V;
     if (w.dtype != MXW_DTYPE_TIERED_VOCAB) {
-        return gemv_v3_multi_f32(w, xn, nullptr, logits, V, K, B, st);
+        if (!logits) return cudaErrorInvalidValue;
+        cudaError_t err = gemv_v3_multi_f32(w, xn, nullptr, logits, V, K, B, st);
+        if (err != cudaSuccess) return err;
+        if (eff_valid < V) {
+            const dim3 grid(((V - eff_valid) + 255) / 256, B);
+            k_mask_logits_tail<<<grid, 256, 0, st>>>(logits, V, eff_valid);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) return err;
+        }
+        if (out_argmax != nullptr) {
+            for (int b = 0; b < B; ++b) {
+                err = argmax_logits(logits + static_cast<size_t>(b) * static_cast<size_t>(V), V, out_argmax + b, st);
+                if (err != cudaSuccess) return err;
+            }
+        }
+        return cudaSuccess;
     }
     const bool do_write  = write_logits && (logits != nullptr);
     const bool do_argmax = (out_argmax != nullptr && argmax_scratch != nullptr);
@@ -3026,7 +3086,7 @@ cudaError_t lmhead_tiered_v3_multi_f32(const V3WeightView& w, const float* xn,
         V3WeightView vh{MXW_DTYPE_Q5_K32, base + L.tier_h_lo4_off, base + L.tier_h_kscale_off,
                         base + L.tier_h_hi1_off, 0};
         cudaError_t err = launch_lmhead_tier_multi<MXW_DTYPE_Q5_K32>(
-            vh, xn, inv_map, logits, argmax_scratch, part_off, tier_h, K, B, V, grid_h, do_write, do_argmax, st);
+            vh, xn, inv_map, logits, argmax_scratch, part_off, tier_h, K, B, V, eff_valid, grid_h, do_write, do_argmax, st);
         if (err != cudaSuccess) return err;
         part_off += grid_h;
     }
@@ -3036,7 +3096,7 @@ cudaError_t lmhead_tiered_v3_multi_f32(const V3WeightView& w, const float* xn,
         V3WeightView vl{MXW_DTYPE_NF3_K32, base + L.tier_l_lo2_off, base + L.tier_l_kscale_off,
                         base + L.tier_l_hi1_off, 0};
         cudaError_t err = launch_lmhead_tier_multi<MXW_DTYPE_NF3_K32>(
-            vl, xn, inv_map + tier_h, logits, argmax_scratch, part_off, tier_l, K, B, V, grid_l, do_write, do_argmax, st);
+            vl, xn, inv_map + tier_h, logits, argmax_scratch, part_off, tier_l, K, B, V, eff_valid, grid_l, do_write, do_argmax, st);
         if (err != cudaSuccess) return err;
         part_off += grid_l;
     }
@@ -3079,6 +3139,8 @@ int v3_kernels_check_attrs(bool verbose,
         {"gemv_v3_iq3_300",                 (const void*)k_gemv_v3_f32<MXW_DTYPE_IQ3_300,    false, false, false>,    256, 18432},
         {"gemv_v3_iq3_300_norm",            (const void*)k_gemv_v3_f32<MXW_DTYPE_IQ3_300,    true,  false, false>,    256, 10240},
         {"gemv_v3_iq3_300_resid",           (const void*)k_gemv_v3_f32<MXW_DTYPE_IQ3_300,    false, true,  false>,    256, 18432},
+        {"gemv_v3_iq3_300_resid_mseg",      (const void*)k_gemv_v3_f32<MXW_DTYPE_IQ3_300,    false, true,  false, false>, 256, 18432},
+        {"gemv_v3_q4_k32_resid_mseg",       (const void*)k_gemv_v3_f32<MXW_DTYPE_Q4_K32,     false, true,  false, false>, 256, 18432},
         {"gemv_v3_nf3_k32",                 (const void*)k_gemv_v3_f32<MXW_DTYPE_NF3_K32,    false, false, false>,    256, 18432},
         {"gemv_v3_nf3_k32_inv",             (const void*)k_gemv_v3_f32<MXW_DTYPE_NF3_K32,    false, false, true>,     256, 10240},
         {"gemv_v3_q4_k32",                  (const void*)k_gemv_v3_f32<MXW_DTYPE_Q4_K32,     false, false, false>,    256, 18432},
@@ -3092,6 +3154,7 @@ int v3_kernels_check_attrs(bool verbose,
         {"gateup_v3_q4_k32_norm",           (const void*)k_gateup_swiglu_v3_f32<MXW_DTYPE_Q4_K32,  true>,             256, 10240},
         {"gateup_v3_fp32_norm",             (const void*)k_gateup_swiglu_v3_f32<MXW_DTYPE_FP32,    true>,             256, 10240},
         {"gemv_v3_multi_b2_iq3_300",        (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_IQ3_300,    2, false, false>,  256, 20480},
+        {"gemv_v3_multi_b3_iq3_300",        (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_IQ3_300,    3, false, false>,  256, 30720},
         {"gemv_v3_multi_b4_iq3_300_resid",  (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_IQ3_300,    4, true,  false>,  256, 24576},
         {"gemv_v3_multi_b4_q4_k32_resid",   (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_Q4_K32,     4, true,  false>,  256, 24576},
         {"gemv_v3_multi_b4_q5_s32_f16",     (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_Q5_S32_F16, 4, false, false>,  256, 24576},
@@ -3100,6 +3163,7 @@ int v3_kernels_check_attrs(bool verbose,
         {"gemv_v3_multi_b4_fp16",           (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_FP16,       4, false, false>,  256, 24576},
         {"gemv_v3_multi_b4_fp32",           (const void*)k_gemv_v3_multi_f32<MXW_DTYPE_FP32,       4, false, false>,  256, 24576},
         {"gateup_v3_multi_b2_iq3_300",      (const void*)k_gateup_swiglu_v3_multi_f32<MXW_DTYPE_IQ3_300, 2>,          256, 20480},
+        {"gateup_v3_multi_b3_iq3_300",      (const void*)k_gateup_swiglu_v3_multi_f32<MXW_DTYPE_IQ3_300, 3>,          256, 30720},
         {"gateup_v3_multi_b4_iq3_300",      (const void*)k_gateup_swiglu_v3_multi_f32<MXW_DTYPE_IQ3_300, 4>,          256, 20480},
         {"gateup_v3_multi_b4_q4_k32",       (const void*)k_gateup_swiglu_v3_multi_f32<MXW_DTYPE_Q4_K32,  4>,          256, 20480},
         {"gateup_v3_multi_b4_fp32",         (const void*)k_gateup_swiglu_v3_multi_f32<MXW_DTYPE_FP32,    4>,          256, 20480},
@@ -3113,17 +3177,25 @@ int v3_kernels_check_attrs(bool verbose,
         {"gemm_v3_64x32_q5_k32",            (const void*)k_gemm_v3_64x32<MXW_DTYPE_Q5_K32,     false>,                128,     0},
         {"gemm_v3_64x32_q5_s32_f16",        (const void*)k_gemm_v3_64x32<MXW_DTYPE_Q5_S32_F16, false>,                128,     0},
         {"gemm_v3_128x64_iq3_300",          (const void*)k_gemm_v3_128x64<MXW_DTYPE_IQ3_300,   false, true>,          256,     0},
+        {"gemm_v3_128x64_iq3_300_unaligned",(const void*)k_gemm_v3_128x64<MXW_DTYPE_IQ3_300,   false, false>,         256,     0},
         {"gemm_v3_128x64_iq3_300_resid",    (const void*)k_gemm_v3_128x64<MXW_DTYPE_IQ3_300,   true,  true>,          256,     0},
+        {"gemm_v3_128x64_iq3_resid_unal",   (const void*)k_gemm_v3_128x64<MXW_DTYPE_IQ3_300,   true,  false>,         256,     0},
         {"gemm_v3_128x64_q4_k32",           (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q4_K32,    false, true>,          256,     0},
+        {"gemm_v3_128x64_q4_k32_unaligned", (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q4_K32,    false, false>,         256,     0},
         {"gemm_v3_128x64_q4_k32_resid",     (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q4_K32,    true,  true>,          256,     0},
         {"gemm_v3_gateup_128x64_iq3",       (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_IQ3_300, true>,     256,     0},
+        {"gemm_v3_gateup_128x64_iq3_unal",  (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_IQ3_300, false>,    256,     0},
         {"gemm_v3_gateup_128x64_q4",        (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_Q4_K32,  true>,     256,     0},
+        {"gemm_v3_gateup_128x64_q4_unal",   (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_Q4_K32,  false>,    256,     0},
         {"gemv_pair_v3_q5_s32_f16",         (const void*)k_gemv_pair_v3_f32<MXW_DTYPE_Q5_S32_F16>,                    256, 10240},
         {"lmhead_tier_b1_q5_argmax",        (const void*)k_lmhead_tier_v3_f32<MXW_DTYPE_Q5_K32,  true,  true>,        256, 10240},
         {"lmhead_tier_b1_nf3_argmax",       (const void*)k_lmhead_tier_v3_f32<MXW_DTYPE_NF3_K32, true,  true>,        256, 10240},
+        {"lmhead_tier_b3_q5_argmax",        (const void*)k_lmhead_tier_v3_multi_f32<MXW_DTYPE_Q5_K32,  3, false, true>, 256, 30720},
+        {"lmhead_tier_b3_nf3_argmax",       (const void*)k_lmhead_tier_v3_multi_f32<MXW_DTYPE_NF3_K32, 3, false, true>, 256, 30720},
         {"lmhead_tier_b4_q5_argmax",        (const void*)k_lmhead_tier_v3_multi_f32<MXW_DTYPE_Q5_K32,  4, false, true>, 256, 20480},
         {"lmhead_tier_b4_nf3_argmax",       (const void*)k_lmhead_tier_v3_multi_f32<MXW_DTYPE_NF3_K32, 4, false, true>, 256, 20480},
         {"lmhead_argmax_final",             (const void*)k_lmhead_argmax_final,                                        64,     0},
+        {"mask_logits_tail",                (const void*)k_mask_logits_tail,                                          256,     0},
     };
 
     size_t max_local = 0;
@@ -3133,8 +3205,16 @@ int v3_kernels_check_attrs(bool verbose,
     for (int i = 0; i < n; ++i) {
         cudaFuncAttributes attr{};
         int occ = 0;
-        cudaFuncGetAttributes(&attr, entries[i].fn);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, entries[i].fn, entries[i].threads, entries[i].dyn_smem);
+        cudaError_t e1 = cudaFuncGetAttributes(&attr, entries[i].fn);
+        cudaError_t e2 = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, entries[i].fn, entries[i].threads, entries[i].dyn_smem);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            if (verbose) {
+                std::printf("  %-32s ERROR: attr=%s occ=%s\n",
+                            entries[i].name, cudaGetErrorString(e1), cudaGetErrorString(e2));
+            }
+            min_occ = 0;
+            continue;
+        }
         const size_t tot_smem = attr.sharedSizeBytes + entries[i].dyn_smem;
         if (attr.localSizeBytes > max_local) max_local = attr.localSizeBytes;
         if (tot_smem > max_smem) max_smem = tot_smem;
