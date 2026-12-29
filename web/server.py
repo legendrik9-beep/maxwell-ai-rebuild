@@ -40,21 +40,21 @@ def _env_int(name: str, default: int) -> int:
 MAX_TOOL_ROUNDS = _env_int("MXW_MAX_TOOL_ROUNDS", 3)
 MAX_FETCH_PAGES = _env_int("MXW_MAX_FETCH_PAGES", 2)
 THINK_EFFORT_BUDGETS: dict[str, int] = {
-    "fast": 384,
-    "standard": 1024,
-    "long": 2048,
-    "very_long": 3072,
+    "fast": 256,
+    "standard": 512,
+    "long": 1024,
+    "very_long": 2048,
 }
 DEFAULT_THINK_EFFORT = "standard"
 MIN_ANSWER_RESERVE = _env_int("MXW_MIN_ANSWER_RESERVE", 256)
 FINAL_ANSWER_DIRECTIVE = (
-    "Beantworte die Nutzerfrage direkt, knapp und ausschließlich für den Nutzer auf Basis der Quellen. "
-    "Keine Selbstgespräche, kein lautes Abwägen einzelner Suchtreffer, keine Erwähnung von Tools, "
-    "Suchen oder Seitenabrufen. Korrigiere falsche Annahmen des Nutzers klar."
+    "Answer the user's request directly, concisely, and accurately in the same language "
+    "as the user's message based on the sources above. Do not narrate your search process "
+    "or mention tools, searches, or page fetches. Clearly correct any false premises."
 )
 EMPTY_FALLBACK_CONTENT = (
-    "Ich konnte anhand der bisherigen Suchergebnisse leider keine vollständige Antwort "
-    "erzeugen. Bitte formuliere die Frage etwas spezifischer oder versuche es erneut."
+    "I could not generate a complete answer from the available information. "
+    "Please rephrase your question more specifically or try again."
 )
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -106,12 +106,12 @@ def format_tool_context(blocks: list[str], *, final: bool) -> str:
     if final:
         if clean_blocks:
             context = "\n\n---\n\n".join(clean_blocks)
-            return f"Quellen-Kontext:\n{context}\n\n{FINAL_ANSWER_DIRECTIVE}"
-        return f"Quellen-Kontext abgeschlossen.\n\n{FINAL_ANSWER_DIRECTIVE}"
+            return f"Source context:\n{context}\n\n{FINAL_ANSWER_DIRECTIVE}"
+        return f"Source context complete.\n\n{FINAL_ANSWER_DIRECTIVE}"
     context = "\n\n---\n\n".join(clean_blocks)
     return (
-        f"Quellen-Kontext:\n{context}\n\n"
-        f"Falls die Quellen bereits ausreichen: {FINAL_ANSWER_DIRECTIVE}"
+        f"Source context:\n{context}\n\n"
+        f"If the sources are already sufficient: {FINAL_ANSWER_DIRECTIVE}"
     )
 
 
@@ -175,7 +175,7 @@ class SendMessageRequest(BaseModel):
     think_effort: Literal["fast", "standard", "long", "very_long"] = DEFAULT_THINK_EFFORT
     web_search: bool = True
     temp: float = Field(0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(1024, ge=1, le=8192)
+    max_tokens: int = Field(1024, ge=1, le=4096)
     top_k: int = Field(40, ge=0, le=500)
     top_p: float = Field(0.95, gt=0.0, le=1.0)
     presence_penalty: float = Field(0.0, ge=-2.0, le=2.0)
@@ -380,6 +380,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
 
         finish_reason = "stop"
         did_reset = False
+        reset_cached_tok = 0
         last_ctx = worker.ctx_pos
         last_max_seq = worker.max_seq
         stream_disconnected = False
@@ -400,6 +401,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                 history=history,
             )
             did_reset = bool(reset_info["did_reset"])
+            reset_cached_tok = int(reset_info.get("cached_tok", 0))
             last_ctx = int(reset_info["ctx"])
             last_max_seq = worker.max_seq
 
@@ -410,6 +412,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                     "did_reset": did_reset,
                     "ctx": last_ctx,
                     "max_seq": last_max_seq,
+                    "reset_cached_tok": reset_cached_tok,
                     "reset_prefill_tok": reset_info.get("prefill_tok", 0),
                     "reset_prefill_tps": reset_info.get("prefill_tps", 0.0),
                 },
@@ -470,6 +473,10 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
                             thinking_parts.append(txt)
                             yield _sse("think", {"text": txt})
                         elif ch == "content":
+                            if "<think>" in txt or "</think>" in txt:
+                                txt = txt.replace("<think>", "").replace("</think>", "")
+                                if not txt:
+                                    continue
                             content_parts.append(txt)
                             yield _sse("content", {"text": txt})
                         # "tool" channel tokens are collected in done.tool_call_raw and emitted cleanly
@@ -670,6 +677,7 @@ async def api_send_message(chat_id: str, req: SendMessageRequest) -> StreamingRe
             stats = {
                 "finish_reason": finish_reason,
                 "did_reset": did_reset,
+                "cached_tok": reset_cached_tok,
                 "ctx": last_ctx,
                 "max_seq": last_max_seq,
                 "prefill_tok": total_prefill_tok,

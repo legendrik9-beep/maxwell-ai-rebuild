@@ -6,6 +6,7 @@
 #include "tokenizer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -26,6 +27,7 @@ struct Args {
     std::string tokenizer_dir;
     std::string text_path;
     std::string kv = "int8";
+    bool kv_explicit = false;
     std::string backend =
 #ifdef MXW_ENABLE_CUDA
         "cuda";
@@ -34,6 +36,7 @@ struct Args {
 #endif
     std::string dump_nll_path;
     uint32_t ctx = 512;
+    uint32_t max_seq = 0;
     uint32_t stride = 512;
     uint32_t max_tokens = 0;
     uint32_t prefill_chunk = 128;
@@ -47,9 +50,10 @@ void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --model <path.mxw> --tokenizer <dir> --file <text.txt> [options]\n"
         "Options:\n"
-        "  --kv <int8|fp32>        KV cache dtype (default: int8)\n"
+        "  --kv <int8|fp32|hybrid> KV cache dtype (default: hybrid for Qwen3.5, int8 otherwise)\n"
         "  --backend <cuda|cpu>    Backend (default: cuda if built with CUDA)\n"
         "  --ctx <N>               Context window size (default: 512)\n"
+        "  --max-seq <N>           Engine max_seq_len (default: max(ctx, N))\n"
         "  --stride <N>            Stride between windows (default: 512)\n"
         "  --max-tokens <N>        Truncate tokenized input to N tokens (default: 0 = all)\n"
         "  --prefill-chunk <N>     Prefill chunk size (default: 128)\n"
@@ -84,11 +88,16 @@ bool parse_args(int argc, char** argv, Args& a) {
         } else if (arg == "--file") {
             const char* v = next(); if (!v) return false; a.text_path = v;
         } else if (arg == "--kv") {
-            const char* v = next(); if (!v) return false; a.kv = v;
+            const char* v = next(); if (!v) return false;
+            a.kv = v;
+            for (char& ch : a.kv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            a.kv_explicit = true;
         } else if (arg == "--backend") {
             const char* v = next(); if (!v) return false; a.backend = v;
         } else if (arg == "--ctx") {
             const char* v = next(); if (!v || !parse_u32(v, a.ctx)) return false;
+        } else if (arg == "--max-seq") {
+            const char* v = next(); if (!v || !parse_u32(v, a.max_seq)) return false;
         } else if (arg == "--stride") {
             const char* v = next(); if (!v || !parse_u32(v, a.stride)) return false;
         } else if (arg == "--max-tokens") {
@@ -118,8 +127,8 @@ bool parse_args(int argc, char** argv, Args& a) {
         std::fprintf(stderr, "Invalid ctx/stride (need ctx >= 2 and 1 <= stride <= ctx)\n");
         return false;
     }
-    if (a.kv != "int8" && a.kv != "fp32") {
-        std::fprintf(stderr, "Invalid --kv value: %s (expected int8 or fp32)\n", a.kv.c_str());
+    if (a.kv != "int8" && a.kv != "fp32" && a.kv != "hybrid") {
+        std::fprintf(stderr, "Invalid --kv value: %s (expected int8, fp32, or hybrid)\n", a.kv.c_str());
         return false;
     }
     if (a.bos != "off" && a.bos != "replace") {
@@ -203,10 +212,29 @@ int main(int argc, char** argv) {
         engine = mxw::create_cpu_engine();
     }
 
+    // Auto-select HYBRID KV for Qwen3.5 when --kv was not explicitly provided.
+    if (!args.kv_explicit) {
+        if (FILE* mf = std::fopen(args.model_path.c_str(), "rb")) {
+            MxwHeader peek{};
+            if (std::fread(&peek, sizeof(peek), 1, mf) == 1 &&
+                peek.magic == MXW_MAGIC &&
+                peek.arch_id == MXW_ARCH_QWEN3_5) {
+                args.kv = "hybrid";
+            }
+            std::fclose(mf);
+        }
+    }
+
     mxw::EngineConfig cfg;
-    cfg.max_seq_len = args.ctx;
+    cfg.max_seq_len = std::max(args.ctx, args.max_seq);
     cfg.prefill_chunk_size = args.prefill_chunk;
-    cfg.kv_dtype = (args.kv == "fp32") ? mxw::KvCacheDtype::FP32 : mxw::KvCacheDtype::INT8;
+    if (args.kv == "fp32") {
+        cfg.kv_dtype = mxw::KvCacheDtype::FP32;
+    } else if (args.kv == "hybrid") {
+        cfg.kv_dtype = mxw::KvCacheDtype::HYBRID;
+    } else {
+        cfg.kv_dtype = mxw::KvCacheDtype::INT8;
+    }
 
     const auto t_load0 = std::chrono::steady_clock::now();
     if (!engine->load(args.model_path, cfg, &err)) {

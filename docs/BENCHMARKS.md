@@ -174,3 +174,19 @@ Prompt: `"Explain the Linux virtual memory subsystem in detail."` (`prefill: 22 
 | `--temp 0.7 --top-k 20 --top-p 0.8 --presence-penalty 1.5` | `16.88 tok/s` (`7521.61 ms`) | `59.23` | `66.11 tok/s` (`332.76 ms`) |
 
 *Sampler-Overhead:* Durch den Bitonic-Top-K/Top-P-Kernel in Shared Memory sank die `sample_logits`-Latenz von **`+1,41 ms/tok`** (vor Block 3) auf **`0.089 ms/call`**. End-to-End in `mxw_chat` sind Greedy, Top-K/Top-P und Presence-Penalty innerhalb des Messrauschens gleich schnell (`16.88 – 16.91 tok/s`).
+
+## 10. `v4.0` — `Qwen/Qwen3.5-4B` (`.mxw v3`, `max_seq = 8192`, `kv = hybrid`)
+100 % VRAM-residente Ausführung auf NVIDIA Quadro K620 (`sm_50`, 2.048 MiB DDR3, `0 B` Register-Spill über alle CUDA-Kernels, `0 B` Laufzeit-Allokation).
+- **Format & Quantisierung (`.mxw v3`):** `IQ3_300`, `NF3_K32`, `Q4_K32`, `Q5_K32`, `Q5_S32_F16`, `TIERED_VOCAB`.
+- **State & Kontext:** `HYBRID`-KV-Cache (`8k`) + `50,25 MiB` FP32-DeltaNet/Conv-State für 24 Gated-DeltaNet-Layer + 8 Full-Attention-Layer.
+
+| Metrik | Gemessener Wert (`Quadro K620`, `sm_50`) | Hinweis |
+|---|---:|---|
+| Artefaktgröße (`artifacts/qwen35-4b-v3.mxw`) | **`1.718,51 MiB`** | 100 % resident in 2 GiB VRAM |
+| Single-Arena-VRAM (`max_seq = 8192`, `kv = hybrid`) | **`1.869,99 MiB`** | `1 × cudaMalloc`, Gate `<= 1.878 MiB`, `0 B` Spill |
+| Perplexity (`eval_ppl`, `--second-half`) | **`7,8311`** | `.mxw v3` Mixed-Precision |
+| Prefill (`pp512`) | **`64,30 tok/s`** | Custom `sm_50` GEMM + DeltaNet/Attention |
+| Decode (`tg128`) | **`8,00 tok/s`** | Greedy / Standard-Decode |
+| Decode @ `8k` Kontext | **`7,68 tok/s`** | Konstanter DeltaNet-State + kompakter Hybrid-KV |
+| SpecDec Burst-Decode (Prompt-Lookup) | **`9,56 tok/s`** | `24/24` Seed-Identity |
+| Host-RAM-Session-Switch (Prefix-LRU-Cache) | **`43,5 ms`** | **`395×`** schneller als Cold-Replay (`0 B` Zusatz-VRAM) |

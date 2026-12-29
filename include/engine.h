@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mxw {
 
@@ -16,8 +17,9 @@ inline constexpr uint32_t kInvalidToken = UINT32_MAX;
  * On Quadro K620 (2 GiB DDR3), INT8 per-head-per-token symmetric KV with FP32 scale
  * keeps Qwen3-1.7B @ 4k context comfortably below 1.85 GiB VRAM. */
 enum class KvCacheDtype : uint32_t {
-    FP32 = 0,
-    INT8 = 1
+    FP32   = 0,
+    INT8   = 1,
+    HYBRID = 2 /* Option A: K_rot[0..rot_dim-1] INT8 (FP16 scale/32), K_pass & V INT4 sym [-8..7] (FP16 scale/32) */
 };
 
 enum class BackendKind : uint32_t {
@@ -76,6 +78,22 @@ public:
      * Default no-op (returns true) for models without recurrent/ring state (e.g., Qwen3). */
     virtual bool save_state_snapshot() { return true; }
     virtual bool restore_state_snapshot() { return true; }
+
+    /* Optional host-RAM session state export/import (0 B extra GPU VRAM) for fast
+     * multi-session prefix switching at turn/reset boundaries. Default fallback returns false. */
+    virtual bool export_session_state(uint32_t seq_len,
+                                      std::vector<uint8_t>& out_blob,
+                                      std::string* err = nullptr) const {
+        (void)seq_len; (void)out_blob; (void)err;
+        return false;
+    }
+    virtual bool import_session_state(uint32_t seq_len,
+                                      const uint8_t* blob,
+                                      size_t blob_bytes,
+                                      std::string* err = nullptr) {
+        (void)seq_len; (void)blob; (void)blob_bytes; (void)err;
+        return false;
+    }
 
     virtual const MxwHeader&  model_config() const = 0;
     virtual EngineMemoryUsage memory_usage() const = 0;

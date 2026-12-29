@@ -171,7 +171,8 @@ public:
                    int max_drafts,
                    int accept_streak,
                    bool greedy_like,
-                   uint32_t out_drafts[kMaxDrafts]) const {
+                   uint32_t out_drafts[kMaxDrafts],
+                   bool high_verify_cost = false) const {
         if (!out_drafts || max_drafts <= 0 || indexed_len_ == 0) {
             return 0;
         }
@@ -314,14 +315,26 @@ public:
         const float c2 = (available >= 3) ? consensus[2] : 0.0f;
 
         int want = 0;
-        if (best_lcp >= 6 ||
-            (best_lcp >= 4 && (accept_streak >= 1 || (greedy_like && c2 >= 0.75f) || c2 >= 0.90f))) {
-            want = 3;
-        } else if (best_lcp >= 4 ||
-                   (best_lcp == 3 && (accept_streak >= 1 || (greedy_like && c1 >= 0.75f) || c1 >= 0.90f))) {
-            want = 2;
-        } else if (best_lcp >= 2 || (best_lcp == 1 && c0 >= 0.50f)) {
-            want = 1;
+        if (high_verify_cost) {
+            // Calibrated for Qwen3.5-4B on K620 (T(2)/T(1) ~ 1.55x, T(3)/T(1) ~ 1.79x, T(4)/T(1) ~ 2.95x cliff).
+            // B=3 (want=2) strictly dominates B=4; avoid speculative misses on noisy lcp=1/cold lcp=2 matches.
+            if (best_lcp >= 4 ||
+                (best_lcp == 3 && (accept_streak >= 1 || (greedy_like && c1 >= 0.85f) || c1 >= 0.95f))) {
+                want = 2;
+            } else if ((best_lcp >= 3 && c0 >= 0.75f) ||
+                       (best_lcp == 2 && accept_streak >= 1 && c0 >= 0.85f)) {
+                want = 1;
+            }
+        } else {
+            if (best_lcp >= 6 ||
+                (best_lcp >= 4 && (accept_streak >= 1 || (greedy_like && c2 >= 0.75f) || c2 >= 0.90f))) {
+                want = 3;
+            } else if (best_lcp >= 4 ||
+                       (best_lcp == 3 && (accept_streak >= 1 || (greedy_like && c1 >= 0.75f) || c1 >= 0.90f))) {
+                want = 2;
+            } else if (best_lcp >= 2 || (best_lcp == 1 && c0 >= 0.50f)) {
+                want = 1;
+            }
         }
 
         if (want > available) want = available;

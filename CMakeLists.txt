@@ -19,6 +19,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(mxw_common STATIC
     src/common/mxw_loader.cpp
     src/common/tokenizer.cpp
@@ -28,7 +30,7 @@ target_include_directories(mxw_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 add_library(mxw_cpu STATIC
     src/cpu/cpu_engine.cpp
 )
-target_link_libraries(mxw_cpu PUBLIC mxw_common)
+target_link_libraries(mxw_cpu PUBLIC mxw_common Threads::Threads)
 target_include_directories(mxw_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 add_executable(test_cpu_ref
@@ -41,21 +43,32 @@ add_executable(test_lfm3_cpu
 )
 target_link_libraries(test_lfm3_cpu PRIVATE mxw_cpu mxw_common)
 
+add_executable(test_qwen35_cpu
+    tests/test_qwen35_cpu.cpp
+)
+target_link_libraries(test_qwen35_cpu PRIVATE mxw_cpu mxw_common)
+
 # ---- CUDA targets (Agent-CUDA). sm_50 only; host flags stay free of -mavx2/-mfma/-mbmi2.
 if(CMAKE_CUDA_COMPILER)
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_ARCHITECTURES 50)
-    add_library(mxw_cuda_kernels STATIC src/cuda/kernels.cu)
-    target_include_directories(mxw_cuda_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_library(mxw_cuda_kernels STATIC src/cuda/kernels.cu src/cuda/kernels_v3.cu src/cuda/kernels_qwen35.cu)
+    target_include_directories(mxw_cuda_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda)
     target_compile_options(mxw_cuda_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_50 -lineinfo>)
     add_executable(test_cuda_kernels tests/test_cuda_kernels.cu)
     target_link_libraries(test_cuda_kernels PRIVATE mxw_cuda_kernels)
     target_compile_options(test_cuda_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_50>)
+    add_executable(test_cuda_kernels_v3 tests/test_cuda_kernels_v3.cu)
+    target_link_libraries(test_cuda_kernels_v3 PRIVATE mxw_cuda_kernels mxw_common)
+    target_compile_options(test_cuda_kernels_v3 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_50>)
+    add_executable(test_cuda_qwen35_ops tests/test_cuda_qwen35_ops.cu)
+    target_link_libraries(test_cuda_qwen35_ops PRIVATE mxw_cuda_kernels mxw_common)
+    target_compile_options(test_cuda_qwen35_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_50>)
 
     # Stage B2: full CUDA engine + verification against the CPU reference
     find_package(CUDAToolkit REQUIRED)
-    add_library(mxw_cuda_engine STATIC src/cuda/engine_cuda.cu)
+    add_library(mxw_cuda_engine STATIC src/cuda/engine_cuda.cu src/cuda/engine_qwen35.cu)
     target_include_directories(mxw_cuda_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda)
     target_compile_definitions(mxw_cuda_engine PUBLIC MXW_ENABLE_CUDA=1)
     target_compile_options(mxw_cuda_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -arch=sm_50 -lineinfo>)
@@ -64,6 +77,8 @@ if(CMAKE_CUDA_COMPILER)
     target_link_libraries(test_cuda_engine PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
     add_executable(test_lfm3_cuda tests/test_lfm3_cuda.cpp)
     target_link_libraries(test_lfm3_cuda PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
+    add_executable(test_qwen35_cuda tests/test_qwen35_cuda.cpp)
+    target_link_libraries(test_qwen35_cuda PRIVATE mxw_cuda_engine mxw_cpu mxw_common CUDA::cudart)
 endif()
 
 # ---- Phase 5B: lightweight Chat & Inference CLI

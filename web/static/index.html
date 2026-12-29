@@ -55,13 +55,13 @@
 
         <div id="status-pill" class="status-pill" title="Quadro K620 Engine-Status">
           <span id="status-dot" class="status-dot" aria-hidden="true"></span>
-          <span id="status-model" class="status-model">LFM3</span>
+          <span id="status-model" class="status-model">Qwen3.5-4B</span>
           <span class="status-sep">·</span>
           <span id="status-state" class="status-state">Verbinde…</span>
           <span class="status-sep hide-xs">·</span>
           <span class="ctx-wrap hide-xs" title="Kontext-Auslastung">
             <span class="ctx-bar"><span id="ctx-fill" class="ctx-fill"></span></span>
-            <span id="status-ctx" class="status-mono">0 / 16384</span>
+            <span id="status-ctx" class="status-mono">0 / 8192</span>
           </span>
           <span class="status-sep hide-sm">·</span>
           <span id="status-vram" class="status-mono hide-sm">— MiB</span>
@@ -74,23 +74,23 @@
           <section id="empty-state" class="empty-state">
             <div class="empty-badge">Lokal auf NVIDIA Quadro K620 (sm_50)</div>
             <h2 class="empty-heading">Wie kann ich dir helfen?</h2>
-            <p class="empty-sub">Stateful LFM3-Engine mit 16k Kontext, optionalem Thinking und lokaler Web-Suche.</p>
+            <p class="empty-sub">Qwen3.5-4B mit 8k Hybrid-KV &amp; Gated DeltaNet auf Quadro K620 (sm_50), optionalem Thinking und lokaler Web-Suche.</p>
             <div class="prompt-grid">
-              <button type="button" class="prompt-card" data-prompt="Erkläre mir kurz, warum INT8-KV-Cache auf einer 2-GB-GPU wie der Quadro K620 so viel Kontext ermöglicht." data-web="false">
-                <span class="prompt-card-tag">Lokal · Tech</span>
-                <span class="prompt-card-text">Warum spart INT8-KV-Cache auf der Quadro K620 so viel VRAM?</span>
+              <button type="button" class="prompt-card" data-prompt="Explain briefly how Gated DeltaNet and Hybrid-KV enable an 8k context window for Qwen3.5-4B on a 2 GiB NVIDIA Quadro K620." data-web="false">
+                <span class="prompt-card-tag">Local · Tech</span>
+                <span class="prompt-card-text">How do Gated DeltaNet &amp; Hybrid-KV fit 8k context on the Quadro K620?</span>
               </button>
-              <button type="button" class="prompt-card" data-prompt="Suche im Web nach dem Erscheinungsdatum und den technischen Daten der NVIDIA Quadro K620 und fasse es in 3 Stichpunkten zusammen." data-web="true">
-                <span class="prompt-card-tag">Web-Suche</span>
-                <span class="prompt-card-text">Release-Datum &amp; Eckdaten der Quadro K620 im Web nachschlagen</span>
+              <button type="button" class="prompt-card" data-prompt="Search the web for the release date and key technical specs of the NVIDIA Quadro K620 and summarize them in 3 concise bullet points." data-web="true">
+                <span class="prompt-card-tag">Web Search</span>
+                <span class="prompt-card-text">Look up the release date &amp; key specs of the NVIDIA Quadro K620</span>
               </button>
-              <button type="button" class="prompt-card" data-prompt="Schreibe eine saubere Python-Funktion mit Type-Hints, die eine CSV-Datei zeilenweise streamt und Durchschnittswerte pro Kategorie berechnet." data-web="false">
-                <span class="prompt-card-tag">Lokal · Code</span>
-                <span class="prompt-card-text">Python-Streaming-Aggregation für CSV-Dateien schreiben</span>
+              <button type="button" class="prompt-card" data-prompt="Write a clean Python function with type hints that streams a CSV file line by line and computes average values per category." data-web="false">
+                <span class="prompt-card-tag">Local · Code</span>
+                <span class="prompt-card-text">Write a streaming CSV aggregation function in Python</span>
               </button>
-              <button type="button" class="prompt-card" data-prompt="Suche im Web nach den aktuellen LTS-Versionen von Ubuntu und nenne kurz das Support-Ende der neuesten LTS." data-web="true">
-                <span class="prompt-card-tag">Web-Suche</span>
-                <span class="prompt-card-text">Aktuelle Ubuntu-LTS-Versionen und Support-Ende recherchieren</span>
+              <button type="button" class="prompt-card" data-prompt="Search the web for the current Ubuntu LTS releases and state the standard support end date of the latest LTS." data-web="true">
+                <span class="prompt-card-tag">Web Search</span>
+                <span class="prompt-card-text">Check current Ubuntu LTS releases and standard support end date</span>
               </button>
             </div>
           </section>

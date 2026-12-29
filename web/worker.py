@@ -36,13 +36,13 @@ class MxwWorker:
     ) -> None:
         self.binary = binary or os.environ.get("MXW_BIN", str(REPO_ROOT / "build" / "mxw_chat"))
         self.model_path = model_path or os.environ.get(
-            "MXW_MODEL", str(REPO_ROOT / "artifacts" / "lfm3-1.7b-qad-f16s-p2.mxw")
+            "MXW_MODEL", str(REPO_ROOT / "artifacts" / "qwen35-4b-v3.mxw")
         )
         self.tokenizer_dir = tokenizer_dir or os.environ.get(
-            "MXW_TOKENIZER", str(REPO_ROOT / "artifacts" / "lfm3-1.7b")
+            "MXW_TOKENIZER", str(REPO_ROOT / "artifacts" / "qwen3.5-4b")
         )
-        self.configured_max_seq = int(max_seq or os.environ.get("MXW_MAX_SEQ", "16384"))
-        self.kv_dtype = kv_dtype or os.environ.get("MXW_KV", "int8")
+        self.configured_max_seq = int(max_seq or os.environ.get("MXW_MAX_SEQ", "8192"))
+        self.kv_dtype = kv_dtype or os.environ.get("MXW_KV", "hybrid")
         self.use_cpu = (
             use_cpu
             if use_cpu is not None
@@ -373,6 +373,7 @@ class MxwWorker:
             return {
                 "did_reset": False,
                 "ctx": self.ctx_pos,
+                "cached_tok": 0,
                 "prefill_tok": 0,
                 "prefill_tps": 0.0,
             }
@@ -407,11 +408,23 @@ class MxwWorker:
                 self.active_web_search = web_search
                 self.ctx_pos = int(ev.get("ctx", 0))
                 self.reset_count += 1
+                cached_tok = int(ev.get("cached_tok", 0))
+                prefill_tok = int(ev.get("prefill_tok", 0))
+                prefill_tps = float(ev.get("prefill_tps", 0.0))
+                logger.info(
+                    "mxw_chat reset: chat=%s ctx=%d cached_tok=%d prefill_tok=%d prefill_tps=%.1f",
+                    chat_id,
+                    self.ctx_pos,
+                    cached_tok,
+                    prefill_tok,
+                    prefill_tps,
+                )
                 return {
                     "did_reset": True,
                     "ctx": self.ctx_pos,
-                    "prefill_tok": int(ev.get("prefill_tok", 0)),
-                    "prefill_tps": float(ev.get("prefill_tps", 0.0)),
+                    "cached_tok": cached_tok,
+                    "prefill_tok": prefill_tok,
+                    "prefill_tps": prefill_tps,
                 }
 
             err_msg = str(ev.get("message", "reset failed"))

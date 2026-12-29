@@ -1,4 +1,4 @@
-"""LFM3 XML tool-calling protocol helpers matching artifacts/lfm3-1.7b/chat_template.jinja."""
+"""XML tool-calling protocol helpers for Qwen3.5 (and compatible ChatML models)."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def render_tools_block(schemas: list[dict[str, Any]] | None = None) -> str:
 
 
 def build_system_prompt(web_search: bool = False, today: date | None = None) -> str:
-    """Build the system prompt with current date and optional LFM3 <tools> block."""
+    """Build the system prompt with current date and optional XML <tools> block."""
     current_date = (today or date.today()).isoformat()
     base = (
         f"You are a helpful, accurate, and concise assistant.\n"
@@ -63,8 +63,8 @@ def build_system_prompt(web_search: bool = False, today: date | None = None) -> 
 
     guidance = (
         "\nYou have access to web search tools. Use `web_search` for current events, "
-        "weather, release dates, or facts needing verification (use German queries for "
-        "German locations, e.g. \"Wetter Aachen aktuell Temperatur\"). "
+        "weather, release dates, or facts needing verification (match the query language "
+        "to the topic or location when helpful). "
         "Search neutrally and openly: never copy unverified claims, years, or version numbers "
         "from the user's question as facts into the search query; instead search for the topic "
         "plus status, year, or current version. "
@@ -72,7 +72,17 @@ def build_system_prompt(web_search: bool = False, today: date | None = None) -> 
         "Never make more than 1-2 `fetch_page` calls per user request, and do not retry blocked or JS-only pages. "
         "Answer concisely based on the tool results."
     )
-    return f"{base}{guidance}\n\n{render_tools_block()}"
+    format_hint = (
+        "\n\nIf you choose to call a function, ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    return f"{base}{guidance}\n\n{render_tools_block()}{format_hint}"
 
 
 _TOOL_CALL_BLOCK_RE = re.compile(
@@ -104,7 +114,7 @@ def _strip_single_boundary_newlines(value: str) -> str:
 
 
 def parse_tool_calls(raw: str) -> list[dict[str, Any]]:
-    """Parse one or more LFM3 <tool_call><function=...><parameter=...> blocks.
+    """Parse one or more <tool_call><function=...><parameter=...> blocks.
 
     Returns a list of dicts: {"name": str, "arguments": dict[str, str], "raw": str}.
     """
