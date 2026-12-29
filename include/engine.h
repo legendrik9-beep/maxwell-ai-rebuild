@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mxw {
 
@@ -77,6 +78,22 @@ public:
      * Default no-op (returns true) for models without recurrent/ring state (e.g., Qwen3). */
     virtual bool save_state_snapshot() { return true; }
     virtual bool restore_state_snapshot() { return true; }
+
+    /* Optional host-RAM session state export/import (0 B extra GPU VRAM) for fast
+     * multi-session prefix switching at turn/reset boundaries. Default fallback returns false. */
+    virtual bool export_session_state(uint32_t seq_len,
+                                      std::vector<uint8_t>& out_blob,
+                                      std::string* err = nullptr) const {
+        (void)seq_len; (void)out_blob; (void)err;
+        return false;
+    }
+    virtual bool import_session_state(uint32_t seq_len,
+                                      const uint8_t* blob,
+                                      size_t blob_bytes,
+                                      std::string* err = nullptr) {
+        (void)seq_len; (void)blob; (void)blob_bytes; (void)err;
+        return false;
+    }
 
     virtual const MxwHeader&  model_config() const = 0;
     virtual EngineMemoryUsage memory_usage() const = 0;

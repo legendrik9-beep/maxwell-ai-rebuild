@@ -1702,6 +1702,12 @@ public:
     void reset_kv_cache() override { if (impl_) impl_->reset_kv_cache(); }
     bool save_state_snapshot() override { return impl_ ? impl_->save_state_snapshot() : false; }
     bool restore_state_snapshot() override { return impl_ ? impl_->restore_state_snapshot() : false; }
+    bool export_session_state(uint32_t seq_len, std::vector<uint8_t>& out_blob, std::string* err) const override {
+        return impl_ ? impl_->export_session_state(seq_len, out_blob, err) : false;
+    }
+    bool import_session_state(uint32_t seq_len, const uint8_t* blob, size_t blob_bytes, std::string* err) override {
+        return impl_ ? impl_->import_session_state(seq_len, blob, blob_bytes, err) : false;
+    }
     const MxwHeader& model_config() const override {
         static const MxwHeader kEmpty{};
         return impl_ ? impl_->model_config() : kEmpty;

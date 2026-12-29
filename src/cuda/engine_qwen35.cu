@@ -769,6 +769,192 @@ public:
         return true;
     }
 
+    struct SessionBlobHeader {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t seq_len;
+        uint32_t kv_dtype;
+        uint32_t num_full_attn;
+        uint32_t n_kv;
+        uint32_t head_dim;
+        uint32_t reserved;
+        uint64_t state_region_bytes;
+        uint64_t kv_payload_bytes;
+        uint64_t history_bytes;
+    };
+    static constexpr uint32_t kSessionBlobMagic   = 0x3553584Du; // "MXS5"
+    static constexpr uint32_t kSessionBlobVersion = 1u;
+
+    bool export_session_state(uint32_t seq_len,
+                              std::vector<uint8_t>& out_blob,
+                              std::string* err = nullptr) const override {
+        if (!loaded_) { set_err(err, "engine not loaded"); return false; }
+        if (verify_pending_) { set_err(err, "cannot export session state while verify is pending"); return false; }
+        if (seq_len == 0 || seq_len > static_cast<uint32_t>(max_seq_)) {
+            set_err(err, "export_session_state: seq_len out of range");
+            return false;
+        }
+        if (kv_dtype_ != KvCacheDtype::HYBRID && kv_dtype_ != KvCacheDtype::FP32) {
+            set_err(err, "export_session_state: unsupported kv_dtype");
+            return false;
+        }
+
+        const size_t kv_heads = static_cast<size_t>(num_full_attn_) * static_cast<size_t>(nKV_);
+        const size_t sl       = static_cast<size_t>(seq_len);
+        size_t kv_payload_bytes = 0;
+        if (kv_dtype_ == KvCacheDtype::HYBRID) {
+            kv_payload_bytes = kv_heads * sl * (64u + 96u + 16u + 128u + 16u);
+        } else {
+            kv_payload_bytes = 2u * kv_heads * sl * static_cast<size_t>(D_) * sizeof(float);
+        }
+        const size_t history_bytes = sl * sizeof(uint32_t);
+        const size_t total_bytes   = sizeof(SessionBlobHeader) + state_region_bytes_ + kv_payload_bytes + history_bytes;
+
+        out_blob.resize(total_bytes);
+        SessionBlobHeader sh{};
+        sh.magic              = kSessionBlobMagic;
+        sh.version            = kSessionBlobVersion;
+        sh.seq_len            = seq_len;
+        sh.kv_dtype           = static_cast<uint32_t>(kv_dtype_);
+        sh.num_full_attn      = static_cast<uint32_t>(num_full_attn_);
+        sh.n_kv               = static_cast<uint32_t>(nKV_);
+        sh.head_dim           = static_cast<uint32_t>(D_);
+        sh.reserved           = 0u;
+        sh.state_region_bytes = static_cast<uint64_t>(state_region_bytes_);
+        sh.kv_payload_bytes   = static_cast<uint64_t>(kv_payload_bytes);
+        sh.history_bytes      = static_cast<uint64_t>(history_bytes);
+        std::memcpy(out_blob.data(), &sh, sizeof(sh));
+
+        uint8_t* dst = out_blob.data() + sizeof(sh);
+        if (state_region_bytes_ > 0) {
+            CK35(cudaMemcpyAsync(dst, d_state_region_, state_region_bytes_,
+                                 cudaMemcpyDeviceToHost, stream_), "export D2H SSM state");
+            dst += state_region_bytes_;
+        }
+
+        if (kv_heads > 0) {
+            const size_t ms = static_cast<size_t>(max_seq_);
+            auto copy_plane_d2h = [&](const void* src_dev, size_t slot_bytes, const char* label) -> bool {
+                const size_t width  = sl * slot_bytes;
+                const size_t spitch = ms * slot_bytes;
+                CK35(cudaMemcpy2DAsync(dst, width, src_dev, spitch, width, kv_heads,
+                                       cudaMemcpyDeviceToHost, stream_), label);
+                dst += width * kv_heads;
+                return true;
+            };
+            if (kv_dtype_ == KvCacheDtype::HYBRID) {
+                if (!copy_plane_d2h(kv_hyb_.k_rot,    64u,  "export D2H k_rot"))    return false;
+                if (!copy_plane_d2h(kv_hyb_.k_pass,   96u,  "export D2H k_pass"))   return false;
+                if (!copy_plane_d2h(kv_hyb_.k_scales, 16u,  "export D2H k_scales")) return false;
+                if (!copy_plane_d2h(kv_hyb_.v_data,   128u, "export D2H v_data"))   return false;
+                if (!copy_plane_d2h(kv_hyb_.v_scales, 16u,  "export D2H v_scales")) return false;
+            } else {
+                const size_t f32_slot = static_cast<size_t>(D_) * sizeof(float);
+                if (!copy_plane_d2h(kc_f32_, f32_slot, "export D2H kc_f32")) return false;
+                if (!copy_plane_d2h(vc_f32_, f32_slot, "export D2H vc_f32")) return false;
+            }
+        }
+
+        CK35(cudaStreamSynchronize(stream_), "export_session_state sync");
+
+        // Copy token history for exact presence/repetition penalty parity after restore.
+        uint32_t* h_dst = reinterpret_cast<uint32_t*>(dst);
+        const size_t avail_hist = (history_len_ > 0) ? static_cast<size_t>(history_len_) : 0u;
+        const size_t copy_hist  = std::min(sl, avail_hist);
+        if (copy_hist > 0) {
+            std::memcpy(h_dst, h_history_.data(), copy_hist * sizeof(uint32_t));
+        }
+        if (copy_hist < sl) {
+            std::fill(h_dst + copy_hist, h_dst + sl, kInvalidToken);
+        }
+        return true;
+    }
+
+    bool import_session_state(uint32_t seq_len,
+                              const uint8_t* blob,
+                              size_t blob_bytes,
+                              std::string* err = nullptr) override {
+        if (!loaded_) { set_err(err, "engine not loaded"); return false; }
+        if (!blob || blob_bytes < sizeof(SessionBlobHeader)) {
+            set_err(err, "import_session_state: blob too small");
+            return false;
+        }
+        SessionBlobHeader sh{};
+        std::memcpy(&sh, blob, sizeof(sh));
+        if (sh.magic != kSessionBlobMagic || sh.version != kSessionBlobVersion) {
+            set_err(err, "import_session_state: invalid blob magic or version");
+            return false;
+        }
+        if (sh.seq_len != seq_len || seq_len == 0 || seq_len > static_cast<uint32_t>(max_seq_)) {
+            set_err(err, "import_session_state: seq_len mismatch or out of range");
+            return false;
+        }
+        if (sh.kv_dtype != static_cast<uint32_t>(kv_dtype_) ||
+            sh.num_full_attn != static_cast<uint32_t>(num_full_attn_) ||
+            sh.n_kv != static_cast<uint32_t>(nKV_) ||
+            sh.head_dim != static_cast<uint32_t>(D_)) {
+            set_err(err, "import_session_state: engine geometry or kv_dtype mismatch");
+            return false;
+        }
+
+        const size_t kv_heads = static_cast<size_t>(num_full_attn_) * static_cast<size_t>(nKV_);
+        const size_t sl       = static_cast<size_t>(seq_len);
+        const size_t expected_kv_bytes =
+            (kv_dtype_ == KvCacheDtype::HYBRID)
+                ? (kv_heads * sl * (64u + 96u + 16u + 128u + 16u))
+                : (2u * kv_heads * sl * static_cast<size_t>(D_) * sizeof(float));
+        const size_t expected_hist_bytes = sl * sizeof(uint32_t);
+        const size_t expected_total =
+            sizeof(SessionBlobHeader) + state_region_bytes_ + expected_kv_bytes + expected_hist_bytes;
+        if (sh.state_region_bytes != static_cast<uint64_t>(state_region_bytes_) ||
+            sh.kv_payload_bytes != static_cast<uint64_t>(expected_kv_bytes) ||
+            sh.history_bytes != static_cast<uint64_t>(expected_hist_bytes) ||
+            blob_bytes != expected_total) {
+            set_err(err, "import_session_state: blob payload size mismatch");
+            return false;
+        }
+
+        reset_kv_cache();
+
+        const uint8_t* src = blob + sizeof(SessionBlobHeader);
+        if (state_region_bytes_ > 0) {
+            CK35(cudaMemcpyAsync(d_state_region_, src, state_region_bytes_,
+                                 cudaMemcpyHostToDevice, stream_), "import H2D SSM state");
+            src += state_region_bytes_;
+        }
+
+        if (kv_heads > 0) {
+            const size_t ms = static_cast<size_t>(max_seq_);
+            auto copy_plane_h2d = [&](void* dst_dev, size_t slot_bytes, const char* label) -> bool {
+                const size_t width  = sl * slot_bytes;
+                const size_t dpitch = ms * slot_bytes;
+                CK35(cudaMemcpy2DAsync(dst_dev, dpitch, src, width, width, kv_heads,
+                                       cudaMemcpyHostToDevice, stream_), label);
+                src += width * kv_heads;
+                return true;
+            };
+            if (kv_dtype_ == KvCacheDtype::HYBRID) {
+                if (!copy_plane_h2d(kv_hyb_.k_rot,    64u,  "import H2D k_rot"))    return false;
+                if (!copy_plane_h2d(kv_hyb_.k_pass,   96u,  "import H2D k_pass"))   return false;
+                if (!copy_plane_h2d(kv_hyb_.k_scales, 16u,  "import H2D k_scales")) return false;
+                if (!copy_plane_h2d(kv_hyb_.v_data,   128u, "import H2D v_data"))   return false;
+                if (!copy_plane_h2d(kv_hyb_.v_scales, 16u,  "import H2D v_scales")) return false;
+            } else {
+                const size_t f32_slot = static_cast<size_t>(D_) * sizeof(float);
+                if (!copy_plane_h2d(kc_f32_, f32_slot, "import H2D kc_f32")) return false;
+                if (!copy_plane_h2d(vc_f32_, f32_slot, "import H2D vc_f32")) return false;
+            }
+        }
+
+        CK35(cudaStreamSynchronize(stream_), "import_session_state sync");
+
+        const uint32_t* h_src = reinterpret_cast<const uint32_t*>(src);
+        std::memcpy(h_history_.data(), h_src, expected_hist_bytes);
+        history_len_ = static_cast<int>(seq_len);
+        pen_dirty_   = true;
+        return true;
+    }
+
     const MxwHeader&  model_config() const override { return hdr_; }
     EngineMemoryUsage memory_usage() const override { return mem_; }
     BackendKind       backend_kind() const override { return BackendKind::CUDA; }
