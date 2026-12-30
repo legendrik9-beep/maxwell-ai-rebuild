@@ -35,13 +35,18 @@ class MxwWorker:
         use_cpu: bool | None = None,
     ) -> None:
         self.binary = binary or os.environ.get("MXW_BIN", str(REPO_ROOT / "build" / "mxw_chat"))
-        self.model_path = model_path or os.environ.get(
-            "MXW_MODEL", str(REPO_ROOT / "artifacts" / "qwen35-4b-v3.mxw")
-        )
+        if model_path:
+            self.model_path = model_path
+        elif "MXW_MODEL" in os.environ:
+            self.model_path = os.environ["MXW_MODEL"]
+        else:
+            v41 = REPO_ROOT / "artifacts" / "qwen35-4b-v41.mxw"
+            v3 = REPO_ROOT / "artifacts" / "qwen35-4b-v3.mxw"
+            self.model_path = str(v41 if v41.exists() else v3)
         self.tokenizer_dir = tokenizer_dir or os.environ.get(
             "MXW_TOKENIZER", str(REPO_ROOT / "artifacts" / "qwen3.5-4b")
         )
-        self.configured_max_seq = int(max_seq or os.environ.get("MXW_MAX_SEQ", "8192"))
+        self.configured_max_seq = int(max_seq or os.environ.get("MXW_MAX_SEQ", "12288"))
         self.kv_dtype = kv_dtype or os.environ.get("MXW_KV", "hybrid")
         self.use_cpu = (
             use_cpu

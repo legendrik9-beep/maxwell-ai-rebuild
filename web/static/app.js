@@ -309,7 +309,7 @@
     el.statusModel.textContent = s.arch || "Qwen3.5-4B";
     el.statusState.textContent = !s.ready ? "Offline" : busy ? "Generating" : "Ready";
     const ctx = Number(s.ctx || 0);
-    const maxSeq = Number(s.max_seq || 8192);
+    const maxSeq = Number(s.max_seq || 12288);
     el.statusCtx.textContent = ctx + " / " + maxSeq;
     const pct = maxSeq > 0 ? Math.min(100, (ctx / maxSeq) * 100) : 0;
     el.ctxFill.style.width = pct.toFixed(1) + "%";

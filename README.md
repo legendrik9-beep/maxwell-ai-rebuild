@@ -105,3 +105,8 @@ Reproduzierbar über `./scripts/run_benchmarks.sh` (`v1.1`, `INT8 KV`, `max_seq=
 | **Qwen3-0.6B** | `llama.cpp` (`Q4_K_M`) | `328.65` | `433.07` | `33.96` | n/a | `785 MiB` |
 | **Qwen3-1.7B** | `maxwell-llm v1.1` (`Q4_S`+`Q8_S`, `INT8 KV`) | **`157.16`** (`+28.5%`) | `145.70` (`-14.8%`) | **`16.99`** (`+9.4%`) | `14.94` / `13.45` | **`1443 MiB`** (`-3.7%`) |
 | **Qwen3-1.7B** | `llama.cpp` (`Q4_K_M`) | `122.27` | `171.01` | `15.53` | n/a | `1499 MiB` |
+
+## v4.1 (Branch `feat/v4.1`)
+- **Format:** `CF3_300` (3.00 bpw, LUT-free D4-parity cubic-NF3 + `UF12_4x5`), `TIERED_VOCAB_V4` (16k `Q5_K32` + 16k `Q4_K32` + 215k `CF3_300`), `DOWN_PROJ_HI` (`L2..L29` split `[2560, 2048]` `Q4_K32` + `[2560, 7168]` `CF3_300`), `ssm_norm` `[1, 4096]` `FP32`.
+- **Exporter:** `tools/export_mxw_v41.py` (Chained Calibration `N=4096`, algebraisches Outlier-Balancing, SwiGLU-Kanal-Permutation, 4-Spalten Block-Cholesky-GPTQ).
+- **Web/Runtime:** Auto-Fallback `qwen35-4b-v41.mxw` → `qwen35-4b-v3.mxw`, Default-Kontext `12288` (`12k`) mit `24 MiB` `FP16`-DeltaNet-State.

@@ -1601,46 +1601,6 @@ k_attention_prefill_d256(const float* __restrict__ q,
     }
 }
 
-__device__ __forceinline__ void load_k_slot_d256_hybrid(const HybridKvPointers& kv,
-                                                        size_t slot,
-                                                        int lane,
-                                                        float4& k0, float4& k1) {
-    const int blk = lane >> 2;
-    const bool is_rot = (lane < 8);
-    const float k_bias = is_rot ? 8388736.0f : 8388616.0f;
-    const float k_sc = fast_fp16_scale_to_f32(__ldg(&kv.k_scales[slot * 8u + blk]));
-    uint32_t k_lo = 0u, k_hi = 0u;
-    if (is_rot) {
-        const uint2 u = __ldg(&reinterpret_cast<const uint2*>(kv.k_rot)[slot * 8u + lane]);
-        k_lo = u.x; k_hi = u.y;
-    } else {
-        k_lo = __ldg(&reinterpret_cast<const uint32_t*>(kv.k_pass)[slot * 24u + (lane - 8)]);
-    }
-    const uint32_t ka_u = is_rot ? (k_lo ^ 0x80808080u) : (k_lo & 0x0F0F0F0Fu);
-    const uint32_t kb_u = is_rot ? (k_hi ^ 0x80808080u) : ((k_lo >> 4) & 0x0F0F0F0Fu);
-    k0.x = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7440)) - k_bias) * k_sc;
-    k0.y = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7441)) - k_bias) * k_sc;
-    k0.z = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7442)) - k_bias) * k_sc;
-    k0.w = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7443)) - k_bias) * k_sc;
-    k1.x = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7440)) - k_bias) * k_sc;
-    k1.y = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7441)) - k_bias) * k_sc;
-    k1.z = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7442)) - k_bias) * k_sc;
-    k1.w = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7443)) - k_bias) * k_sc;
-}
-
-__device__ __forceinline__ void load_v_slot_d256_hybrid(const HybridKvPointers& kv,
-                                                        size_t slot,
-                                                        int lane,
-                                                        float4& v0, float4& v1) {
-    const int blk = lane >> 2;
-    const float v_sc = fast_fp16_scale_to_f32(__ldg(&kv.v_scales[slot * 8u + blk]));
-    const uint32_t vpw = __ldg(&reinterpret_cast<const uint32_t*>(kv.v_data)[slot * 32u + lane]);
-    float4 va, vb;
-    unpack_i4x8_raw(vpw, va, vb);
-    v0 = make_float4(va.x * v_sc, va.y * v_sc, va.z * v_sc, va.w * v_sc);
-    v1 = make_float4(vb.x * v_sc, vb.y * v_sc, vb.z * v_sc, vb.w * v_sc);
-}
-
 // Generic-GQA fallback for non-4:1 models (e.g. synthetic nH=4, nKV=2, D=256; 0 B spill)
 template <bool HYBRID>
 __global__ void __launch_bounds__(32)
