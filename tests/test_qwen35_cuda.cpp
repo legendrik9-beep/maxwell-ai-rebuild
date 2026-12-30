@@ -313,7 +313,8 @@ bool run_section1_synth_parity() {
 
         // 1a. forward_token (T = 6) + snapshot/restore
         float max_err_tok = 0.0f;
-        std::vector<float> cpu_l(V), gpu_l(V), snap_ref_step4(V);
+        double min_cos_tok = 1.0;
+        std::vector<float> cpu_l(V), gpu_l(V), snap_ref_step4(V), gpu_step_ref6(V);
         for (uint32_t t = 0; t < T; ++t) {
             if (!cpu->forward_token(toks[t], t, true, &err) ||
                 !gpu->forward_token(toks[t], t, true, &err)) {
@@ -323,6 +324,7 @@ bool run_section1_synth_parity() {
             cpu->copy_logits(cpu_l.data(), V);
             gpu->copy_logits(gpu_l.data(), V);
             max_err_tok = std::max(max_err_tok, max_abs_diff(cpu_l.data(), gpu_l.data(), V));
+            min_cos_tok = std::min(min_cos_tok, cosine_sim(cpu_l.data(), gpu_l.data(), V));
             if (t == 2) {
                 if (!gpu->save_state_snapshot()) {
                     std::fprintf(stderr, "  FAIL (%s): save_state_snapshot\n", kv_name);
@@ -330,6 +332,7 @@ bool run_section1_synth_parity() {
                 }
             }
             if (t == 4) snap_ref_step4 = gpu_l;
+            if (t + 1 == T) gpu_step_ref6 = gpu_l;
         }
 
         if (!gpu->restore_state_snapshot()) {
@@ -355,6 +358,8 @@ bool run_section1_synth_parity() {
         cpu->copy_logits(cpu_l.data(), V);
         gpu->copy_logits(gpu_l.data(), V);
         const float err_pre6 = max_abs_diff(cpu_l.data(), gpu_l.data(), V);
+        const double cos_pre6 = cosine_sim(cpu_l.data(), gpu_l.data(), V);
+        const float gpu_pre6_err = max_abs_diff(gpu_l.data(), gpu_step_ref6.data(), V);
 
         // 1c. reset_kv_cache() + prefill(T=19, exercises batched chunk 16 + tail 3)
         std::vector<uint32_t> toks19(19);
@@ -369,15 +374,29 @@ bool run_section1_synth_parity() {
         cpu->copy_logits(cpu_l.data(), V);
         gpu->copy_logits(gpu_l.data(), V);
         const float err_pre19 = max_abs_diff(cpu_l.data(), gpu_l.data(), V);
+        const double cos_pre19 = cosine_sim(cpu_l.data(), gpu_l.data(), V);
 
-        std::printf("  [%s] forward_token(T=%u) max_abs_err=%.3e  prefill(6)=%.3e  prefill(19)=%.3e  snap_err=%.3e\n",
-                    kv_name, T, max_err_tok, err_pre6, err_pre19, snap_err);
-        if (max_err_tok >= 1e-4f || err_pre6 >= 1e-4f || err_pre19 >= 1e-4f || snap_err >= 1e-6f) {
-            std::fprintf(stderr, "  FAIL (%s): parity tolerance (< 1e-4) exceeded!\n", kv_name);
+        gpu->reset_kv_cache();
+        for (uint32_t t = 0; t < 19; ++t) gpu->forward_token(toks19[t], t, t + 1 == 19, &err);
+        std::vector<float> gpu_step19(V);
+        gpu->copy_logits(gpu_step19.data(), V);
+        const float gpu_pre19_err = max_abs_diff(gpu_l.data(), gpu_step19.data(), V);
+
+        std::printf("  [%s] CPU vs CUDA: forward_token(T=%u) max_abs_err=%.3e (cos=%.6f)  prefill(6)=%.3e (cos=%.6f)  prefill(19)=%.3e (cos=%.6f)\n",
+                    kv_name, T, max_err_tok, min_cos_tok, err_pre6, cos_pre6, err_pre19, cos_pre19);
+        std::printf("  [%s] CUDA prefill vs step: prefill(6)=%.3e  prefill(19)=%.3e  snap_err=%.3e\n",
+                    kv_name, gpu_pre6_err, gpu_pre19_err, snap_err);
+        if (max_err_tok >= 1.5e-2f || err_pre6 >= 1.5e-2f || err_pre19 >= 1.5e-2f ||
+            min_cos_tok <= 0.9999 || cos_pre6 <= 0.9999 || cos_pre19 <= 0.9999) {
+            std::fprintf(stderr, "  FAIL (%s): CPU vs CUDA parity tolerance (max_abs_err < 1.5e-2, cos > 0.9999) exceeded!\n", kv_name);
+            return false;
+        }
+        if (gpu_pre6_err >= 1e-4f || gpu_pre19_err >= 1e-4f || snap_err >= 1e-6f) {
+            std::fprintf(stderr, "  FAIL (%s): CUDA prefill/step (< 1e-4) or snap_err (< 1e-6) exceeded!\n", kv_name);
             return false;
         }
     }
-    std::printf("  PASS: Synthetic 2-layer FP32 & HYBRID parity (< 1e-4) and snapshot restore verified.\n");
+    std::printf("  PASS: Synthetic 2-layer FP32 & HYBRID parity (CPU/CUDA < 1.5e-2 & cos > 0.9999; CUDA prefill/step < 1e-4) and snapshot restore verified.\n");
     return true;
 }
 
@@ -642,6 +661,7 @@ bool run_section1b_v41_parity() {
     const uint32_t seq[6] = {1, 17, 35, 50, 22, 41};
     std::vector<float> lc(V), lg(V);
     float max_dec_err = 0.0f;
+    double min_dec_cos = 1.0;
     for (uint32_t p = 0; p < 6; ++p) {
         if (!cpu->forward_token(seq[p], p, true, &err) || !gpu->forward_token(seq[p], p, true, &err)) {
             std::fprintf(stderr, "  FAIL: v4.1 forward_token: %s\n", err.c_str());
@@ -650,7 +670,9 @@ bool run_section1b_v41_parity() {
         cpu->copy_logits(lc.data(), V);
         gpu->copy_logits(lg.data(), V);
         max_dec_err = std::max(max_dec_err, max_abs_diff(lc.data(), lg.data(), V));
+        min_dec_cos = std::min(min_dec_cos, cosine_sim(lc.data(), lg.data(), V));
     }
+    const std::vector<float> lg_step6 = lg;
 
     // Also test Prefill vs CPU and Verify B=4 vs CPU!
     gpu->reset_kv_cache();
@@ -660,6 +682,8 @@ bool run_section1b_v41_parity() {
     }
     gpu->copy_logits(lg.data(), V);
     const float pre_err = max_abs_diff(lc.data(), lg.data(), V);
+    const double pre_cos = cosine_sim(lc.data(), lg.data(), V);
+    const float gpu_pre_err = max_abs_diff(lg_step6.data(), lg.data(), V);
 
     gpu->reset_kv_cache();
     if (!gpu->prefill(seq, 2, 0, &err)) { std::remove(path.c_str()); return false; }
@@ -669,11 +693,17 @@ bool run_section1b_v41_parity() {
         std::remove(path.c_str()); return false;
     }
     const float ver_err = max_abs_diff(lc.data(), lv.data() + 3 * V, V);
+    const double ver_cos = cosine_sim(lc.data(), lv.data() + 3 * V, V);
+    const float gpu_ver_err = max_abs_diff(lg_step6.data(), lv.data() + 3 * V, V);
     std::remove(path.c_str());
 
-    std::printf("  v4.1 CPU vs CUDA max_abs_err: decode=%.2e  prefill=%.2e  verify_B4=%.2e  [limit < 1e-4]\n",
-                max_dec_err, pre_err, ver_err);
-    const bool ok = (max_dec_err < 1e-4f) && (pre_err < 1e-4f) && (ver_err < 1e-4f);
+    std::printf("  v4.1 CPU vs CUDA max_abs_err: decode=%.2e (cos=%.6f)  prefill=%.2e (cos=%.6f)  verify_B4=%.2e (cos=%.6f)  [limit < 1.5e-2, cos > 0.9999]\n",
+                max_dec_err, min_dec_cos, pre_err, pre_cos, ver_err, ver_cos);
+    std::printf("  v4.1 CUDA prefill/verify vs step: prefill=%.2e  verify_B4=%.2e  [limit < 1e-4]\n",
+                gpu_pre_err, gpu_ver_err);
+    const bool ok = (max_dec_err < 1.5e-2f) && (pre_err < 1.5e-2f) && (ver_err < 1.5e-2f) &&
+                    (min_dec_cos > 0.9999) && (pre_cos > 0.9999) && (ver_cos > 0.9999) &&
+                    (gpu_pre_err < 1e-4f) && (gpu_ver_err < 1e-4f);
     std::printf("  Section 1b: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }

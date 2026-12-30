@@ -782,17 +782,16 @@ __device__ __forceinline__ void unpack_i4x8_scaled(uint32_t w, float sc, float4&
 }
 
 __device__ __forceinline__ void unpack_i8x8_scaled(uint2 u, float sc, float4& o0, float4& o1) {
-    const float M = 8388736.0f; // 2^23 + 128
     const uint32_t a = u.x ^ 0x80808080u;
     const uint32_t b = u.y ^ 0x80808080u;
-    o0.x = (__uint_as_float(__byte_perm(a, 0x4B000000u, 0x7440)) - M) * sc;
-    o0.y = (__uint_as_float(__byte_perm(a, 0x4B000000u, 0x7441)) - M) * sc;
-    o0.z = (__uint_as_float(__byte_perm(a, 0x4B000000u, 0x7442)) - M) * sc;
-    o0.w = (__uint_as_float(__byte_perm(a, 0x4B000000u, 0x7443)) - M) * sc;
-    o1.x = (__uint_as_float(__byte_perm(b, 0x4B000000u, 0x7440)) - M) * sc;
-    o1.y = (__uint_as_float(__byte_perm(b, 0x4B000000u, 0x7441)) - M) * sc;
-    o1.z = (__uint_as_float(__byte_perm(b, 0x4B000000u, 0x7442)) - M) * sc;
-    o1.w = (__uint_as_float(__byte_perm(b, 0x4B000000u, 0x7443)) - M) * sc;
+    o0.x = (__uint_as_float((a & 0x000000FFu)        | 0x4B000000u) - 8388736.0f) * sc;
+    o0.y = (__uint_as_float((a & 0x0000FF00u)        | 0x47000000u) -   32896.0f) * sc;
+    o0.z = (__uint_as_float(((a >> 16) & 0xFFu)      | 0x4B000000u) - 8388736.0f) * sc;
+    o0.w = (__uint_as_float((a >> 24)                | 0x4B000000u) - 8388736.0f) * sc;
+    o1.x = (__uint_as_float((b & 0x000000FFu)        | 0x4B000000u) - 8388736.0f) * sc;
+    o1.y = (__uint_as_float((b & 0x0000FF00u)        | 0x47000000u) -   32896.0f) * sc;
+    o1.z = (__uint_as_float(((b >> 16) & 0xFFu)      | 0x4B000000u) - 8388736.0f) * sc;
+    o1.w = (__uint_as_float((b >> 24)                | 0x4B000000u) - 8388736.0f) * sc;
 }
 
 template <bool HYBRID>
@@ -1216,7 +1215,8 @@ __device__ __forceinline__ void load_kv_slot_d256_fast(const HybridKvPointers& k
         (void)kc_f32; (void)vc_f32;
         const int blk = lane >> 2;
         const bool is_rot = (lane < 8);
-        const float k_bias = is_rot ? 8388736.0f : 8388616.0f;
+        const float k_bias0 = is_rot ? 8388736.0f : 8388616.0f;
+        const float k_bias1 = is_rot ?   32896.0f :   32776.0f;
         const float k_sc = fast_fp16_scale_to_f32(__ldg(&kv.k_scales[slot * 8u + blk]));
         const float v_sc = fast_fp16_scale_to_f32(__ldg(&kv.v_scales[slot * 8u + blk]));
         uint32_t k_lo = 0u, k_hi = 0u;
@@ -1229,14 +1229,14 @@ __device__ __forceinline__ void load_kv_slot_d256_fast(const HybridKvPointers& k
         const uint32_t vpw = __ldg(&reinterpret_cast<const uint32_t*>(kv.v_data)[slot * 32u + lane]);
         const uint32_t ka_u = is_rot ? (k_lo ^ 0x80808080u) : (k_lo & 0x0F0F0F0Fu);
         const uint32_t kb_u = is_rot ? (k_hi ^ 0x80808080u) : ((k_lo >> 4) & 0x0F0F0F0Fu);
-        k0.x = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7440)) - k_bias) * k_sc;
-        k0.y = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7441)) - k_bias) * k_sc;
-        k0.z = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7442)) - k_bias) * k_sc;
-        k0.w = (__uint_as_float(__byte_perm(ka_u, 0x4B000000u, 0x7443)) - k_bias) * k_sc;
-        k1.x = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7440)) - k_bias) * k_sc;
-        k1.y = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7441)) - k_bias) * k_sc;
-        k1.z = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7442)) - k_bias) * k_sc;
-        k1.w = (__uint_as_float(__byte_perm(kb_u, 0x4B000000u, 0x7443)) - k_bias) * k_sc;
+        k0.x = (__uint_as_float((ka_u & 0x000000FFu)        | 0x4B000000u) - k_bias0) * k_sc;
+        k0.y = (__uint_as_float((ka_u & 0x0000FF00u)        | 0x47000000u) - k_bias1) * k_sc;
+        k0.z = (__uint_as_float(((ka_u >> 16) & 0xFFu)      | 0x4B000000u) - k_bias0) * k_sc;
+        k0.w = (__uint_as_float((ka_u >> 24)                | 0x4B000000u) - k_bias0) * k_sc;
+        k1.x = (__uint_as_float((kb_u & 0x000000FFu)        | 0x4B000000u) - k_bias0) * k_sc;
+        k1.y = (__uint_as_float((kb_u & 0x0000FF00u)        | 0x47000000u) - k_bias1) * k_sc;
+        k1.z = (__uint_as_float(((kb_u >> 16) & 0xFFu)      | 0x4B000000u) - k_bias0) * k_sc;
+        k1.w = (__uint_as_float((kb_u >> 24)                | 0x4B000000u) - k_bias0) * k_sc;
         float4 va, vb;
         unpack_i4x8_raw(vpw, va, vb);
         v0 = make_float4(va.x * v_sc, va.y * v_sc, va.z * v_sc, va.w * v_sc);

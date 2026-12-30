@@ -421,6 +421,82 @@ public:
                 half ^= 1;
             }
             CK35(cudaStreamSynchronize(stream_), "weight upload sync");
+
+            // ---- Upload-time meta16 repacking (0 B extra VRAM) ----
+            // Packs Plane 1 (scales, 4B/sb) + Plane 2 (aux/signs, 12B/sb) into contiguous
+            // 16B-aligned uint4 meta16[num_sb] = {aux0, aux1, aux2, scale} for IQ3_300,
+            // CF3_300, and Tier-L of TIERED_VOCAB_V4.
+            auto upload_repack_meta16 = [&](uint64_t file_p1_off, uint64_t file_p2_off,
+                                            char* dst_dev_meta16, uint64_t num_sb) -> bool {
+                constexpr uint64_t kChunkSb = mxw_cuda::PinnedStaging::kHalf / 16u;
+                std::vector<uint32_t> h_p1(static_cast<size_t>(std::min(num_sb, kChunkSb)));
+                std::vector<uint32_t> h_p2(static_cast<size_t>(std::min(num_sb, kChunkSb)) * 3u);
+                uint64_t sb_done = 0;
+                int h_idx = 0;
+                bool h_started[2] = {false, false};
+                while (sb_done < num_sb) {
+                    if (h_started[h_idx]) {
+                        if (cudaEventSynchronize(ev[h_idx]) != cudaSuccess) return false;
+                    }
+                    const uint64_t n = std::min(num_sb - sb_done, kChunkSb);
+                    if (fseeko(f, static_cast<off_t>(file_p1_off + sb_done * 4u), SEEK_SET) != 0) return false;
+                    if (std::fread(h_p1.data(), 4, static_cast<size_t>(n), f) != static_cast<size_t>(n)) return false;
+                    if (fseeko(f, static_cast<off_t>(file_p2_off + sb_done * 12u), SEEK_SET) != 0) return false;
+                    if (std::fread(h_p2.data(), 4, static_cast<size_t>(n * 3u), f) != static_cast<size_t>(n * 3u)) return false;
+                    uint32_t* dst_stage = reinterpret_cast<uint32_t*>(stage.half(h_idx));
+                    mxw_cuda::repack_meta16_host(h_p1.data(), h_p2.data(), dst_stage, static_cast<size_t>(n));
+                    if (cudaMemcpyAsync(dst_dev_meta16 + sb_done * 16u, dst_stage, static_cast<size_t>(n * 16u),
+                                        cudaMemcpyHostToDevice, stream_) != cudaSuccess) return false;
+                    if (cudaEventRecord(ev[h_idx], stream_) != cudaSuccess) return false;
+                    h_started[h_idx] = true;
+                    sb_done += n;
+                    h_idx ^= 1;
+                }
+                return cudaStreamSynchronize(stream_) == cudaSuccess;
+            };
+
+            for (const auto& d : td) {
+                char* tbase = d_weights_base + (d.data_offset - hdr_.data_offset);
+                if (d.dtype == MXW_DTYPE_IQ3_300) {
+                    const uint64_t num_sb = static_cast<uint64_t>(d.rows) * (static_cast<uint64_t>(d.cols) / MXW_SUPERBLOCK_SIZE);
+                    // Copy 512B LUT to scales_offset (256B-aligned), then meta16[num_sb] at scales_offset + 512.
+                    uint8_t lut_buf[512];
+                    if (fseeko(f, static_cast<off_t>(d.data_offset + d.reserved), SEEK_SET) != 0 ||
+                        std::fread(lut_buf, 1, 512, f) != 512) {
+                        set_err(err, "short read on IQ3_300 LUT for meta16 repack");
+                        return false;
+                    }
+                    CK35(cudaMemcpyAsync(tbase + d.scales_offset, lut_buf, 512, cudaMemcpyHostToDevice, stream_), "H2D IQ3 LUT");
+                    if (!upload_repack_meta16(d.data_offset + d.scales_offset,
+                                              d.data_offset + d.reserved + 512u,
+                                              tbase + d.scales_offset + 512u, num_sb)) {
+                        set_err(err, "failed meta16 repack for IQ3_300");
+                        return false;
+                    }
+                } else if (d.dtype == MXW_DTYPE_CF3_300) {
+                    const uint64_t num_sb = static_cast<uint64_t>(d.rows) * (static_cast<uint64_t>(d.cols) / MXW_SUPERBLOCK_SIZE);
+                    if (!upload_repack_meta16(d.data_offset + d.scales_offset,
+                                              d.data_offset + d.reserved,
+                                              tbase + d.scales_offset, num_sb)) {
+                        set_err(err, "failed meta16 repack for CF3_300");
+                        return false;
+                    }
+                } else if (d.dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+                    const uint64_t tier_h = static_cast<uint64_t>(d.num_blocks);
+                    const uint64_t tier_m = static_cast<uint64_t>(hdr_.vocab_tier_m_rows);
+                    const uint64_t tier_l = static_cast<uint64_t>(d.rows) - tier_h - tier_m;
+                    const uint64_t sb_l   = tier_l * (static_cast<uint64_t>(d.cols) / MXW_SUPERBLOCK_SIZE);
+                    const MxwTieredVocabV4Layout L4 = mxw_tiered_vocab_v4_layout(d.rows, d.cols, tier_h, tier_m);
+                    if (sb_l > 0) {
+                        if (!upload_repack_meta16(d.data_offset + L4.tier_l_uf_kscale_off,
+                                                  d.data_offset + L4.tier_l_p2_off,
+                                                  tbase + L4.tier_l_uf_kscale_off, sb_l)) {
+                            set_err(err, "failed meta16 repack for TIERED_VOCAB_V4 Tier-L");
+                            return false;
+                        }
+                    }
+                }
+            }
         } // PinnedStaging freed here
 
         // ---- Bind all device tensor views ----
@@ -437,6 +513,17 @@ public:
             v.tier_m_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB_V4)
                                 ? static_cast<int>(hdr_.vocab_tier_m_rows)
                                 : 0;
+            if (d.dtype == MXW_DTYPE_IQ3_300) {
+                v.p2 = base + d.scales_offset;        // LUT[512]
+                v.p1 = base + d.scales_offset + 512u; // uint4 meta16[num_sb]
+                v.meta16_packed = true;
+            } else if (d.dtype == MXW_DTYPE_CF3_300) {
+                v.p1 = base + d.scales_offset;        // uint4 meta16[num_sb]
+                v.p2 = base + d.scales_offset;
+                v.meta16_packed = true;
+            } else if (d.dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+                v.meta16_packed = true;
+            }
             return v;
         };
         auto as_f32 = [&](const MxwTensorDesc& d) -> const float* {
@@ -1136,15 +1223,21 @@ public:
             CK35(K::rmsnorm_zc_f32(d_x_, w.in_norm, d_xn_, H_, eps_, st), "in_norm");
 
             if (w.layer_type == MXW_LAYER_GATED_DELTANET) {
-                CK35(K::gemv_pair_v3_f32(w.ssm_in_qkv, w.ssm_in_z, d_xn_, d_qkv_, d_z_,
-                                         lin_conv_dim_, lin_val_dim_, H_, st), "ssm_in_qkv_z");
-                CK35(K::gemv_v3_f32(w.ssm_in_ba,  d_xn_, nullptr, nullptr, d_ba_,  2 * lin_nv_,   H_, eps_, st), "ssm_in_ba");
-
                 float* cstate    = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
                 uint16_t* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
                 float* salpha    = d_ssm_alpha_      + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
-                CK35(K::conv1d_silu_k4_decode_f32(d_qkv_, w.ssm_conv1d, w.ssm_conv_bias,
-                                                  cstate, d_qkv_, lin_conv_dim_, st), "conv1d_decode");
+                if (w.ssm_in_qkv.dtype == MXW_DTYPE_Q4_K32) {
+                    CK35(K::gemv_q4_conv1d_silu_k4_v3_f32(w.ssm_in_qkv, d_xn_, w.ssm_conv1d, w.ssm_conv_bias,
+                                                          cstate, d_qkv_, lin_conv_dim_, H_, st), "ssm_qkv_conv1d");
+                    CK35(K::gemv_pair_v3_f32(w.ssm_in_z, w.ssm_in_ba, d_xn_, d_z_, d_ba_,
+                                             lin_val_dim_, 2 * lin_nv_, H_, st), "ssm_in_z_ba");
+                } else {
+                    CK35(K::gemv_pair_v3_f32(w.ssm_in_qkv, w.ssm_in_z, d_xn_, d_qkv_, d_z_,
+                                             lin_conv_dim_, lin_val_dim_, H_, st), "ssm_in_qkv_z");
+                    CK35(K::gemv_v3_f32(w.ssm_in_ba,  d_xn_, nullptr, nullptr, d_ba_,  2 * lin_nv_,   H_, eps_, st), "ssm_in_ba");
+                    CK35(K::conv1d_silu_k4_decode_f32(d_qkv_, w.ssm_conv1d, w.ssm_conv_bias,
+                                                      cstate, d_qkv_, lin_conv_dim_, st), "conv1d_decode");
+                }
                 CK35(K::deltanet_recurrence_f32(d_qkv_, d_ba_, w.ssm_a_log, w.ssm_dt_bias,
                                                 sstate, salpha, d_ssm_out_, 1, true, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "deltanet_rec");
@@ -1185,8 +1278,13 @@ public:
             CK35(K::gateup_swiglu_v3_f32(w.gate_proj, w.up_proj, d_x_, w.post_norm, d_ffn_,
                                          I_, H_, eps_, st), "gateup_swiglu");
             if (w.down_hi_k > 0) {
-                CK35(K::gemv_v3_f32(w.down_proj_hi, d_ffn_, nullptr, d_x_, d_x_, H_, w.down_hi_k, eps_, st), "down_proj_hi");
-                CK35(K::gemv_v3_f32(w.down_proj, d_ffn_ + w.down_hi_k, nullptr, d_x_, d_x_, H_, I_ - w.down_hi_k, eps_, st), "down_proj");
+                if (w.down_proj_hi.dtype == MXW_DTYPE_Q4_K32 && w.down_proj.dtype == MXW_DTYPE_CF3_300) {
+                    CK35(K::gemv_split_down_v3_f32(w.down_proj_hi, w.down_proj, d_ffn_, d_x_, d_x_,
+                                                   H_, w.down_hi_k, I_ - w.down_hi_k, st), "down_proj_split");
+                } else {
+                    CK35(K::gemv_v3_f32(w.down_proj_hi, d_ffn_, nullptr, d_x_, d_x_, H_, w.down_hi_k, eps_, st), "down_proj_hi");
+                    CK35(K::gemv_v3_f32(w.down_proj, d_ffn_ + w.down_hi_k, nullptr, d_x_, d_x_, H_, I_ - w.down_hi_k, eps_, st), "down_proj");
+                }
             } else {
                 CK35(K::gemv_v3_f32(w.down_proj, d_ffn_, nullptr, d_x_, d_x_, H_, I_, eps_, st), "down_proj");
             }
