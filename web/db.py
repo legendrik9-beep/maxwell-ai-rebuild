@@ -26,7 +26,7 @@ def _clean_folder_name(name: str) -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def make_auto_title(prompt: str, max_len: int = 50) -> str:
@@ -42,10 +42,14 @@ def make_auto_title(prompt: str, max_len: int = 50) -> str:
     return f"{clipped}…"
 
 
-def _connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+def _connect(db_path: str | Path = DEFAULT_DB_PATH, *, autocommit: bool = False) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=15.0)
+    conn = sqlite3.connect(
+        str(path),
+        timeout=15.0,
+        isolation_level=None if autocommit else "",
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -199,13 +203,23 @@ def rename_folder(folder_id: str, name: str, db_path: str | Path = DEFAULT_DB_PA
 
 def delete_folder(folder_id: str, db_path: str | Path = DEFAULT_DB_PATH) -> bool:
     """Delete a folder and safely move all contained chats back to root (folder_id = NULL)."""
-    with _connect(db_path) as conn:
+    conn = _connect(db_path, autocommit=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute("SELECT 1 FROM folders WHERE id = ?", (folder_id,)).fetchone()
         if exists is None:
+            conn.execute("ROLLBACK")
             return False
         conn.execute("UPDATE chats SET folder_id = NULL WHERE folder_id = ?", (folder_id,))
         cur = conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+        conn.execute("COMMIT")
         return cur.rowcount > 0
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def list_chats(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
@@ -218,7 +232,7 @@ def list_chats(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
             FROM chats c
             LEFT JOIN messages m ON m.chat_id = c.id
             GROUP BY c.id
-            ORDER BY c.updated_at DESC, c.created_at DESC
+            ORDER BY c.updated_at DESC, c.rowid DESC
             """
         ).fetchall()
     return [
@@ -327,20 +341,31 @@ def update_chat(
     if not updates:
         raise ValueError("No fields to update")
 
-    with _connect(db_path) as conn:
+    conn = _connect(db_path, autocommit=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         if has_folder_update and clean_folder_id is not None:
             f_row = conn.execute("SELECT 1 FROM folders WHERE id = ?", (clean_folder_id,)).fetchone()
             if f_row is None:
+                conn.execute("ROLLBACK")
                 raise KeyError(f"Folder not found: {clean_folder_id}")
 
         params.append(chat_id)
         cur = conn.execute(f"UPDATE chats SET {', '.join(updates)} WHERE id = ?", params)
         if cur.rowcount == 0:
+            conn.execute("ROLLBACK")
             return None
         row = conn.execute(
             "SELECT id, title, folder_id, created_at, updated_at FROM chats WHERE id = ?",
             (chat_id,),
         ).fetchone()
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
     return {
         "id": row["id"],
         "title": row["title"],
@@ -383,12 +408,15 @@ def save_exchange(
     sources_json = json.dumps(sources or [], ensure_ascii=False)
     stats_json = json.dumps(stats or {}, ensure_ascii=False)
 
-    with _connect(db_path) as conn:
+    conn = _connect(db_path, autocommit=True)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         chat_row = conn.execute(
             "SELECT title FROM chats WHERE id = ?",
             (chat_id,),
         ).fetchone()
         if chat_row is None:
+            conn.execute("ROLLBACK")
             raise KeyError(f"Chat not found: {chat_id}")
 
         existing_count = conn.execute(
@@ -426,6 +454,13 @@ def save_exchange(
                 "UPDATE chats SET updated_at = ? WHERE id = ?",
                 (now_asst, chat_id),
             )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
     return {
         "user_message_id": user_msg_id,

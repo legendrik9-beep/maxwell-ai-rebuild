@@ -2281,7 +2281,9 @@ __device__ __forceinline__ float block_red_256(float v, int op, float* sm) {
         sm[0] = x;
     }
     __syncthreads();
-    return sm[0];
+    const float r = sm[0];
+    __syncthreads();
+    return r;
 }
 
 // 0-spill fallback sampler for rare cases (top_k > 64, top_k == 0 && top_p == 1, or flat nucleus > 64).

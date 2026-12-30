@@ -309,7 +309,6 @@ class Qwen35TokenizerPy:
         return res
 
     def encode(self, text: str) -> List[int]:
-        text = unicodedata.normalize("NFC", text)
         ids: List[int] = []
         pos = 0
         buf_start = 0
@@ -322,7 +321,8 @@ class Qwen35TokenizerPy:
                     break
             if matched is not None:
                 if pos > buf_start:
-                    for chunk in pretokenize_qwen35(text[buf_start:pos]):
+                    seg = unicodedata.normalize("NFC", text[buf_start:pos])
+                    for chunk in pretokenize_qwen35(seg):
                         ids.extend(self._bpe_chunk(chunk))
                 ids.append(self.added_map[matched])
                 pos += len(matched)
@@ -330,18 +330,25 @@ class Qwen35TokenizerPy:
             else:
                 pos += 1
         if buf_start < len(text):
-            for chunk in pretokenize_qwen35(text[buf_start:]):
+            seg = unicodedata.normalize("NFC", text[buf_start:])
+            for chunk in pretokenize_qwen35(seg):
                 ids.extend(self._bpe_chunk(chunk))
         return ids
 
-    def decode_token(self, tid: int) -> str:
+    def _token_bytes(self, tid: int) -> bytes:
         s = self.id_to_tok.get(tid, "")
         if s in self.added_map:
-            return s
-        return bytes(self.u2b[ch] for ch in s if ch in self.u2b).decode("utf-8", errors="replace")
+            return s.encode("utf-8")
+        return bytes(self.u2b[ch] for ch in s if ch in self.u2b)
+
+    def decode_token(self, tid: int) -> str:
+        return self._token_bytes(tid).decode("utf-8", errors="replace")
 
     def decode(self, ids: List[int]) -> str:
-        return "".join(self.decode_token(i) for i in ids)
+        buf = bytearray()
+        for tid in ids:
+            buf.extend(self._token_bytes(tid))
+        return buf.decode("utf-8", errors="replace")
 
 
 # ---- Exact FP32 Qwen3.5 math primitives (matching modeling_qwen3_5_ref.py) ----

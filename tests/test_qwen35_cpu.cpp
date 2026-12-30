@@ -98,7 +98,18 @@ bool test_tokenizer_parity() {
         }
         ++passed;
     }
-    std::cout << "  PASS: " << passed << "/" << n_cases << " test strings 100% identical.\n";
+    // NFC normalization parity: decomposed combining marks must match precomposed characters
+    {
+        const std::vector<uint32_t> nfd_ae = tok.encode("a\xCC\x88");
+        const std::vector<uint32_t> nfc_ae = tok.encode("\xC3\xA4");
+        const std::vector<uint32_t> nfd_ea = tok.encode("e\xCC\x81");
+        const std::vector<uint32_t> nfc_ea = tok.encode("\xC3\xA9");
+        if (nfd_ae != nfc_ae || nfd_ea != nfc_ea) {
+            std::cerr << "  FAIL: NFC tokenization parity (a+U+0308 vs ä / e+U+0301 vs é)\n";
+            return false;
+        }
+    }
+    std::cout << "  PASS: " << passed << "/" << n_cases << " test strings (+ NFC parity) 100% identical.\n";
     return true;
 }
 
@@ -550,16 +561,23 @@ GoldenResult run_real_golden(const std::string& mxw_path, const std::string& gol
 
     std::vector<float> got_logits(V);
     eng->copy_logits(got_logits.data(), V);
-    for (float v : got_logits) {
-        if (!std::isfinite(v)) {
-            std::cerr << "  FAIL: NaN/Inf in logits!\n";
+    const size_t valid_v = (V >= 248070u) ? 248070u : V;
+    for (size_t i = 0; i < valid_v; ++i) {
+        if (!std::isfinite(got_logits[i])) {
+            std::cerr << "  FAIL: NaN/Inf in valid logit " << i << "!\n";
             return res;
         }
     }
-    res.logit_cos = cosine_sim(got_logits.data(), ref_logits.data(), V);
+    for (size_t i = valid_v; i < V; ++i) {
+        if (!(std::isinf(got_logits[i]) && got_logits[i] < 0.0f)) {
+            std::cerr << "  FAIL: Padding token " << i << " not masked to -INFINITY (got=" << got_logits[i] << ")!\n";
+            return res;
+        }
+    }
+    res.logit_cos = cosine_sim(got_logits.data(), ref_logits.data(), valid_v);
 
-    // Top-5 overlap
-    std::vector<uint32_t> idx(V);
+    // Top-5 overlap (over valid_v; padding tokens are -INFINITY)
+    std::vector<uint32_t> idx(valid_v);
     std::iota(idx.begin(), idx.end(), 0u);
     std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
                       [&](uint32_t a, uint32_t b) { return got_logits[a] > got_logits[b]; });

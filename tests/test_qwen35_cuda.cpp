@@ -33,6 +33,10 @@ double to_mib(size_t bytes) {
 double cosine_sim(const float* a, const float* b, size_t n) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < n; ++i) {
+        const bool a_ninf = std::isinf(a[i]) && a[i] < 0.0f;
+        const bool b_ninf = std::isinf(b[i]) && b[i] < 0.0f;
+        if (a_ninf && b_ninf) continue;
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 0.0;
         const double va = static_cast<double>(a[i]);
         const double vb = static_cast<double>(b[i]);
         dot += va * vb;
@@ -46,6 +50,9 @@ double cosine_sim(const float* a, const float* b, size_t n) {
 float max_abs_diff(const float* a, const float* b, size_t n) {
     float mx = 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        const bool a_ninf = std::isinf(a[i]) && a[i] < 0.0f;
+        const bool b_ninf = std::isinf(b[i]) && b[i] < 0.0f;
+        if (a_ninf && b_ninf) continue;
         if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e9f;
         mx = std::max(mx, std::fabs(a[i] - b[i]));
     }
@@ -63,7 +70,7 @@ uint32_t argmax_f32(const float* a, size_t n) {
 
 bool all_finite(const std::vector<float>& v) {
     for (float x : v) {
-        if (!std::isfinite(x)) return false;
+        if (!std::isfinite(x) && !(std::isinf(x) && x < 0.0f)) return false;
     }
     return true;
 }
@@ -374,6 +381,303 @@ bool run_section1_synth_parity() {
     return true;
 }
 
+bool run_section1b_v41_parity() {
+    std::printf("\n====================================================================\n");
+    std::printf("[SECTION 1b] Synthetic v4.1 Engine Parity (CF3_300/CF3_K32, TIERED_VOCAB_V4, DOWN_PROJ_HI, ssm_norm[1,4096])\n");
+    std::printf("====================================================================\n");
+
+    // 2-layer Qwen3.5 model: L0 = GatedDeltaNet (per-head ssm_norm [1, 4096], CF3_300, split DOWN_PROJ_HI),
+    //                        L1 = FullAttn (CF3_K32, split DOWN_PROJ_HI),
+    //                        embed_tokens/lm_head = TIERED_VOCAB_V4 (with active_vocab_size masking).
+    const uint32_t V = 64, tier_h = 16, tier_m = 16, valid_v = 58;
+    const uint32_t H = 128, I = 256, down_hi_k = 128;
+    const uint32_t nH = 4, nKV = 1, D = 256;
+    const uint32_t q_dim = nH * D, kv_dim = nKV * D;
+    const uint32_t lin_nk = 16, lin_nv = 32, lin_dk = 128, lin_dv = 128, lin_k = 4;
+    const uint32_t key_dim = lin_nk * lin_dk, val_dim = lin_nv * lin_dv; // 4096!
+    const uint32_t conv_dim = 2 * key_dim + val_dim; // 8192
+    const std::string path = "/tmp/mxw_v41_synth_parity.mxw";
+
+    uint64_t rng_s = 0x123456789ABCDEF0ull;
+    auto rng_u32 = [&]() -> uint32_t {
+        rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
+        return static_cast<uint32_t>((rng_s * 0x2545F4914F6CDD1Dull) >> 32);
+    };
+    auto rng_f32 = [&](float lo, float hi) -> float {
+        return lo + (hi - lo) * (static_cast<float>(rng_u32() & 0xFFFFFFu) / 16777216.0f);
+    };
+    auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t bits = 0; std::memcpy(&bits, &f, 4);
+        const uint32_t sign = (bits >> 16) & 0x8000u;
+        const uint32_t ab = bits & 0x7FFFFFFFu;
+        if (ab >= 0x47800000u) return static_cast<uint16_t>(sign | 0x7C00u);
+        if (ab < 0x38800000u)  return static_cast<uint16_t>(sign);
+        const uint32_t exp = (ab >> 23) - 112u;
+        const uint32_t mant = ab & 0x007FFFFFu;
+        return static_cast<uint16_t>(sign | (((exp << 10) | (mant >> 13)) + ((mant >> 12) & 1u)));
+    };
+    auto make_ksc = [&]() -> uint32_t {
+        return static_cast<uint32_t>(f32_to_f16(rng_f32(0.01f, 0.04f))) | ((rng_u32() & 0xFFFFu) << 16);
+    };
+    auto make_uf12 = [&]() -> uint32_t {
+        const uint32_t uf12 = static_cast<uint32_t>(f32_to_f16(rng_f32(0.01f, 0.04f)) >> 3) & 0x0FFFu;
+        return uf12 | ((rng_u32() % 32u) << 12) | ((rng_u32() % 32u) << 17) |
+               ((rng_u32() % 32u) << 22) | ((rng_u32() % 32u) << 27);
+    };
+    auto pad256 = [](std::vector<uint8_t>& b) { while (b.size() & 255u) b.push_back(0u); };
+    auto append_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        uint8_t t[4]; std::memcpy(t, &v, 4); b.insert(b.end(), t, t + 4);
+    };
+    auto append_f32 = [](std::vector<uint8_t>& b, float v) {
+        uint8_t t[4]; std::memcpy(t, &v, 4); b.insert(b.end(), t, t + 4);
+    };
+
+    std::vector<MxwTensorDesc> descs;
+    std::vector<uint8_t> payload;
+    auto add_tensor = [&](MxwTensorRole role, int32_t li, MxwDtype dt, uint32_t ndim,
+                          uint32_t rows, uint32_t cols, const std::vector<uint8_t>& bytes,
+                          uint64_t sc_off, uint64_t nblk, uint64_t aux_off) {
+        pad256(payload);
+        MxwTensorDesc d{};
+        d.role = role; d.layer_idx = li; d.dtype = dt; d.ndim = ndim;
+        d.rows = rows; d.cols = cols;
+        d.data_offset = payload.size();
+        d.data_bytes  = bytes.size();
+        d.scales_offset = sc_off;
+        d.num_blocks = nblk;
+        d.reserved = aux_off;
+        descs.push_back(d);
+        payload.insert(payload.end(), bytes.begin(), bytes.end());
+    };
+    auto make_fp32 = [&](uint32_t n, float lo, float hi) {
+        std::vector<uint8_t> b; b.reserve(n * 4 + 256);
+        for (uint32_t i = 0; i < n; ++i) append_f32(b, rng_f32(lo, hi));
+        pad256(b); return b;
+    };
+    auto make_q4k32 = [&](uint32_t rows, uint32_t cols, uint64_t& sc_off) {
+        const uint64_t nsb = static_cast<uint64_t>(rows) * (cols / 128u);
+        std::vector<uint8_t> b;
+        for (uint64_t i = 0; i < nsb * 16; ++i) append_u32(b, rng_u32());
+        pad256(b); sc_off = b.size();
+        for (uint64_t i = 0; i < nsb; ++i) append_u32(b, make_ksc());
+        pad256(b); return b;
+    };
+    auto make_cf3_300 = [&](uint32_t rows, uint32_t cols, uint64_t& sc_off, uint64_t& aux_off) {
+        const uint64_t nsb = static_cast<uint64_t>(rows) * (cols / 128u);
+        std::vector<uint8_t> b;
+        std::vector<uint32_t> p2_all(nsb * 3, 0u);
+        for (uint64_t sb = 0; sb < nsb; ++sb) {
+            uint32_t w2_24[4];
+            for (int sub = 0; sub < 4; ++sub) {
+                uint8_t q[32];
+                for (int g = 0; g < 8; ++g) {
+                    q[4*g+0] = rng_u32() & 7u; q[4*g+1] = rng_u32() & 7u; q[4*g+2] = rng_u32() & 7u;
+                    q[4*g+3] = static_cast<uint8_t>(((rng_u32() & 6u) | ((q[4*g+0]^q[4*g+1]^q[4*g+2]) & 1u)));
+                }
+                uint32_t w0, w1;
+                mxw_cf3_300_pack32(q, &w0, &w1, &w2_24[sub]);
+                append_u32(b, w0); append_u32(b, w1);
+            }
+            mxw_cf3_300_pack_p2(w2_24, &p2_all[sb * 3]);
+        }
+        pad256(b); sc_off = b.size();
+        for (uint64_t i = 0; i < nsb; ++i) append_u32(b, make_uf12());
+        pad256(b); aux_off = b.size();
+        for (uint32_t w : p2_all) append_u32(b, w);
+        pad256(b); return b;
+    };
+    auto make_cf3_k32 = [&](uint32_t rows, uint32_t cols, uint64_t& sc_off, uint64_t& aux_off) {
+        const uint64_t nsb = static_cast<uint64_t>(rows) * (cols / 128u);
+        std::vector<uint8_t> b;
+        std::vector<uint32_t> w2_all(nsb * 4, 0u);
+        for (uint64_t sb = 0; sb < nsb; ++sb) {
+            for (int sub = 0; sub < 4; ++sub) {
+                uint8_t q[32];
+                for (int i = 0; i < 32; ++i) q[i] = rng_u32() & 7u;
+                uint32_t w0, w1, w2;
+                mxw_cf3_k32_pack32(q, &w0, &w1, &w2);
+                append_u32(b, w0); append_u32(b, w1);
+                w2_all[sb * 4 + sub] = w2;
+            }
+        }
+        pad256(b); sc_off = b.size();
+        for (uint64_t i = 0; i < nsb; ++i) append_u32(b, make_uf12());
+        pad256(b); aux_off = b.size();
+        for (uint32_t w : w2_all) append_u32(b, w);
+        pad256(b); return b;
+    };
+
+    // Global TIERED_VOCAB_V4 embed_tokens (tied) + final_norm
+    {
+        const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(V, H, tier_h, tier_m);
+        std::vector<uint8_t> tv(L.total_bytes, 0u);
+        auto* rm = reinterpret_cast<uint32_t*>(tv.data() + L.row_map_off);
+        auto* im = reinterpret_cast<uint32_t*>(tv.data() + L.inv_map_off);
+        for (uint32_t p = 0; p < tier_h; ++p) { rm[p] = p; im[p] = p; }
+        for (uint32_t p = 0; p < tier_m; ++p) { rm[tier_h + p] = (1u << 30) | p; im[tier_h + p] = tier_h + p; }
+        for (uint32_t p = 0; p < V - tier_h - tier_m; ++p) {
+            rm[tier_h + tier_m + p] = (2u << 30) | p;
+            im[tier_h + tier_m + p] = tier_h + tier_m + p;
+        }
+        const uint64_t sbh = tier_h * (H / 128u), sbm = tier_m * (H / 128u), sbl = (V - tier_h - tier_m) * (H / 128u);
+        auto* h_lo4 = reinterpret_cast<uint32_t*>(tv.data() + L.tier_h_lo4_off);
+        auto* h_ksc = reinterpret_cast<uint32_t*>(tv.data() + L.tier_h_kscale_off);
+        auto* h_hi1 = reinterpret_cast<uint32_t*>(tv.data() + L.tier_h_hi1_off);
+        for (uint64_t i = 0; i < sbh * 16; ++i) h_lo4[i] = rng_u32();
+        for (uint64_t i = 0; i < sbh; ++i) h_ksc[i] = make_ksc();
+        for (uint64_t i = 0; i < sbh * 4; ++i) h_hi1[i] = rng_u32();
+        auto* m_qs  = reinterpret_cast<uint32_t*>(tv.data() + L.tier_m_qs_off);
+        auto* m_ksc = reinterpret_cast<uint32_t*>(tv.data() + L.tier_m_kscale_off);
+        for (uint64_t i = 0; i < sbm * 16; ++i) m_qs[i] = rng_u32();
+        for (uint64_t i = 0; i < sbm; ++i) m_ksc[i] = make_ksc();
+        auto* l_lo  = reinterpret_cast<uint32_t*>(tv.data() + L.tier_l_lo_off);
+        auto* l_ksc = reinterpret_cast<uint32_t*>(tv.data() + L.tier_l_uf_kscale_off);
+        auto* l_p2  = reinterpret_cast<uint32_t*>(tv.data() + L.tier_l_p2_off);
+        for (uint64_t i = 0; i < sbl * 8; ++i) l_lo[i] = rng_u32();
+        for (uint64_t i = 0; i < sbl; ++i) l_ksc[i] = make_uf12();
+        for (uint64_t i = 0; i < sbl * 3; ++i) l_p2[i] = rng_u32();
+        add_tensor(MXW_TENSOR_EMBED_TOKENS, -1, MXW_DTYPE_TIERED_VOCAB_V4, 2, V, H, tv,
+                   L.tier_h_lo4_off, tier_h, L.tier_l_lo_off);
+        add_tensor(MXW_TENSOR_FINAL_NORM, -1, MXW_DTYPE_FP32, 1, 1, H, make_fp32(H, -0.2f, 0.2f), 0, 0, 0);
+    }
+
+    // Layer 0: GatedDeltaNet (ssm_norm [1, 4096] per-head!) + CF3_300 FFN + Split-Column DOWN_PROJ_HI/DOWN_PROJ
+    {
+        uint64_t sc = 0, aux = 0;
+        add_tensor(MXW_TENSOR_INPUT_NORM, 0, MXW_DTYPE_FP32, 1, 1, H, make_fp32(H, -0.2f, 0.2f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_POST_ATTN_NORM, 0, MXW_DTYPE_FP32, 1, 1, H, make_fp32(H, -0.2f, 0.2f), 0, 0, 0);
+        auto qkv = make_q4k32(conv_dim, H, sc);
+        add_tensor(MXW_TENSOR_SSM_IN_QKV, 0, MXW_DTYPE_Q4_K32, 2, conv_dim, H, qkv, sc, conv_dim * (H / 128u), 0);
+        auto z = make_cf3_300(val_dim, H, sc, aux);
+        add_tensor(MXW_TENSOR_SSM_IN_Z, 0, MXW_DTYPE_CF3_300, 2, val_dim, H, z, sc, val_dim * (H / 128u), aux);
+        add_tensor(MXW_TENSOR_SSM_IN_BA, 0, MXW_DTYPE_FP32, 2, 2 * lin_nv, H, make_fp32(2 * lin_nv * H, -0.1f, 0.1f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_SSM_CONV1D, 0, MXW_DTYPE_FP32, 2, conv_dim, lin_k, make_fp32(conv_dim * lin_k, -0.1f, 0.1f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_SSM_A_LOG, 0, MXW_DTYPE_FP32, 1, 1, lin_nv, make_fp32(lin_nv, -2.0f, -0.5f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_SSM_DT_BIAS, 0, MXW_DTYPE_FP32, 1, 1, lin_nv, make_fp32(lin_nv, -0.5f, 0.5f), 0, 0, 0);
+        // Per-head ssm_norm [1, 4096] with distinct per-head weights!
+        add_tensor(MXW_TENSOR_SSM_NORM, 0, MXW_DTYPE_FP32, 1, 1, val_dim, make_fp32(val_dim, 0.5f, 1.5f), 0, 0, 0);
+        auto ssm_out = make_q4k32(H, val_dim, sc);
+        add_tensor(MXW_TENSOR_SSM_OUT_PROJ, 0, MXW_DTYPE_Q4_K32, 2, H, val_dim, ssm_out, sc, H * (val_dim / 128u), 0);
+        auto g = make_cf3_300(I, H, sc, aux);
+        add_tensor(MXW_TENSOR_GATE_PROJ, 0, MXW_DTYPE_CF3_300, 2, I, H, g, sc, I * (H / 128u), aux);
+        auto u = make_cf3_300(I, H, sc, aux);
+        add_tensor(MXW_TENSOR_UP_PROJ, 0, MXW_DTYPE_CF3_300, 2, I, H, u, sc, I * (H / 128u), aux);
+        auto dhi = make_q4k32(H, down_hi_k, sc);
+        add_tensor(MXW_TENSOR_DOWN_PROJ_HI, 0, MXW_DTYPE_Q4_K32, 2, H, down_hi_k, dhi, sc, H * (down_hi_k / 128u), 0);
+        auto dlo = make_cf3_300(H, I - down_hi_k, sc, aux);
+        add_tensor(MXW_TENSOR_DOWN_PROJ, 0, MXW_DTYPE_CF3_300, 2, H, I - down_hi_k, dlo, sc, H * ((I - down_hi_k) / 128u), aux);
+    }
+    // Layer 1: FullAttn + CF3_K32 FFN + Split-Column DOWN_PROJ_HI/DOWN_PROJ
+    {
+        uint64_t sc = 0, aux = 0;
+        add_tensor(MXW_TENSOR_INPUT_NORM, 1, MXW_DTYPE_FP32, 1, 1, H, make_fp32(H, -0.2f, 0.2f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_POST_ATTN_NORM, 1, MXW_DTYPE_FP32, 1, 1, H, make_fp32(H, -0.2f, 0.2f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_Q_NORM, 1, MXW_DTYPE_FP32, 1, 1, D, make_fp32(D, -0.2f, 0.2f), 0, 0, 0);
+        add_tensor(MXW_TENSOR_K_NORM, 1, MXW_DTYPE_FP32, 1, 1, D, make_fp32(D, -0.2f, 0.2f), 0, 0, 0);
+        auto qp = make_q4k32(q_dim, H, sc);
+        add_tensor(MXW_TENSOR_Q_PROJ, 1, MXW_DTYPE_Q4_K32, 2, q_dim, H, qp, sc, q_dim * (H / 128u), 0);
+        auto ag = make_q4k32(q_dim, H, sc);
+        add_tensor(MXW_TENSOR_ATTN_GATE_PROJ, 1, MXW_DTYPE_Q4_K32, 2, q_dim, H, ag, sc, q_dim * (H / 128u), 0);
+        auto kp = make_q4k32(kv_dim, H, sc);
+        add_tensor(MXW_TENSOR_K_PROJ, 1, MXW_DTYPE_Q4_K32, 2, kv_dim, H, kp, sc, kv_dim * (H / 128u), 0);
+        auto vp = make_q4k32(kv_dim, H, sc);
+        add_tensor(MXW_TENSOR_V_PROJ, 1, MXW_DTYPE_Q4_K32, 2, kv_dim, H, vp, sc, kv_dim * (H / 128u), 0);
+        auto op = make_cf3_k32(H, q_dim, sc, aux);
+        add_tensor(MXW_TENSOR_O_PROJ, 1, MXW_DTYPE_CF3_K32, 2, H, q_dim, op, sc, H * (q_dim / 128u), aux);
+        auto g = make_cf3_k32(I, H, sc, aux);
+        add_tensor(MXW_TENSOR_GATE_PROJ, 1, MXW_DTYPE_CF3_K32, 2, I, H, g, sc, I * (H / 128u), aux);
+        auto u = make_cf3_k32(I, H, sc, aux);
+        add_tensor(MXW_TENSOR_UP_PROJ, 1, MXW_DTYPE_CF3_K32, 2, I, H, u, sc, I * (H / 128u), aux);
+        auto dhi = make_q4k32(H, down_hi_k, sc);
+        add_tensor(MXW_TENSOR_DOWN_PROJ_HI, 1, MXW_DTYPE_Q4_K32, 2, H, down_hi_k, dhi, sc, H * (down_hi_k / 128u), 0);
+        auto dlo = make_cf3_k32(H, I - down_hi_k, sc, aux);
+        add_tensor(MXW_TENSOR_DOWN_PROJ, 1, MXW_DTYPE_CF3_K32, 2, H, I - down_hi_k, dlo, sc, H * ((I - down_hi_k) / 128u), aux);
+    }
+
+    MxwHeader hdr{};
+    hdr.magic = MXW_MAGIC;
+    hdr.version = MXW_FORMAT_VERSION_V3;
+    hdr.arch_id = MXW_ARCH_QWEN3_5;
+    hdr.flags = MXW_FLAG_TIE_WORD_EMBEDDINGS | MXW_FLAG_QK_NORM | MXW_FLAG_ZERO_CENTERED_RMSNORM |
+                MXW_FLAG_ELEMWISE_ATTN_GATE | MXW_FLAG_SPLIT_HALF_PARTIAL_ROPE;
+    hdr.vocab_size = V; hdr.hidden_size = H; hdr.intermediate_size = I; hdr.num_hidden_layers = 2;
+    hdr.num_attention_heads = nH; hdr.num_key_value_heads = nKV; hdr.head_dim = D;
+    hdr.max_position_embeddings = 256; hdr.rope_theta = 10000000.0f; hdr.rms_norm_eps = 1e-6f;
+    hdr.partial_rotary_factor_global = 0.25f;
+    hdr.layer_types[0] = MXW_LAYER_GATED_DELTANET;
+    hdr.layer_types[1] = MXW_LAYER_FULL_ATTENTION;
+    hdr.linear_num_key_heads = lin_nk; hdr.linear_num_value_heads = lin_nv;
+    hdr.linear_key_head_dim = lin_dk; hdr.linear_value_head_dim = lin_dv; hdr.linear_conv_kernel_dim = lin_k;
+    hdr.vocab_tier_h_rows = tier_h; hdr.active_vocab_size = valid_v; hdr.vocab_tier_m_rows = tier_m;
+    hdr.default_quant_dtype = MXW_DTYPE_CF3_300;
+    hdr.num_tensors = static_cast<uint32_t>(descs.size());
+    hdr.header_size = sizeof(MxwHeader);
+    hdr.tensor_table_offset = sizeof(MxwHeader);
+    hdr.data_offset = mxw_align256(sizeof(MxwHeader) + descs.size() * sizeof(MxwTensorDesc));
+    for (auto& d : descs) d.data_offset += hdr.data_offset;
+    hdr.total_file_size = hdr.data_offset + payload.size();
+
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(descs.data()), static_cast<std::streamsize>(descs.size() * sizeof(MxwTensorDesc)));
+        const size_t pad = static_cast<size_t>(hdr.data_offset - sizeof(hdr) - descs.size() * sizeof(MxwTensorDesc));
+        std::vector<uint8_t> zeros(pad, 0u);
+        if (pad) out.write(reinterpret_cast<const char*>(zeros.data()), static_cast<std::streamsize>(pad));
+        out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+
+    auto cpu = mxw::create_cpu_engine();
+    auto gpu = mxw::create_cuda_engine();
+    mxw::EngineConfig cfg;
+    cfg.max_seq_len = 64;
+    cfg.kv_dtype = mxw::KvCacheDtype::FP32;
+    std::string err;
+    if (!cpu->load(path, cfg, &err) || !gpu->load(path, cfg, &err)) {
+        std::fprintf(stderr, "  FAIL: v4.1 synth load: %s\n", err.c_str());
+        std::remove(path.c_str());
+        return false;
+    }
+
+    const uint32_t seq[6] = {1, 17, 35, 50, 22, 41};
+    std::vector<float> lc(V), lg(V);
+    float max_dec_err = 0.0f;
+    for (uint32_t p = 0; p < 6; ++p) {
+        if (!cpu->forward_token(seq[p], p, true, &err) || !gpu->forward_token(seq[p], p, true, &err)) {
+            std::fprintf(stderr, "  FAIL: v4.1 forward_token: %s\n", err.c_str());
+            std::remove(path.c_str()); return false;
+        }
+        cpu->copy_logits(lc.data(), V);
+        gpu->copy_logits(lg.data(), V);
+        max_dec_err = std::max(max_dec_err, max_abs_diff(lc.data(), lg.data(), V));
+    }
+
+    // Also test Prefill vs CPU and Verify B=4 vs CPU!
+    gpu->reset_kv_cache();
+    if (!gpu->prefill(seq, 6, 0, &err)) {
+        std::fprintf(stderr, "  FAIL: v4.1 prefill: %s\n", err.c_str());
+        std::remove(path.c_str()); return false;
+    }
+    gpu->copy_logits(lg.data(), V);
+    const float pre_err = max_abs_diff(lc.data(), lg.data(), V);
+
+    gpu->reset_kv_cache();
+    if (!gpu->prefill(seq, 2, 0, &err)) { std::remove(path.c_str()); return false; }
+    std::vector<float> lv(4 * V);
+    if (!gpu->forward_verify_logits(seq + 2, 4, 2, lv.data(), &err)) {
+        std::fprintf(stderr, "  FAIL: v4.1 verify B=4: %s\n", err.c_str());
+        std::remove(path.c_str()); return false;
+    }
+    const float ver_err = max_abs_diff(lc.data(), lv.data() + 3 * V, V);
+    std::remove(path.c_str());
+
+    std::printf("  v4.1 CPU vs CUDA max_abs_err: decode=%.2e  prefill=%.2e  verify_B4=%.2e  [limit < 1e-4]\n",
+                max_dec_err, pre_err, ver_err);
+    const bool ok = (max_dec_err < 1e-4f) && (pre_err < 1e-4f) && (ver_err < 1e-4f);
+    std::printf("  Section 1b: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -383,6 +687,7 @@ int main() {
     // Section 1: Synthetic 2-layer parity (freed before 4B VRAM audit)
     // ------------------------------------------------------------------------
     if (!run_section1_synth_parity()) return 1;
+    if (!run_section1b_v41_parity()) return 1;
 
     // ------------------------------------------------------------------------
     // Load Golden prompt & Tokenizer
@@ -1045,6 +1350,105 @@ int main() {
     }
 
     // ------------------------------------------------------------------------
+    // Section 4b: v4.1 Hardening Regressions (Padding Mask, Penalty Effect,
+    //             Odd Prefill Alignment, export_session_state Guard)
+    // ------------------------------------------------------------------------
+    {
+        std::printf("\n====================================================================\n");
+        std::printf("[SECTION 4b] v4.1 Hardening Regressions\n");
+        std::printf("====================================================================\n");
+        bool reg_ok = true;
+
+        // 1) Padding-token masking: logits[248070..248319] == -INFINITY, argmax < 248070
+        gpu->reset_kv_cache();
+        std::vector<uint32_t> pad_p = tok.encode("Hello world");
+        if (!gpu->prefill(pad_p.data(), pad_p.size(), 0, &err)) {
+            std::fprintf(stderr, "  FAIL: padding-mask prefill: %s\n", err.c_str());
+            reg_ok = false;
+        } else {
+            std::vector<float> pl(V);
+            gpu->copy_logits(pl.data(), V);
+            bool pad_ok = true;
+            for (size_t i = 0; i < 248070u && i < V; ++i) {
+                if (!std::isfinite(pl[i])) { pad_ok = false; break; }
+            }
+            for (size_t i = 248070u; i < V; ++i) {
+                if (!(std::isinf(pl[i]) && pl[i] < 0.0f)) { pad_ok = false; break; }
+            }
+            mxw::SamplingParams sp0;
+            sp0.temperature = 0.0f;
+            const uint32_t top1 = gpu->sample_next_token(sp0);
+            if (top1 >= 248070u) pad_ok = false;
+            std::printf("  padding_mask      : %s (top1=%u < 248070)\n", pad_ok ? "PASS" : "FAIL", top1);
+            reg_ok = reg_ok && pad_ok;
+        }
+
+        // 2) export_session_state guard: seq_len != history_len must fail
+        {
+            std::vector<uint8_t> bad_blob;
+            std::string exp_err;
+            const bool rejected = !gpu->export_session_state(static_cast<uint32_t>(pad_p.size()) + 1u, bad_blob, &exp_err);
+            std::printf("  export_len_guard  : %s (%s)\n", rejected ? "PASS" : "FAIL", exp_err.c_str());
+            reg_ok = reg_ok && rejected;
+        }
+
+        // 3) Real penalty effect: presence_penalty=2.0f changes output vs 0.0f AND B=1 == SpecDec
+        {
+            const std::vector<uint32_t> pp_ids = tok.encode(
+                build_chatml_prompt("Write a short paragraph about mountains, rivers, and forests.", false));
+            mxw::SamplingParams sp_no;
+            sp_no.temperature = 0.0f;
+            sp_no.presence_penalty = 0.0f;
+            mxw::SamplingParams sp_hi;
+            sp_hi.temperature = 0.0f;
+            sp_hi.presence_penalty = 2.0f;
+
+            const std::vector<uint32_t> g_no = run_b1_gen(*gpu, pp_ids, sp_no, 48);
+            const std::vector<uint32_t> g_hi = run_b1_gen(*gpu, pp_ids, sp_hi, 48);
+            SpecDecStats st_hi{};
+            const std::vector<uint32_t> g_hi_sd = run_specdec_gen(*gpu, proto_drafter, stop_toks, pp_ids, sp_hi, 48, &st_hi);
+            const bool pen_ok = (g_no != g_hi) && (g_hi == g_hi_sd);
+            std::printf("  penalty_effect    : %s (diff_vs_0=%s, B1==SpecDec=%s)\n",
+                        pen_ok ? "PASS" : "FAIL",
+                        (g_no != g_hi) ? "YES" : "NO",
+                        (g_hi == g_hi_sd) ? "EXACT" : "DIFF");
+            reg_ok = reg_ok && pen_ok;
+        }
+
+        // 4) Odd prefill(start_pos=137, count=71) vs forward_token parity
+        {
+            std::vector<uint32_t> odd_seq(208);
+            for (size_t i = 0; i < odd_seq.size(); ++i) odd_seq[i] = static_cast<uint32_t>(100u + (i * 37u) % 5000u);
+            gpu->reset_kv_cache();
+            for (size_t i = 0; i < odd_seq.size(); ++i) {
+                if (!gpu->forward_token(odd_seq[i], static_cast<uint32_t>(i), i + 1 == odd_seq.size(), &err)) {
+                    reg_ok = false; break;
+                }
+            }
+            std::vector<float> l_dec(V), l_pre(V);
+            gpu->copy_logits(l_dec.data(), V);
+
+            gpu->reset_kv_cache();
+            if (!gpu->prefill(odd_seq.data(), 137, 0, &err) ||
+                !gpu->prefill(odd_seq.data() + 137, 71, 137, &err)) {
+                std::fprintf(stderr, "  FAIL: odd prefill: %s\n", err.c_str());
+                reg_ok = false;
+            } else {
+                gpu->copy_logits(l_pre.data(), V);
+                const double cos_odd = cosine_sim(l_dec.data(), l_pre.data(), V);
+                const float err_odd = max_abs_diff(l_dec.data(), l_pre.data(), V);
+                const bool odd_ok = (cos_odd >= 0.9999) && (argmax_f32(l_dec.data(), V) == argmax_f32(l_pre.data(), V));
+                std::printf("  odd_prefill_137+71: %s (cos=%.6f, max_err=%.3e)\n",
+                            odd_ok ? "PASS" : "FAIL", cos_odd, err_odd);
+                reg_ok = reg_ok && odd_ok;
+            }
+        }
+
+        std::printf("  Section 4b: %s\n", reg_ok ? "PASS" : "FAIL");
+        all_ok = all_ok && reg_ok;
+    }
+
+    // ------------------------------------------------------------------------
     // Section 3 (Part B): Final VRAM & Zero-Alloc Audit
     // ------------------------------------------------------------------------
     std::printf("\n====================================================================\n");
@@ -1074,6 +1478,30 @@ int main() {
                 static_cast<long long>(free_after_load) - static_cast<long long>(free_after_all));
     std::printf("  Section 3: %s\n", vram_ok ? "PASS" : "FAIL");
     all_ok = all_ok && vram_ok;
+
+    // 12k HYBRID-KV arena load check (releases 8k engine first so single GPU stays within 2 GiB)
+    {
+        gpu.reset();
+        mxw::EngineConfig cfg12;
+        cfg12.max_seq_len = 12288;
+        cfg12.prefill_chunk_size = 128;
+        cfg12.kv_dtype = mxw::KvCacheDtype::HYBRID;
+        cfg12.device_id = 0;
+        std::string err12;
+        auto eng12 = mxw::create_cuda_engine();
+        bool ok12 = eng12->load(model_path, cfg12, &err12);
+        if (!ok12) {
+            std::fprintf(stderr, "FAIL: CudaEngine::load(12288, HYBRID): %s\n", err12.c_str());
+        } else {
+            const auto m12 = eng12->memory_usage();
+            const double arena_12k_mib = to_mib(m12.total_bytes());
+            std::printf("  arena_12k_mib     : %.2f MiB (kv+ssm=%.2f MiB)  [gate <= 1895.00 MiB]\n",
+                        arena_12k_mib, to_mib(m12.kv_cache_bytes));
+            ok12 = (arena_12k_mib <= 1895.00);
+        }
+        std::printf("  Section 3b (12k)  : %s\n", ok12 ? "PASS" : "FAIL");
+        all_ok = all_ok && ok12;
+    }
 
     std::printf("\n=== test_qwen35_cuda: %s ===\n", all_ok ? "ALL PASS" : "FAILED");
     return all_ok ? 0 : 1;

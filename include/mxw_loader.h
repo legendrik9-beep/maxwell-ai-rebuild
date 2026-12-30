@@ -38,9 +38,9 @@ public:
         return mapped_ + desc.data_offset;
     }
 
-    /* Pointer to FP32 scales array for Q4_S / Q8_S tensors (nullptr for FP32). */
+    /* Pointer to FP32 scales array for Q4_S / Q8_S tensors (nullptr for other dtypes). */
     const float* tensor_scales(const MxwTensorDesc& desc) const {
-        if (desc.dtype == MXW_DTYPE_FP32) return nullptr;
+        if (desc.dtype != MXW_DTYPE_Q4_S && desc.dtype != MXW_DTYPE_Q8_S) return nullptr;
         return reinterpret_cast<const float*>(mapped_ + desc.data_offset + desc.scales_offset);
     }
 
@@ -65,8 +65,13 @@ public:
         return reinterpret_cast<const uint32_t*>(mapped_ + desc.data_offset + mxw_q8sp_plane_bytes(desc.num_blocks));
     }
 
-    /* v3 SoA plane helpers */
+    /* v3 / v4.1 SoA plane helpers */
     const uint32_t* tensor_kscales(const MxwTensorDesc& desc) const {
+        if (desc.dtype != MXW_DTYPE_IQ3_300 && desc.dtype != MXW_DTYPE_NF3_K32 &&
+            desc.dtype != MXW_DTYPE_Q4_K32 && desc.dtype != MXW_DTYPE_Q5_K32 &&
+            desc.dtype != MXW_DTYPE_CF3_300 && desc.dtype != MXW_DTYPE_CF3_K32) {
+            return nullptr;
+        }
         return reinterpret_cast<const uint32_t*>(mapped_ + desc.data_offset + desc.scales_offset);
     }
     const void* tensor_aux(const MxwTensorDesc& desc) const {

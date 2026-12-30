@@ -41,6 +41,7 @@ public:
     struct StopTokens {
         uint32_t eos             = UINT32_MAX;
         uint32_t eot             = UINT32_MAX;
+        uint32_t pad             = UINT32_MAX;
         uint32_t im_end          = UINT32_MAX;
         uint32_t im_start        = UINT32_MAX;
         uint32_t bos             = UINT32_MAX;
@@ -48,9 +49,11 @@ public:
         uint32_t think_end       = UINT32_MAX;
         uint32_t tool_call_start = UINT32_MAX;
         uint32_t tool_call_end   = UINT32_MAX;
+        uint32_t valid_vocab     = UINT32_MAX;
 
         bool is_stop(uint32_t tok) const {
-            return tok == eos || tok == eot || tok == im_end ||
+            return tok >= valid_vocab || tok == pad ||
+                   tok == eos || tok == eot || tok == im_end ||
                    tok == im_start || tok == bos ||
                    tok == think_start || tok == think_end ||
                    tok == tool_call_start || tok == tool_call_end;
@@ -316,10 +319,14 @@ public:
 
         int want = 0;
         if (high_verify_cost) {
-            // Calibrated for Qwen3.5-4B on K620 (T(2)/T(1) ~ 1.55x, T(3)/T(1) ~ 1.79x, T(4)/T(1) ~ 2.95x cliff).
-            // B=3 (want=2) strictly dominates B=4; avoid speculative misses on noisy lcp=1/cold lcp=2 matches.
-            if (best_lcp >= 4 ||
-                (best_lcp == 3 && (accept_streak >= 1 || (greedy_like && c1 >= 0.85f) || c1 >= 0.95f))) {
+            // Calibrated for Qwen3.5-4B on K620 v4.1 (T(2)/T(1) = 1.126x, T(3)/T(1) = 1.254x, T(4)/T(1) = 1.402x).
+            // Break-even marginal accept rates: B=2 >12.6%, B=3 >12.8%, B=4 >14.8%.
+            // Keep lcp==2 gated on accept_streak >= 1 so Free-Prose stays >= 0.99x B=1.
+            if ((best_lcp >= 4 && c0 >= 0.75f && c1 >= 0.70f && c2 >= 0.65f) ||
+                (best_lcp == 3 && accept_streak >= 1 && c0 >= 0.85f && c1 >= 0.80f && c2 >= 0.75f)) {
+                want = 3;
+            } else if ((best_lcp >= 4 && c0 >= 0.75f && c1 >= 0.70f) ||
+                       (best_lcp == 3 && c0 >= 0.80f && c1 >= 0.75f && (greedy_like || accept_streak >= 1))) {
                 want = 2;
             } else if ((best_lcp >= 3 && c0 >= 0.75f) ||
                        (best_lcp == 2 && accept_streak >= 1 && c0 >= 0.85f)) {

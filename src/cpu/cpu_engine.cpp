@@ -22,7 +22,7 @@ inline uint64_t splitmix64_cpu(uint64_t z) {
     return z ^ (z >> 31);
 }
 
-/* Portable IEEE-754 binary32 -> binary16 conversion (no F16C instruction required). */
+/* Portable IEEE-754 binary32 -> binary16 conversion with Round-to-Nearest-Even (no F16C). */
 inline uint16_t fp32_to_fp16_cpu(float f) {
     uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
@@ -34,17 +34,28 @@ inline uint16_t fp32_to_fp16_cpu(float f) {
         return static_cast<uint16_t>(sign | 0x7C00u);
     }
     if (abs_bits < 0x38800000u) {
-        // Subnormal or zero
+        // Subnormal or zero (RNE)
         if (abs_bits < 0x33000000u) return static_cast<uint16_t>(sign);
         const uint32_t exp = abs_bits >> 23;
         const uint32_t mant = (abs_bits & 0x007FFFFFu) | 0x00800000u;
         const uint32_t shift = 126u - exp;
-        const uint32_t half_mant = (mant + (1u << (shift - 1u))) >> shift;
+        if (shift > 24u) return static_cast<uint16_t>(sign);
+        uint32_t half_mant = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t halfway = 1u << (shift - 1u);
+        if (rem > halfway || (rem == halfway && (half_mant & 1u) != 0u)) {
+            ++half_mant;
+        }
         return static_cast<uint16_t>(sign | half_mant);
     }
     const uint32_t exp = (abs_bits >> 23) - 112u;
     const uint32_t mant = abs_bits & 0x007FFFFFu;
-    const uint32_t rounded = ((exp << 10) | (mant >> 13)) + ((mant >> 12) & 1u);
+    uint32_t rounded = (exp << 10) | (mant >> 13);
+    const uint32_t round_bit = (mant >> 12) & 1u;
+    const uint32_t sticky = mant & 0xFFFu;
+    if (round_bit && (sticky != 0u || (rounded & 1u) != 0u)) {
+        ++rounded;
+    }
     return static_cast<uint16_t>(sign | rounded);
 }
 
@@ -187,8 +198,10 @@ private:
                 total_rows = cur_rows_;
             }
             const uint32_t nt = num_threads_;
-            const uint32_t r0 = (total_rows * tid) / nt;
-            const uint32_t r1 = (tid + 1u == nt) ? total_rows : ((total_rows * (tid + 1u)) / nt);
+            const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(total_rows) * tid) / nt);
+            const uint32_t r1 = (tid + 1u == nt)
+                                    ? total_rows
+                                    : static_cast<uint32_t>((static_cast<uint64_t>(total_rows) * (tid + 1u)) / nt);
             if (r1 > r0) {
                 fn(r0, r1, ctx);
             }
@@ -439,9 +452,94 @@ struct MatvecCtx {
     const MxwFile* file;
     const MxwTensorDesc* w;
     const float* x;
-    bool tiered_is_l;
+    int tiered_part;       /* 0 = Tier-H, 1 = Tier-M, 2 = Tier-L */
     uint32_t tier_h_rows;
+    uint32_t tier_m_rows;
 };
+
+inline float dot_cf3_k32_row(const uint32_t* lo, const uint32_t* uf_ksc,
+                             const uint32_t* w2_plane, const float* x, uint32_t cols) {
+    const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+    float sum = 0.0f;
+    for (uint32_t sb = 0; sb < nsb; ++sb) {
+        const uint32_t ks = uf_ksc[sb];
+        for (uint32_t b = 0; b < 4u; ++b) {
+            const float sc = mxw_uf12_4x5_subblock_scale(ks, b) * MXW_CF3_INV_NORM;
+            const size_t blk = static_cast<size_t>(sb) * 4u + b;
+            uint8_t q[32];
+            mxw_cf3_k32_unpack32(lo[blk * 2u + 0u], lo[blk * 2u + 1u], w2_plane[blk], q);
+            const float* xb = x + blk * 32u;
+            float bsum = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                bsum += mxw_cf3_shape_u(static_cast<float>(q[i]) - 3.5f) * xb[i];
+            }
+            sum += bsum * sc;
+        }
+    }
+    return sum;
+}
+
+inline float dot_cf3_300_row(const uint32_t* lo, const uint32_t* uf_ksc,
+                             const uint32_t* p2_plane, const float* x, uint32_t cols) {
+    const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+    float sum = 0.0f;
+    for (uint32_t sb = 0; sb < nsb; ++sb) {
+        const uint32_t ks = uf_ksc[sb];
+        const uint32_t* p2_sb = p2_plane + static_cast<size_t>(sb) * 3u;
+        for (uint32_t b = 0; b < 4u; ++b) {
+            const float sc = mxw_uf12_4x5_subblock_scale(ks, b) * MXW_CF3_INV_NORM;
+            const size_t blk = static_cast<size_t>(sb) * 4u + b;
+            const uint32_t w2_24 = mxw_cf3_300_unpack_w2_24(p2_sb, b);
+            uint8_t q[32];
+            mxw_cf3_300_unpack32(lo[blk * 2u + 0u], lo[blk * 2u + 1u], w2_24, q);
+            const float* xb = x + blk * 32u;
+            float bsum = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                bsum += mxw_cf3_shape_u(static_cast<float>(q[i]) - 3.5f) * xb[i];
+            }
+            sum += bsum * sc;
+        }
+    }
+    return sum;
+}
+
+inline void dequant_cf3_k32_row(float* out, const uint32_t* lo, const uint32_t* uf_ksc,
+                                const uint32_t* w2_plane, uint32_t cols) {
+    const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+    for (uint32_t sb = 0; sb < nsb; ++sb) {
+        const uint32_t ks = uf_ksc[sb];
+        for (uint32_t b = 0; b < 4u; ++b) {
+            const float sc = mxw_uf12_4x5_subblock_scale(ks, b) * MXW_CF3_INV_NORM;
+            const size_t blk = static_cast<size_t>(sb) * 4u + b;
+            uint8_t q[32];
+            mxw_cf3_k32_unpack32(lo[blk * 2u + 0u], lo[blk * 2u + 1u], w2_plane[blk], q);
+            float* ob = out + blk * 32u;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                ob[i] = mxw_cf3_shape_u(static_cast<float>(q[i]) - 3.5f) * sc;
+            }
+        }
+    }
+}
+
+inline void dequant_cf3_300_row(float* out, const uint32_t* lo, const uint32_t* uf_ksc,
+                                const uint32_t* p2_plane, uint32_t cols) {
+    const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+    for (uint32_t sb = 0; sb < nsb; ++sb) {
+        const uint32_t ks = uf_ksc[sb];
+        const uint32_t* p2_sb = p2_plane + static_cast<size_t>(sb) * 3u;
+        for (uint32_t b = 0; b < 4u; ++b) {
+            const float sc = mxw_uf12_4x5_subblock_scale(ks, b) * MXW_CF3_INV_NORM;
+            const size_t blk = static_cast<size_t>(sb) * 4u + b;
+            const uint32_t w2_24 = mxw_cf3_300_unpack_w2_24(p2_sb, b);
+            uint8_t q[32];
+            mxw_cf3_300_unpack32(lo[blk * 2u + 0u], lo[blk * 2u + 1u], w2_24, q);
+            float* ob = out + blk * 32u;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                ob[i] = mxw_cf3_shape_u(static_cast<float>(q[i]) - 3.5f) * sc;
+            }
+        }
+    }
+}
 
 void matvec_slice(uint32_t r0, uint32_t r1, const void* vctx) {
     const auto& ctx = *static_cast<const MatvecCtx*>(vctx);
@@ -564,12 +662,32 @@ void matvec_slice(uint32_t r0, uint32_t r1, const void* vctx) {
                                      lut,
                                      s123 + static_cast<size_t>(r) * nsb_row * 3u, x, cols);
         }
+    } else if (w.dtype == MXW_DTYPE_CF3_300) {
+        const uint32_t* lo = reinterpret_cast<const uint32_t*>(file.tensor_qs(w));
+        const uint32_t* ksc = file.tensor_kscales(w);
+        const uint32_t* p2 = static_cast<const uint32_t*>(file.tensor_aux(w));
+        const uint32_t nsb_row = cols / MXW_SUPERBLOCK_SIZE;
+        for (uint32_t r = r0; r < r1; ++r) {
+            out[r] = dot_cf3_300_row(lo + static_cast<size_t>(r) * nsb_row * 8u,
+                                     ksc + static_cast<size_t>(r) * nsb_row,
+                                     p2 + static_cast<size_t>(r) * nsb_row * 3u, x, cols);
+        }
+    } else if (w.dtype == MXW_DTYPE_CF3_K32) {
+        const uint32_t* lo = reinterpret_cast<const uint32_t*>(file.tensor_qs(w));
+        const uint32_t* ksc = file.tensor_kscales(w);
+        const uint32_t* w2p = static_cast<const uint32_t*>(file.tensor_aux(w));
+        const uint32_t nsb_row = cols / MXW_SUPERBLOCK_SIZE;
+        for (uint32_t r = r0; r < r1; ++r) {
+            out[r] = dot_cf3_k32_row(lo + static_cast<size_t>(r) * nsb_row * 8u,
+                                     ksc + static_cast<size_t>(r) * nsb_row,
+                                     w2p + static_cast<size_t>(r) * nsb_row * 4u, x, cols);
+        }
     } else if (w.dtype == MXW_DTYPE_TIERED_VOCAB) {
         const uint8_t* base = file.tensor_qs(w);
         const MxwTieredVocabLayout L = mxw_tiered_vocab_layout(w.rows, w.cols, ctx.tier_h_rows);
         const uint32_t* inv_map = reinterpret_cast<const uint32_t*>(base + L.inv_map_off);
         const uint32_t nsb_row = cols / MXW_SUPERBLOCK_SIZE;
-        if (!ctx.tiered_is_l) {
+        if (ctx.tiered_part == 0) {
             const uint32_t* lo4 = reinterpret_cast<const uint32_t*>(base + L.tier_h_lo4_off);
             const uint32_t* ksc = reinterpret_cast<const uint32_t*>(base + L.tier_h_kscale_off);
             const uint32_t* hi1 = reinterpret_cast<const uint32_t*>(base + L.tier_h_hi1_off);
@@ -588,6 +706,38 @@ void matvec_slice(uint32_t r0, uint32_t r1, const void* vctx) {
                                                                     hi1 + static_cast<size_t>(p) * nsb_row * 4u, x, cols);
             }
         }
+    } else if (w.dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+        const uint8_t* base = file.tensor_qs(w);
+        const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(w.rows, w.cols, ctx.tier_h_rows, ctx.tier_m_rows);
+        const uint32_t* inv_map = reinterpret_cast<const uint32_t*>(base + L.inv_map_off);
+        const uint32_t nsb_row = cols / MXW_SUPERBLOCK_SIZE;
+        if (ctx.tiered_part == 0) {
+            const uint32_t* lo4 = reinterpret_cast<const uint32_t*>(base + L.tier_h_lo4_off);
+            const uint32_t* ksc = reinterpret_cast<const uint32_t*>(base + L.tier_h_kscale_off);
+            const uint32_t* hi1 = reinterpret_cast<const uint32_t*>(base + L.tier_h_hi1_off);
+            for (uint32_t p = r0; p < r1; ++p) {
+                out[inv_map[p]] = dot_q5_k32_row(lo4 + static_cast<size_t>(p) * nsb_row * 16u,
+                                                 ksc + static_cast<size_t>(p) * nsb_row,
+                                                 hi1 + static_cast<size_t>(p) * nsb_row * 4u, x, cols);
+            }
+        } else if (ctx.tiered_part == 1) {
+            const uint32_t* qs  = reinterpret_cast<const uint32_t*>(base + L.tier_m_qs_off);
+            const uint32_t* ksc = reinterpret_cast<const uint32_t*>(base + L.tier_m_kscale_off);
+            for (uint32_t p = r0; p < r1; ++p) {
+                out[inv_map[ctx.tier_h_rows + p]] = dot_q4_k32_row(qs + static_cast<size_t>(p) * nsb_row * 16u,
+                                                                   ksc + static_cast<size_t>(p) * nsb_row, x, cols);
+            }
+        } else {
+            const uint32_t* lo  = reinterpret_cast<const uint32_t*>(base + L.tier_l_lo_off);
+            const uint32_t* ksc = reinterpret_cast<const uint32_t*>(base + L.tier_l_uf_kscale_off);
+            const uint32_t* p2  = reinterpret_cast<const uint32_t*>(base + L.tier_l_p2_off);
+            for (uint32_t p = r0; p < r1; ++p) {
+                out[inv_map[ctx.tier_h_rows + ctx.tier_m_rows + p]] = dot_cf3_300_row(
+                    lo + static_cast<size_t>(p) * nsb_row * 8u,
+                    ksc + static_cast<size_t>(p) * nsb_row,
+                    p2 + static_cast<size_t>(p) * nsb_row * 3u, x, cols);
+            }
+        }
     }
 }
 
@@ -595,12 +745,28 @@ inline void matvec(CpuThreadPool& pool, float* out, const MxwFile& file, const M
     if (w.dtype == MXW_DTYPE_TIERED_VOCAB) {
         const uint32_t tier_h = static_cast<uint32_t>(w.num_blocks);
         const uint32_t tier_l = w.rows - tier_h;
-        MatvecCtx ctx_h{out, &file, &w, x, false, tier_h};
+        MatvecCtx ctx_h{out, &file, &w, x, 0, tier_h, 0u};
         pool.parallel_for(tier_h, matvec_slice, &ctx_h);
-        MatvecCtx ctx_l{out, &file, &w, x, true, tier_h};
+        MatvecCtx ctx_l{out, &file, &w, x, 2, tier_h, 0u};
         pool.parallel_for(tier_l, matvec_slice, &ctx_l);
+    } else if (w.dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+        const uint32_t tier_h = static_cast<uint32_t>(w.num_blocks);
+        const uint32_t tier_m = file.header().vocab_tier_m_rows;
+        const uint32_t tier_l = w.rows - tier_h - tier_m;
+        if (tier_h > 0) {
+            MatvecCtx ctx_h{out, &file, &w, x, 0, tier_h, tier_m};
+            pool.parallel_for(tier_h, matvec_slice, &ctx_h);
+        }
+        if (tier_m > 0) {
+            MatvecCtx ctx_m{out, &file, &w, x, 1, tier_h, tier_m};
+            pool.parallel_for(tier_m, matvec_slice, &ctx_m);
+        }
+        if (tier_l > 0) {
+            MatvecCtx ctx_l{out, &file, &w, x, 2, tier_h, tier_m};
+            pool.parallel_for(tier_l, matvec_slice, &ctx_l);
+        }
     } else {
-        MatvecCtx ctx{out, &file, &w, x, false, 0u};
+        MatvecCtx ctx{out, &file, &w, x, 0, 0u, 0u};
         pool.parallel_for(w.rows, matvec_slice, &ctx);
     }
 }
@@ -785,6 +951,22 @@ inline void dequant_row(float* out, const MxwFile& file, const MxwTensorDesc& w,
                 }
             }
         }
+    } else if (w.dtype == MXW_DTYPE_CF3_300) {
+        const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+        dequant_cf3_300_row(
+            out,
+            reinterpret_cast<const uint32_t*>(file.tensor_qs(w)) + static_cast<size_t>(row) * nsb * 8u,
+            file.tensor_kscales(w) + static_cast<size_t>(row) * nsb,
+            static_cast<const uint32_t*>(file.tensor_aux(w)) + static_cast<size_t>(row) * nsb * 3u,
+            cols);
+    } else if (w.dtype == MXW_DTYPE_CF3_K32) {
+        const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+        dequant_cf3_k32_row(
+            out,
+            reinterpret_cast<const uint32_t*>(file.tensor_qs(w)) + static_cast<size_t>(row) * nsb * 8u,
+            file.tensor_kscales(w) + static_cast<size_t>(row) * nsb,
+            static_cast<const uint32_t*>(file.tensor_aux(w)) + static_cast<size_t>(row) * nsb * 4u,
+            cols);
     } else if (w.dtype == MXW_DTYPE_TIERED_VOCAB) {
         const uint8_t* base = file.tensor_qs(w);
         const uint32_t tier_h = static_cast<uint32_t>(w.num_blocks);
@@ -807,6 +989,43 @@ inline void dequant_row(float* out, const MxwFile& file, const MxwTensorDesc& w,
                 reinterpret_cast<const uint32_t*>(base + L.tier_l_lo2_off) + static_cast<size_t>(phys) * nsb * 8u,
                 reinterpret_cast<const uint32_t*>(base + L.tier_l_kscale_off) + static_cast<size_t>(phys) * nsb,
                 reinterpret_cast<const uint32_t*>(base + L.tier_l_hi1_off) + static_cast<size_t>(phys) * nsb * 4u,
+                cols);
+        }
+    } else if (w.dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+        const uint8_t* base = file.tensor_qs(w);
+        const uint32_t tier_h = static_cast<uint32_t>(w.num_blocks);
+        const uint32_t tier_m = file.header().vocab_tier_m_rows;
+        const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(w.rows, w.cols, tier_h, tier_m);
+        const uint32_t* row_map = reinterpret_cast<const uint32_t*>(base + L.row_map_off);
+        const uint32_t entry = row_map[row];
+        const uint32_t tier = entry >> 30;
+        const uint32_t phys = entry & 0x3FFFFFFFu;
+        const uint32_t nsb = cols / MXW_SUPERBLOCK_SIZE;
+        if (tier == 0u) {
+            dequant_q5_k32_row(
+                out,
+                reinterpret_cast<const uint32_t*>(base + L.tier_h_lo4_off) + static_cast<size_t>(phys) * nsb * 16u,
+                reinterpret_cast<const uint32_t*>(base + L.tier_h_kscale_off) + static_cast<size_t>(phys) * nsb,
+                reinterpret_cast<const uint32_t*>(base + L.tier_h_hi1_off) + static_cast<size_t>(phys) * nsb * 4u,
+                cols);
+        } else if (tier == 1u) {
+            const uint32_t* qs = reinterpret_cast<const uint32_t*>(base + L.tier_m_qs_off) + static_cast<size_t>(phys) * nsb * 16u;
+            const uint32_t* ksc = reinterpret_cast<const uint32_t*>(base + L.tier_m_kscale_off) + static_cast<size_t>(phys) * nsb;
+            for (uint32_t sb = 0; sb < nsb; ++sb) {
+                const uint32_t kv = ksc[sb];
+                for (uint32_t b = 0; b < 4u; ++b) {
+                    const float sc = mxw_k32_subblock_scale(kv, b);
+                    const uint32_t* qb = qs + (static_cast<size_t>(sb) * 4u + b) * 4u;
+                    float* ob = out + (static_cast<size_t>(sb) * 4u + b) * 32u;
+                    for (uint32_t i = 0; i < 32u; ++i) ob[i] = mxw_q4s_dequant_elem(qb, sc, i);
+                }
+            }
+        } else {
+            dequant_cf3_300_row(
+                out,
+                reinterpret_cast<const uint32_t*>(base + L.tier_l_lo_off) + static_cast<size_t>(phys) * nsb * 8u,
+                reinterpret_cast<const uint32_t*>(base + L.tier_l_uf_kscale_off) + static_cast<size_t>(phys) * nsb,
+                reinterpret_cast<const uint32_t*>(base + L.tier_l_p2_off) + static_cast<size_t>(phys) * nsb * 3u,
                 cols);
         }
     }
@@ -852,6 +1071,7 @@ struct LayerPtrs {
     const MxwTensorDesc* gate_proj = nullptr;
     const MxwTensorDesc* up_proj = nullptr;
     const MxwTensorDesc* down_proj = nullptr;
+    const MxwTensorDesc* down_proj_hi = nullptr;
 };
 
 using CpuTapCallback = void (*)(int32_t layer_idx,
@@ -1197,6 +1417,93 @@ public:
             return false;
         }
 
+        // Determine valid_vocab_ (mask trailing zero-padding rows such as 248070..248319 in Qwen3.5-4B)
+        valid_vocab_ = h.vocab_size;
+        if (cfg_.active_vocab_size > 0 && cfg_.active_vocab_size <= h.vocab_size) {
+            valid_vocab_ = cfg_.active_vocab_size;
+        } else if (h.active_vocab_size > 0 && h.active_vocab_size <= h.vocab_size) {
+            valid_vocab_ = h.active_vocab_size;
+        } else if (lm_head_->dtype == MXW_DTYPE_TIERED_VOCAB) {
+            const uint32_t min_valid = std::max(h.think_end_token_id, h.im_end_token_id) + 1u;
+            const uint8_t* base = file_.tensor_qs(*lm_head_);
+            const uint32_t tier_h = static_cast<uint32_t>(lm_head_->num_blocks);
+            const MxwTieredVocabLayout L = mxw_tiered_vocab_layout(lm_head_->rows, lm_head_->cols, tier_h);
+            const uint32_t* row_map = reinterpret_cast<const uint32_t*>(base + L.row_map_off);
+            const uint32_t* ksc_h = reinterpret_cast<const uint32_t*>(base + L.tier_h_kscale_off);
+            const uint32_t* ksc_l = reinterpret_cast<const uint32_t*>(base + L.tier_l_kscale_off);
+            const uint32_t nsb_row = lm_head_->cols / MXW_SUPERBLOCK_SIZE;
+            auto row_ksc = [&](uint32_t r) -> const uint32_t* {
+                const uint32_t rm = row_map[r];
+                const bool is_l = (rm & 0x80000000u) != 0u;
+                const uint32_t pr = rm & 0x7FFFFFFFu;
+                return (is_l ? ksc_l : ksc_h) + static_cast<size_t>(pr) * nsb_row;
+            };
+            if (h.vocab_size > min_valid) {
+                const uint32_t* last_ksc = row_ksc(h.vocab_size - 1u);
+                bool last_all_zero = true;
+                for (uint32_t sb = 0; sb < nsb_row; ++sb) {
+                    if ((last_ksc[sb] & 0x7FFFu) != 0u) { last_all_zero = false; break; }
+                }
+                uint32_t v_end = h.vocab_size - 1u;
+                while (v_end > min_valid) {
+                    const uint32_t* ksc = row_ksc(v_end - 1u);
+                    if (last_all_zero) {
+                        bool all_zero = true;
+                        for (uint32_t sb = 0; sb < nsb_row; ++sb) {
+                            if ((ksc[sb] & 0x7FFFu) != 0u) { all_zero = false; break; }
+                        }
+                        if (!all_zero) break;
+                    } else {
+                        if (std::memcmp(ksc, last_ksc, static_cast<size_t>(nsb_row) * sizeof(uint32_t)) != 0) break;
+                    }
+                    --v_end;
+                }
+                if (last_all_zero) {
+                    valid_vocab_ = v_end;
+                } else if (h.arch_id == MXW_ARCH_QWEN3_5 && min_valid > 0u &&
+                           min_valid < h.vocab_size && (h.vocab_size - min_valid) <= 512u &&
+                           (row_map[min_valid - 1u] & 0x80000000u) == 0u) {
+                    bool tail_all_tier_l = true;
+                    for (uint32_t r = min_valid; r < h.vocab_size; ++r) {
+                        if ((row_map[r] & 0x80000000u) == 0u) {
+                            tail_all_tier_l = false;
+                            break;
+                        }
+                    }
+                    if (tail_all_tier_l) valid_vocab_ = min_valid;
+                }
+            }
+        } else if (lm_head_->dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+            const uint32_t min_valid = std::max(h.think_end_token_id, h.im_end_token_id) + 1u;
+            const uint8_t* base = file_.tensor_qs(*lm_head_);
+            const uint32_t tier_h = static_cast<uint32_t>(lm_head_->num_blocks);
+            const uint32_t tier_m = h.vocab_tier_m_rows;
+            const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(lm_head_->rows, lm_head_->cols, tier_h, tier_m);
+            const uint32_t* row_map = reinterpret_cast<const uint32_t*>(base + L.row_map_off);
+            const uint32_t* ksc_h = reinterpret_cast<const uint32_t*>(base + L.tier_h_kscale_off);
+            const uint32_t* ksc_m = reinterpret_cast<const uint32_t*>(base + L.tier_m_kscale_off);
+            const uint32_t* ksc_l = reinterpret_cast<const uint32_t*>(base + L.tier_l_uf_kscale_off);
+            const uint32_t nsb_row = lm_head_->cols / MXW_SUPERBLOCK_SIZE;
+            auto row_is_zero = [&](uint32_t r) -> bool {
+                const uint32_t rm = row_map[r];
+                const uint32_t tier = rm >> 30;
+                const uint32_t pr = rm & 0x3FFFFFFFu;
+                const uint32_t* ksc = (tier == 0u ? ksc_h : (tier == 1u ? ksc_m : ksc_l)) + static_cast<size_t>(pr) * nsb_row;
+                const uint32_t mask = (tier == 2u) ? 0x0FFFu : 0x7FFFu;
+                for (uint32_t sb = 0; sb < nsb_row; ++sb) {
+                    if ((ksc[sb] & mask) != 0u) return false;
+                }
+                return true;
+            };
+            if (h.vocab_size > min_valid && row_is_zero(h.vocab_size - 1u)) {
+                uint32_t v_end = h.vocab_size - 1u;
+                while (v_end > min_valid && row_is_zero(v_end - 1u)) --v_end;
+                valid_vocab_ = v_end;
+            }
+        }
+        sample_cands_.reserve(h.vocab_size);
+        sample_cdf_.reserve(h.vocab_size);
+
         num_full_attn_ = 0;
         num_swa_attn_  = 0;
         num_conv_      = 0;
@@ -1215,6 +1522,7 @@ public:
             lp.gate_proj      = file_.find_tensor(MXW_TENSOR_GATE_PROJ, li);
             lp.up_proj        = file_.find_tensor(MXW_TENSOR_UP_PROJ, li);
             lp.down_proj      = file_.find_tensor(MXW_TENSOR_DOWN_PROJ, li);
+            lp.down_proj_hi   = file_.find_tensor(MXW_TENSOR_DOWN_PROJ_HI, li);
             if (!lp.input_norm || !lp.post_attn_norm ||
                 !lp.gate_proj || !lp.up_proj || !lp.down_proj) {
                 if (err) *err = "Missing common tensor(s) in layer " + std::to_string(l);
@@ -1598,7 +1906,8 @@ public:
                     const float beta = 1.0f / (1.0f + std::exp(-b_ptr[hv]));
                     const float u = a_ptr[hv] + dt_bias[hv];
                     const float sp = (u > 20.0f) ? u : std::log1p(std::exp(u));
-                    const float g = -std::exp(a_log[hv]) * sp;
+                    const float neg_exp_a = -std::exp(a_log[hv]);
+                    const float g = (sp == 0.0f) ? 0.0f : (neg_exp_a * sp);
                     const float decay = std::exp(g);
 
                     // Pass 1: decay S and compute kv_mem[dv] = sum_dk (S[dk, dv] * decay) * kh[dk]
@@ -1631,7 +1940,10 @@ public:
                     }
 
                     // Per-head Qwen3_5RMSNormGated (NO +1.0)
-                    rms_norm_gated(oh, oh, zh, norm_w, lin_dv_, eps);
+                    const float* nw_h = (lp.ssm_norm->cols == lin_nv_ * lin_dv_)
+                                            ? (norm_w + static_cast<size_t>(hv) * lin_dv_)
+                                            : norm_w;
+                    rms_norm_gated(oh, oh, zh, nw_h, lin_dv_, eps);
                 }
 
                 matvec(pool_, xb_.data(), file_, *lp.ssm_out_proj, gdn_out_.data());
@@ -1756,7 +2068,13 @@ public:
                 const float silu_v = g / (1.0f + std::exp(-g));
                 hb_[i] = silu_v * hb2_[i];
             }
-            matvec(pool_, xb2_.data(), file_, *lp.down_proj, hb_.data());
+            if (lp.down_proj_hi) {
+                matvec(pool_, xb2_.data(), file_, *lp.down_proj_hi, hb_.data());
+                matvec(pool_, xb_.data(), file_, *lp.down_proj, hb_.data() + lp.down_proj_hi->cols);
+                for (uint32_t i = 0; i < H; ++i) xb2_[i] += xb_[i];
+            } else {
+                matvec(pool_, xb2_.data(), file_, *lp.down_proj, hb_.data());
+            }
             if (lp.post_ffn_norm) {
                 const float* post_ffn_w = static_cast<const float*>(file_.tensor_data(*lp.post_ffn_norm));
                 rms_norm(xb_.data(), xb2_.data(), post_ffn_w, H, eps, zero_centered_rmsnorm_);
@@ -1778,6 +2096,9 @@ public:
             }
             if (compute_logits) {
                 matvec(pool_, logits_.data(), file_, *lm_head_, xb_.data());
+                for (uint32_t i = valid_vocab_; i < h.vocab_size; ++i) {
+                    logits_[i] = -std::numeric_limits<float>::infinity();
+                }
             }
         }
 
@@ -1841,56 +2162,51 @@ public:
         }
         const uint64_t counter = sample_counter_++;
 
-        struct Cand {
-            float val;
-            uint32_t idx;
-        };
-        std::vector<Cand> cands;
-        cands.reserve(V);
+        sample_cands_.clear();
         for (size_t i = 0; i < V; ++i) {
             const float v = logits_[i];
-            if (std::isfinite(v)) cands.push_back(Cand{v, static_cast<uint32_t>(i)});
+            if (std::isfinite(v)) sample_cands_.push_back(SampleCand{v, static_cast<uint32_t>(i)});
         }
-        if (cands.empty()) return 0u;
+        if (sample_cands_.empty()) return 0u;
 
-        const auto better = [](const Cand& a, const Cand& b) {
+        const auto better = [](const SampleCand& a, const SampleCand& b) {
             return (a.val > b.val) || (a.val == b.val && a.idx < b.idx);
         };
 
-        const size_t n_finite = cands.size();
+        const size_t n_finite = sample_cands_.size();
         size_t k_eff = n_finite;
         bool sorted = false;
         if (params.top_k > 0 && static_cast<size_t>(params.top_k) < n_finite) {
             k_eff = static_cast<size_t>(params.top_k);
-            std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k_eff), cands.end(), better);
-            cands.resize(k_eff);
+            std::partial_sort(sample_cands_.begin(), sample_cands_.begin() + static_cast<std::ptrdiff_t>(k_eff), sample_cands_.end(), better);
+            sample_cands_.resize(k_eff);
             sorted = true;
         } else if (params.top_p < 1.0f) {
-            std::sort(cands.begin(), cands.end(), better);
+            std::sort(sample_cands_.begin(), sample_cands_.end(), better);
             sorted = true;
         }
 
         if (params.top_p <= 0.0f || k_eff == 1) {
             if (!sorted) {
-                auto it = std::min_element(cands.begin(), cands.end(), better);
+                auto it = std::min_element(sample_cands_.begin(), sample_cands_.end(), better);
                 return it->idx;
             }
-            return cands[0].idx;
+            return sample_cands_[0].idx;
         }
 
-        float max_l = cands[0].val;
+        float max_l = sample_cands_[0].val;
         if (!sorted) {
             for (size_t i = 1; i < k_eff; ++i) {
-                if (cands[i].val > max_l) max_l = cands[i].val;
+                if (sample_cands_[i].val > max_l) max_l = sample_cands_[i].val;
             }
         }
 
         const double inv_t = 1.0 / static_cast<double>(params.temperature);
-        std::vector<double> cdf(k_eff);
+        sample_cdf_.resize(k_eff);
         double acc = 0.0;
         for (size_t i = 0; i < k_eff; ++i) {
-            acc += std::exp(static_cast<double>(cands[i].val - max_l) * inv_t);
-            cdf[i] = acc;
+            acc += std::exp(static_cast<double>(sample_cands_[i].val - max_l) * inv_t);
+            sample_cdf_[i] = acc;
         }
 
         size_t m = k_eff;
@@ -1899,7 +2215,7 @@ public:
             size_t l = 0, r = k_eff - 1;
             while (l < r) {
                 const size_t mid = (l + r) >> 1;
-                if (cdf[mid] >= target) r = mid;
+                if (sample_cdf_[mid] >= target) r = mid;
                 else l = mid + 1;
             }
             m = l + 1;
@@ -1907,14 +2223,14 @@ public:
 
         const double u01 = static_cast<double>(splitmix64_cpu(params.seed ^ (counter * 0xD1B54A32D192ED03ull)) >> 40) *
                            (1.0 / 16777216.0);
-        const double u = u01 * cdf[m - 1];
+        const double u = u01 * sample_cdf_[m - 1];
         size_t l = 0, r = m - 1;
         while (l < r) {
             const size_t mid = (l + r) >> 1;
-            if (cdf[mid] > u) r = mid;
+            if (sample_cdf_[mid] > u) r = mid;
             else l = mid + 1;
         }
-        return cands[l].idx;
+        return sample_cands_[l].idx;
     }
 
     bool copy_logits(float* out_logits, size_t vocab_size) const override {
@@ -1991,6 +2307,14 @@ private:
     std::vector<uint32_t> seen_stamp_;
     size_t history_len_ = 0;
     uint32_t seen_epoch_ = 0;
+    uint32_t valid_vocab_ = 0;
+
+    struct SampleCand {
+        float val;
+        uint32_t idx;
+    };
+    std::vector<SampleCand> sample_cands_;
+    std::vector<double> sample_cdf_;
 
     CpuTapCallback tap_cb_ = nullptr;
     void* tap_user_data_ = nullptr;

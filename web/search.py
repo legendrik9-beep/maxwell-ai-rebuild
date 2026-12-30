@@ -30,6 +30,7 @@ MAX_SEARCH_CHARS = _env_int("MXW_MAX_SEARCH_CHARS", 1100)
 MAX_FETCH_CHARS = _env_int("MXW_MAX_FETCH_CHARS", 1300)
 MAX_FETCH_BYTES = 512 * 1024
 HTTP_TIMEOUT_S = 8.0
+FETCH_TOTAL_TIMEOUT_S = 12.0
 MAX_REDIRECTS = 5
 
 _QUERY_STOPWORDS = frozenset(
@@ -243,7 +244,8 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return bool(
-        ip.is_private
+        (not ip.is_global)
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -724,9 +726,21 @@ def _blocked_page_result(url: str, title: str = "") -> dict[str, Any]:
     }
 
 
+def _is_allowed_content_type(content_type: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if not ct:
+        return True
+    if ct.startswith("text/"):
+        return True
+    return ct in ("application/xhtml+xml", "application/xml", "application/json")
+
+
 async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
     """Fetch a public web page safely (IP-pinned SSRF check, <= 512 KiB download, <= MAX_FETCH_CHARS text)."""
-    resolved = await resolve_public_url(url)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FETCH_TOTAL_TIMEOUT_S
+
+    resolved = await asyncio.wait_for(resolve_public_url(url), timeout=FETCH_TOTAL_TIMEOUT_S)
     current_url = resolved.url
     final_url = current_url
     content_bytes = bytearray()
@@ -743,6 +757,10 @@ async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
         limits=httpx.Limits(max_keepalive_connections=0),
     ) as client:
         for _ in range(MAX_REDIRECTS + 1):
+            remaining_s = deadline - loop.time()
+            if remaining_s <= 0:
+                raise asyncio.TimeoutError("fetch_page exceeded total timeout across redirects")
+            req_timeout = min(HTTP_TIMEOUT_S, remaining_s)
             req_headers = {"Host": resolved.host_header}
             req_extensions = (
                 {"sni_hostname": resolved.sni_hostname}
@@ -754,13 +772,17 @@ async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
                 resolved.pinned_url,
                 headers=req_headers,
                 extensions=req_extensions,
+                timeout=req_timeout,
             ) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("location")
                     if not loc:
                         resp.raise_for_status()
                     next_url = urljoin(current_url, loc)
-                    resolved = await resolve_public_url(next_url)
+                    rem_dns = deadline - loop.time()
+                    if rem_dns <= 0:
+                        raise asyncio.TimeoutError("fetch_page exceeded total timeout")
+                    resolved = await asyncio.wait_for(resolve_public_url(next_url), timeout=rem_dns)
                     current_url = resolved.url
                     final_url = current_url
                     continue
@@ -770,7 +792,12 @@ async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
 
                 resp.raise_for_status()
                 content_type = (resp.headers.get("content-type") or "").lower()
+                if not _is_allowed_content_type(content_type):
+                    return _blocked_page_result(final_url)
+
                 async for chunk in resp.aiter_bytes(chunk_size=16384):
+                    if loop.time() > deadline:
+                        raise asyncio.TimeoutError("fetch_page body download exceeded total timeout")
                     remaining = MAX_FETCH_BYTES - len(content_bytes)
                     if remaining <= 0:
                         break
@@ -782,15 +809,15 @@ async def fetch_page(url: str, query: str = "") -> dict[str, Any]:
     raw_str = content_bytes.decode("utf-8", errors="replace")
     if "text/plain" in content_type or "application/json" in content_type:
         title = final_url
-        extracted = _clean_whitespace(raw_str)
+        extracted = await asyncio.to_thread(_clean_whitespace, raw_str)
     else:
-        title, extracted = _extract_readable_text(raw_str)
+        title, extracted = await asyncio.to_thread(_extract_readable_text, raw_str)
         if _is_unusable_extracted_text(extracted):
             return _blocked_page_result(final_url, title=title)
 
     header = f"Page: {title}\nURL: {final_url}\n\n" if title else f"URL: {final_url}\n\n"
     body_budget = max(200, MAX_FETCH_CHARS - len(header))
-    capped_body = _select_relevant_excerpt(extracted, query, body_budget)
+    capped_body = await asyncio.to_thread(_select_relevant_excerpt, extracted, query, body_budget)
     full_text = _truncate(header + capped_body, MAX_FETCH_CHARS)
 
     return {

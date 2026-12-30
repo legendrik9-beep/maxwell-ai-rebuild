@@ -280,6 +280,11 @@ bool MxwFile::open(const std::string& path, std::string* err) {
             return false;
         }
         const uint64_t elems = static_cast<uint64_t>(t.rows) * static_cast<uint64_t>(t.cols);
+        if (elems > (UINT64_MAX / 4u)) {
+            set_err(err, "Tensor element count overflow");
+            close();
+            return false;
+        }
         if (t.dtype == MXW_DTYPE_FP32) {
             if (t.scales_offset != 0 || t.num_blocks != 0 || t.data_bytes < mxw_fp32_total_bytes(elems)) {
                 set_err(err, "Invalid FP32 tensor descriptor metadata");
@@ -419,13 +424,18 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 return false;
             }
         } else if (t.dtype == MXW_DTYPE_TIERED_VOCAB) {
+            if (t.role != MXW_TENSOR_EMBED_TOKENS && t.role != MXW_TENSOR_LM_HEAD) {
+                set_err(err, "TIERED_VOCAB dtype is only valid for EMBED_TOKENS or LM_HEAD");
+                close();
+                return false;
+            }
             if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
                 set_err(err, "TIERED_VOCAB tensor cols not divisible by 128");
                 close();
                 return false;
             }
             const uint64_t tier_h = header_->vocab_tier_h_rows;
-            if (tier_h == 0 || tier_h >= t.rows) {
+            if (tier_h == 0 || tier_h > t.rows) {
                 set_err(err, "Invalid header.vocab_tier_h_rows for TIERED_VOCAB");
                 close();
                 return false;
@@ -438,6 +448,162 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 set_err(err, "Invalid TIERED_VOCAB tensor descriptor metadata");
                 close();
                 return false;
+            }
+            // O(V) bijection and bounds validation for row_map <-> inv_map
+            const uint8_t* tbase = mapped_ + t.data_offset;
+            const uint32_t* row_map = reinterpret_cast<const uint32_t*>(tbase + L.row_map_off);
+            const uint32_t* inv_map = reinterpret_cast<const uint32_t*>(tbase + L.inv_map_off);
+            const uint32_t tier_h32 = static_cast<uint32_t>(tier_h);
+            const uint32_t tier_l32 = t.rows - tier_h32;
+            for (uint32_t r = 0; r < t.rows; ++r) {
+                const uint32_t rm = row_map[r];
+                const bool is_l = (rm & 0x80000000u) != 0u;
+                const uint32_t phys = rm & 0x7FFFFFFFu;
+                if (!is_l) {
+                    if (phys >= tier_h32 || inv_map[phys] != r) {
+                        set_err(err, "TIERED_VOCAB row_map/inv_map Tier-H bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                } else {
+                    if (phys >= tier_l32 || inv_map[tier_h32 + phys] != r) {
+                        set_err(err, "TIERED_VOCAB row_map/inv_map Tier-L bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t p = 0; p < t.rows; ++p) {
+                const uint32_t r = inv_map[p];
+                if (r >= t.rows) {
+                    set_err(err, "TIERED_VOCAB inv_map entry out of bounds");
+                    close();
+                    return false;
+                }
+                const uint32_t expected_rm = (p < tier_h32) ? p : (0x80000000u | (p - tier_h32));
+                if (row_map[r] != expected_rm) {
+                    set_err(err, "TIERED_VOCAB inv_map/row_map inverse mismatch");
+                    close();
+                    return false;
+                }
+            }
+        } else if (t.dtype == MXW_DTYPE_CF3_300) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "CF3_300 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t num_sb = elems / MXW_SUPERBLOCK_SIZE;
+            const uint64_t p0 = mxw_cf3_300_p0_bytes(num_sb);
+            const uint64_t p1 = mxw_k32_scales_bytes(num_sb);
+            const uint64_t p2 = mxw_cf3_300_p2_bytes(num_sb);
+            if (t.num_blocks != num_sb ||
+                t.scales_offset != p0 ||
+                t.reserved != p0 + p1 ||
+                t.data_bytes != p0 + p1 + p2) {
+                set_err(err, "Invalid CF3_300 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_CF3_K32) {
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "CF3_K32 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t num_sb = elems / MXW_SUPERBLOCK_SIZE;
+            const uint64_t p0 = mxw_cf3_k32_p0_bytes(num_sb);
+            const uint64_t p1 = mxw_k32_scales_bytes(num_sb);
+            const uint64_t p2 = mxw_cf3_k32_p2_bytes(num_sb);
+            if (t.num_blocks != num_sb ||
+                t.scales_offset != p0 ||
+                t.reserved != p0 + p1 ||
+                t.data_bytes != p0 + p1 + p2) {
+                set_err(err, "Invalid CF3_K32 tensor descriptor metadata");
+                close();
+                return false;
+            }
+        } else if (t.dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+            if (t.role != MXW_TENSOR_EMBED_TOKENS && t.role != MXW_TENSOR_LM_HEAD) {
+                set_err(err, "TIERED_VOCAB_V4 dtype is only valid for EMBED_TOKENS or LM_HEAD");
+                close();
+                return false;
+            }
+            if ((t.cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "TIERED_VOCAB_V4 tensor cols not divisible by 128");
+                close();
+                return false;
+            }
+            const uint64_t tier_h = header_->vocab_tier_h_rows;
+            const uint64_t tier_m = header_->vocab_tier_m_rows;
+            if (tier_h > t.rows || tier_m > t.rows - tier_h) {
+                set_err(err, "Invalid header.vocab_tier_h_rows / vocab_tier_m_rows for TIERED_VOCAB_V4");
+                close();
+                return false;
+            }
+            const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(t.rows, t.cols, tier_h, tier_m);
+            if (t.num_blocks != tier_h ||
+                t.scales_offset != L.tier_h_lo4_off ||
+                t.reserved != L.tier_l_lo_off ||
+                t.data_bytes != L.total_bytes) {
+                set_err(err, "Invalid TIERED_VOCAB_V4 tensor descriptor metadata");
+                close();
+                return false;
+            }
+            const uint8_t* tbase = mapped_ + t.data_offset;
+            const uint32_t* row_map = reinterpret_cast<const uint32_t*>(tbase + L.row_map_off);
+            const uint32_t* inv_map = reinterpret_cast<const uint32_t*>(tbase + L.inv_map_off);
+            const uint32_t tier_h32 = static_cast<uint32_t>(tier_h);
+            const uint32_t tier_m32 = static_cast<uint32_t>(tier_m);
+            const uint32_t tier_l32 = t.rows - tier_h32 - tier_m32;
+            for (uint32_t r = 0; r < t.rows; ++r) {
+                const uint32_t rm = row_map[r];
+                const uint32_t tier = rm >> 30;
+                const uint32_t phys = rm & 0x3FFFFFFFu;
+                if (tier == 0u) {
+                    if (phys >= tier_h32 || inv_map[phys] != r) {
+                        set_err(err, "TIERED_VOCAB_V4 row_map/inv_map Tier-H bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                } else if (tier == 1u) {
+                    if (phys >= tier_m32 || inv_map[tier_h32 + phys] != r) {
+                        set_err(err, "TIERED_VOCAB_V4 row_map/inv_map Tier-M bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                } else if (tier == 2u) {
+                    if (phys >= tier_l32 || inv_map[tier_h32 + tier_m32 + phys] != r) {
+                        set_err(err, "TIERED_VOCAB_V4 row_map/inv_map Tier-L bounds or bijection violation");
+                        close();
+                        return false;
+                    }
+                } else {
+                    set_err(err, "TIERED_VOCAB_V4 invalid tier id in row_map");
+                    close();
+                    return false;
+                }
+            }
+            for (uint32_t p = 0; p < t.rows; ++p) {
+                const uint32_t r = inv_map[p];
+                if (r >= t.rows) {
+                    set_err(err, "TIERED_VOCAB_V4 inv_map entry out of bounds");
+                    close();
+                    return false;
+                }
+                uint32_t expected_rm = 0u;
+                if (p < tier_h32) {
+                    expected_rm = p;
+                } else if (p < tier_h32 + tier_m32) {
+                    expected_rm = (1u << 30) | (p - tier_h32);
+                } else {
+                    expected_rm = (2u << 30) | (p - tier_h32 - tier_m32);
+                }
+                if (row_map[r] != expected_rm) {
+                    set_err(err, "TIERED_VOCAB_V4 inv_map/row_map inverse mismatch");
+                    close();
+                    return false;
+                }
             }
         } else {
             set_err(err, "Unsupported tensor dtype in .mxw file");
@@ -500,10 +666,28 @@ bool MxwFile::open(const std::string& path, std::string* err) {
         if (!require_tensor(MXW_TENSOR_INPUT_NORM, li, 1, 1, H, true, "input_norm") ||
             !require_tensor(MXW_TENSOR_POST_ATTN_NORM, li, 1, 1, H, true, "post_attn_norm") ||
             !require_tensor(MXW_TENSOR_GATE_PROJ, li, 2, I, H, false, "gate_proj") ||
-            !require_tensor(MXW_TENSOR_UP_PROJ, li, 2, I, H, false, "up_proj") ||
-            !require_tensor(MXW_TENSOR_DOWN_PROJ, li, 2, H, I, false, "down_proj")) {
+            !require_tensor(MXW_TENSOR_UP_PROJ, li, 2, I, H, false, "up_proj")) {
             close();
             return false;
+        }
+        const MxwTensorDesc* down_hi = find_tensor(MXW_TENSOR_DOWN_PROJ_HI, li);
+        if (down_hi) {
+            if (down_hi->ndim != 2 || down_hi->rows != H ||
+                down_hi->cols == 0 || down_hi->cols >= I ||
+                (down_hi->cols % MXW_SUPERBLOCK_SIZE) != 0) {
+                set_err(err, "Invalid shape for tensor: down_proj_hi (layer " + std::to_string(li) + ")");
+                close();
+                return false;
+            }
+            if (!require_tensor(MXW_TENSOR_DOWN_PROJ, li, 2, H, I - down_hi->cols, false, "down_proj")) {
+                close();
+                return false;
+            }
+        } else {
+            if (!require_tensor(MXW_TENSOR_DOWN_PROJ, li, 2, H, I, false, "down_proj")) {
+                close();
+                return false;
+            }
         }
         if ((flags & MXW_FLAG_SANDWICH_NORM) != 0) {
             if (!require_tensor(MXW_TENSOR_POST_OPERATOR_NORM, li, 1, 1, H, true, "post_operator_norm") ||
@@ -540,8 +724,15 @@ bool MxwFile::open(const std::string& path, std::string* err) {
                 !require_tensor(MXW_TENSOR_SSM_CONV1D, li, 2, conv_dim, lin_k, true, "ssm_conv1d") ||
                 !require_tensor(MXW_TENSOR_SSM_A_LOG, li, 1, 1, lin_nv, true, "ssm_a_log") ||
                 !require_tensor(MXW_TENSOR_SSM_DT_BIAS, li, 1, 1, lin_nv, true, "ssm_dt_bias") ||
-                !require_tensor(MXW_TENSOR_SSM_NORM, li, 1, 1, lin_dv, true, "ssm_norm") ||
                 !require_tensor(MXW_TENSOR_SSM_OUT_PROJ, li, 2, H, val_dim, false, "ssm_out_proj")) {
+                close();
+                return false;
+            }
+            const MxwTensorDesc* ssm_norm_td = find_tensor(MXW_TENSOR_SSM_NORM, li);
+            if (!ssm_norm_td || ssm_norm_td->ndim != 1 || ssm_norm_td->rows != 1 ||
+                ssm_norm_td->dtype != MXW_DTYPE_FP32 ||
+                (ssm_norm_td->cols != lin_dv && ssm_norm_td->cols != val_dim)) {
+                set_err(err, "Missing or invalid shape/dtype for tensor: ssm_norm (layer " + std::to_string(li) + ")");
                 close();
                 return false;
             }

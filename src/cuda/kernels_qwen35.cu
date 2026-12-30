@@ -220,13 +220,20 @@ k_conv1d_k4_commit_f32(const float* __restrict__ conv_ring,
 //      Each thread holds float s0[32], s1[32] (64 regs total) and REUSES every sm_k/sm_q float4
 //      across BOTH columns (2x arithmetic intensity per LDS.128!) AND caches kr[8] in registers!
 //    - Cross-quarter-warp reduction is 2 shuffles (XOR 16, XOR 8) -> ZERO inner __syncthreads()!
+__global__ void __launch_bounds__(128)
+k_deltanet_alpha_init_f32(float* __restrict__ ssm_alpha, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ssm_alpha[i] = 1.0f;
+}
+
 template <bool WRITE_STATE, bool OUTPUT_O>
 __global__ void __launch_bounds__(128, 2)
 k_deltanet_recurrence_f32(const float* __restrict__ qkv_all,
                           const float* __restrict__ ba_all,
                           const float* __restrict__ A_log_all,
                           const float* __restrict__ dt_bias_all,
-                          float* __restrict__ S_all,
+                          uint16_t* __restrict__ S_all,
+                          float* __restrict__ ssm_alpha_all,
                           float* __restrict__ o_raw,
                           int T,
                           int layer_qkv_stride,
@@ -251,23 +258,27 @@ k_deltanet_recurrence_f32(const float* __restrict__ qkv_all,
     __shared__ float2 sm_v[8][32];   // 2048 B: [tt][warp*8 + col] -> 0 global LDG in inner loop!
     __shared__ float  sm_beta[8];
     __shared__ float  sm_decay[8];
+    __shared__ float  sm_inv_decay[8];
 
     const float* qkv_layer = qkv_all + static_cast<size_t>(layer) * static_cast<size_t>(layer_qkv_stride);
     const float* ba_layer  = ba_all  + static_cast<size_t>(layer) * static_cast<size_t>(layer_ba_stride);
-    float* S_head          = S_all   + (static_cast<size_t>(layer) * 32u + static_cast<size_t>(h_v)) * (128u * 128u);
+    uint16_t* S_head       = S_all   + (static_cast<size_t>(layer) * 32u + static_cast<size_t>(h_v)) * (128u * 128u);
 
     const float neg_exp_a = -expf(__ldg(&A_log_all[layer * 32 + h_v]));
     const float dt_bias_v = __ldg(&dt_bias_all[layer * 32 + h_v]);
 
-    // 1x State Load into s0[32], s1[32] via coalesced 64-bit float2 loads!
+    // 1x State Load into s0[32], s1[32] via coalesced 32-bit __half2 loads (unscaled: S_true = alpha * S_reg)
     float s0[32], s1[32];
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
-        const float2 sv = *reinterpret_cast<const float2*>(S_head + static_cast<size_t>(dk_off + i) * 128u + d_v0);
+        const __half2 hv = *reinterpret_cast<const __half2*>(S_head + static_cast<size_t>(dk_off + i) * 128u + d_v0);
+        const float2 sv = __half22float2(hv);
         s0[i] = sv.x;
         s1[i] = sv.y;
     }
-    float alpha = 1.0f;
+    float alpha = ssm_alpha_all ? __ldg(&ssm_alpha_all[layer * 32 + h_v]) : 1.0f;
+    if (!(alpha > 0.0f) || !isfinite(alpha)) alpha = 1.0f;
+    float inv_alpha = 1.0f / alpha;
 
     for (int t0 = 0; t0 < T; t0 += 8) {
         const int n_chunk = min(8, T - t0);
@@ -303,7 +314,9 @@ k_deltanet_recurrence_f32(const float* __restrict__ qkv_all,
                     sm_beta[tw_local] = sigmoid_f32(b_val);
                     const float u = a_val + dt_bias_v;
                     const float sp = (u > 20.0f) ? u : log1pf(expf(u));
-                    sm_decay[tw_local] = expf(neg_exp_a * sp);
+                    const float dec_arg = neg_exp_a * sp;
+                    sm_decay[tw_local]     = expf(dec_arg);
+                    sm_inv_decay[tw_local] = expf(-dec_arg);
                 }
             }
         }
@@ -312,17 +325,20 @@ k_deltanet_recurrence_f32(const float* __restrict__ qkv_all,
         // Zero-barrier, zero-LDG inner loop: 8x LDS.128 for k (cached in kr[8]) + 8x LDS.128 for q across BOTH cols!
         const int v_idx = warp * 8 + col;
         for (int tt = 0; tt < n_chunk; ++tt) {
-            const float decay_t = sm_decay[tt];
-            const float beta_t  = sm_beta[tt];
-            const float2 vv     = sm_v[tt][v_idx];
-            const float v_val0  = vv.x;
-            const float v_val1  = vv.y;
+            const float decay_t     = sm_decay[tt];
+            const float inv_decay_t = sm_inv_decay[tt];
+            const float beta_t      = sm_beta[tt];
+            const float2 vv         = sm_v[tt][v_idx];
+            const float v_val0      = vv.x;
+            const float v_val1      = vv.y;
 
             alpha *= decay_t;
-            if (alpha < 1e-12f) {
+            inv_alpha *= inv_decay_t;
+            if (alpha < 1e-6f || !isfinite(inv_alpha)) {
 #pragma unroll
                 for (int i = 0; i < 32; ++i) { s0[i] *= alpha; s1[i] *= alpha; }
                 alpha = 1.0f;
+                inv_alpha = 1.0f;
             }
 
             float4 kr[8];
@@ -341,9 +357,8 @@ k_deltanet_recurrence_f32(const float* __restrict__ qkv_all,
             vp0 += __shfl_xor_sync(0xffffffffu, vp0, 8);
             vp1 += __shfl_xor_sync(0xffffffffu, vp1, 8);
 
-            const float inv_a = __frcp_rn(alpha);
-            const float ds0   = beta_t * (v_val0 - alpha * vp0) * inv_a;
-            const float ds1   = beta_t * (v_val1 - alpha * vp1) * inv_a;
+            const float ds0 = beta_t * (v_val0 - alpha * vp0) * inv_alpha;
+            const float ds1 = beta_t * (v_val1 - alpha * vp1) * inv_alpha;
 
             if constexpr (OUTPUT_O) {
                 float ov0 = 0.0f, ov1 = 0.0f;
@@ -382,12 +397,24 @@ k_deltanet_recurrence_f32(const float* __restrict__ qkv_all,
         __syncthreads();
     }
 
-    // 1x State Store via coalesced 64-bit float2 stores (apply remaining alpha)
+    // 1x State Store via coalesced 32-bit __half2 stores.
+    // Race-free deferred-alpha flush: decision depends ONLY on alpha (identical across tile_pair=0/1!).
     if constexpr (WRITE_STATE) {
+        float write_scale = 1.0f;
+        float alpha_out   = alpha;
+        if (alpha <= 0.5f) {
+            write_scale = alpha;
+            alpha_out   = 1.0f;
+        }
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
-            *reinterpret_cast<float2*>(S_head + static_cast<size_t>(dk_off + i) * 128u + d_v0) =
-                make_float2(s0[i] * alpha, s1[i] * alpha);
+            float x0 = fminf(fmaxf(s0[i] * write_scale, -65504.0f), 65504.0f);
+            float x1 = fminf(fmaxf(s1[i] * write_scale, -65504.0f), 65504.0f);
+            *reinterpret_cast<__half2*>(S_head + static_cast<size_t>(dk_off + i) * 128u + d_v0) =
+                __float22half2_rn(make_float2(x0, x1));
+        }
+        if (ssm_alpha_all && tile_pair == 0 && threadIdx.x == 0) {
+            ssm_alpha_all[layer * 32 + h_v] = alpha_out;
         }
     }
     (void)d_v1;
@@ -400,7 +427,8 @@ k_deltanet_rmsnorm_gated_silu_f32(const float* __restrict__ o_raw,
                                   const float* __restrict__ z,
                                   const float* __restrict__ norm_w,
                                   float* __restrict__ out,
-                                  float eps) {
+                                  float eps,
+                                  int norm_head_stride) {
     const int h_v  = blockIdx.x;
     const int t    = blockIdx.y;
     const int d    = threadIdx.x;
@@ -417,7 +445,7 @@ k_deltanet_rmsnorm_gated_silu_f32(const float* __restrict__ o_raw,
 
     const float tot_ss = sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3];
     const float inv = rsqrtf(tot_ss * (1.0f / 128.0f) + eps);
-    const float w   = __ldg(&norm_w[d]);
+    const float w   = __ldg(&norm_w[h_v * norm_head_stride + d]);
     const float zv  = __ldg(&z[idx]);
     out[idx] = x * inv * w * silu_f32(zv);
 }
@@ -428,7 +456,8 @@ k_deltanet_recurrence_generic_f32(const float* __restrict__ qkv,
                                   const float* __restrict__ ba,
                                   const float* __restrict__ A_log,
                                   const float* __restrict__ dt_bias,
-                                  float* __restrict__ S_layer,
+                                  uint16_t* __restrict__ S_layer,
+                                  float* __restrict__ ssm_alpha,
                                   float* __restrict__ o_raw,
                                   int T, int H_k, int H_v, int D_k, int D_v,
                                   float eps_l2) {
@@ -445,7 +474,11 @@ k_deltanet_recurrence_generic_f32(const float* __restrict__ qkv,
     const float q_scale = rsqrtf(static_cast<float>(D_k));
     const float neg_exp_a = -expf(__ldg(&A_log[h_v]));
     const float dt_bias_v = __ldg(&dt_bias[h_v]);
-    float* S_head = S_layer + static_cast<size_t>(h_v) * static_cast<size_t>(D_k) * static_cast<size_t>(D_v);
+    uint16_t* S_head = S_layer + static_cast<size_t>(h_v) * static_cast<size_t>(D_k) * static_cast<size_t>(D_v);
+
+    float alpha = ssm_alpha ? __ldg(&ssm_alpha[h_v]) : 1.0f;
+    if (!(alpha > 0.0f) || !isfinite(alpha)) alpha = 1.0f;
+    float inv_alpha = 1.0f / alpha;
 
     for (int t = 0; t < T; ++t) {
         const float* qkv_t = qkv + static_cast<size_t>(t) * static_cast<size_t>(d_conv);
@@ -474,25 +507,48 @@ k_deltanet_recurrence_generic_f32(const float* __restrict__ qkv,
         const float beta  = sigmoid_f32(ba_t[h_v]);
         const float u     = ba_t[H_v + h_v] + dt_bias_v;
         const float sp    = (u > 20.0f) ? u : log1pf(expf(u));
-        const float decay = expf(neg_exp_a * sp);
+        const float dec_arg = neg_exp_a * sp;
+        const float decay = expf(dec_arg);
+        const float inv_decay = expf(-dec_arg);
+
+        float next_alpha = alpha * decay;
+        float next_inv_alpha = inv_alpha * inv_decay;
+        const bool flush = (next_alpha < 1e-6f || !isfinite(next_inv_alpha));
 
         for (int dv = lane; dv < D_v; dv += 32) {
             float kv_mem = 0.0f;
             for (int dk = 0; dk < D_k; ++dk) {
-                float s = S_head[dk * D_v + dv] * decay;
-                S_head[dk * D_v + dv] = s;
+                float s = __half2float(__ushort_as_half(S_head[dk * D_v + dv])) * (flush ? next_alpha : 1.0f);
+                if (flush) S_head[dk * D_v + dv] = __half_as_ushort(__float2half_rn(s));
                 kv_mem = fmaf(s, sm_k[dk], kv_mem);
             }
-            const float delta = (v_src[dv] - kv_mem) * beta;
+            const float eff_a = flush ? 1.0f : next_alpha;
+            const float eff_ia = flush ? 1.0f : next_inv_alpha;
+            const float delta = (v_src[dv] - eff_a * kv_mem) * beta * eff_ia;
             float ov = 0.0f;
             for (int dk = 0; dk < D_k; ++dk) {
-                float s = fmaf(sm_k[dk], delta, S_head[dk * D_v + dv]);
-                S_head[dk * D_v + dv] = s;
+                float s = __half2float(__ushort_as_half(S_head[dk * D_v + dv]));
+                s = fmaf(sm_k[dk], delta, s);
+                S_head[dk * D_v + dv] = __half_as_ushort(__float2half_rn(fminf(fmaxf(s, -65504.0f), 65504.0f)));
                 ov = fmaf(s, sm_q[dk], ov);
             }
-            o_raw[static_cast<size_t>(t) * static_cast<size_t>(val_dim) + h_v * D_v + dv] = ov;
+            o_raw[static_cast<size_t>(t) * static_cast<size_t>(val_dim) + h_v * D_v + dv] = ov * eff_a;
         }
+        alpha = flush ? 1.0f : next_alpha;
+        inv_alpha = flush ? 1.0f : next_inv_alpha;
         __syncwarp();
+    }
+    if (alpha <= 0.5f) {
+        for (int dv = lane; dv < D_v; dv += 32) {
+            for (int dk = 0; dk < D_k; ++dk) {
+                float s = __half2float(__ushort_as_half(S_head[dk * D_v + dv])) * alpha;
+                S_head[dk * D_v + dv] = __half_as_ushort(__float2half_rn(fminf(fmaxf(s, -65504.0f), 65504.0f)));
+            }
+        }
+        alpha = 1.0f;
+    }
+    if (ssm_alpha && lane == 0) {
+        ssm_alpha[h_v] = alpha;
     }
 }
 
@@ -501,7 +557,8 @@ k_deltanet_rmsnorm_gated_silu_generic_f32(const float* __restrict__ o_raw,
                                           const float* __restrict__ z,
                                           const float* __restrict__ norm_w,
                                           float* __restrict__ out,
-                                          int H_v, int D_v, float eps) {
+                                          int H_v, int D_v, float eps,
+                                          int norm_head_stride) {
     const int h_v  = blockIdx.x;
     const int t    = blockIdx.y;
     const int lane = threadIdx.x;
@@ -514,8 +571,9 @@ k_deltanet_rmsnorm_gated_silu_generic_f32(const float* __restrict__ o_raw,
     }
     ss = warp_sum_32(ss);
     const float inv = rsqrtf(ss / static_cast<float>(D_v) + eps);
+    const float* nw = norm_w + static_cast<size_t>(h_v) * static_cast<size_t>(norm_head_stride);
     for (int d = lane; d < D_v; d += 32) {
-        out[base + d] = o_raw[base + d] * inv * __ldg(&norm_w[d]) * silu_f32(__ldg(&z[base + d]));
+        out[base + d] = o_raw[base + d] * inv * __ldg(&nw[d]) * silu_f32(__ldg(&z[base + d]));
     }
 }
 
@@ -612,14 +670,14 @@ k_qknorm_partial_rope_kv_v3(float* __restrict__ q,
         const float inv = rsqrtf(ss * (1.0f / 256.0f) + eps);
         const float4 wa = __ldg(reinterpret_cast<const float4*>(norm_w + d0 + 0));
         const float4 wb = __ldg(reinterpret_cast<const float4*>(norm_w + d0 + 4));
-        x[0] *= inv * (1.0f + wa.x);
-        x[1] *= inv * (1.0f + wa.y);
-        x[2] *= inv * (1.0f + wa.z);
-        x[3] *= inv * (1.0f + wa.w);
-        x[4] *= inv * (1.0f + wb.x);
-        x[5] *= inv * (1.0f + wb.y);
-        x[6] *= inv * (1.0f + wb.z);
-        x[7] *= inv * (1.0f + wb.w);
+        const float vn0 = x[0] * inv; x[0] = fmaf(vn0, wa.x, vn0);
+        const float vn1 = x[1] * inv; x[1] = fmaf(vn1, wa.y, vn1);
+        const float vn2 = x[2] * inv; x[2] = fmaf(vn2, wa.z, vn2);
+        const float vn3 = x[3] * inv; x[3] = fmaf(vn3, wa.w, vn3);
+        const float vn4 = x[4] * inv; x[4] = fmaf(vn4, wb.x, vn4);
+        const float vn5 = x[5] * inv; x[5] = fmaf(vn5, wb.y, vn5);
+        const float vn6 = x[6] * inv; x[6] = fmaf(vn6, wb.z, vn6);
+        const float vn7 = x[7] * inv; x[7] = fmaf(vn7, wb.w, vn7);
     }
 
     // Split-Half Partial RoPE on dims [0..63]: pair (j, j+32) == (lane, lane ^ 4)
@@ -819,10 +877,9 @@ __device__ __forceinline__ void store_gated_out_d256(float* __restrict__ out,
     *reinterpret_cast<float4*>(dst + 4) = make_float4(r[4], r[5], r[6], r[7]);
 }
 
-// Branchless 3-instruction FP16->FP32 for non-negative KV scales (normal or zero; <6e-5 flushes to 0)
+// Exact IEEE-754 FP16->FP32 conversion (preserves subnormals, 0 B spill)
 __device__ __forceinline__ float fast_fp16_scale_to_f32(uint16_t h) {
-    const uint32_t u = static_cast<uint32_t>(h);
-    return (u < 0x0400u) ? 0.0f : __uint_as_float((u + 0x1C000u) << 13);
+    return __half2float(__ushort_as_half(h));
 }
 
 __device__ __forceinline__ void unpack_i4x8_raw(uint32_t w, float4& o0, float4& o1) {
@@ -1678,11 +1735,22 @@ cudaError_t conv1d_k4_commit_f32(const float* conv_ring,
     return cudaGetLastError();
 }
 
+cudaError_t deltanet_alpha_init_f32(float* ssm_alpha,
+                                    int num_heads_total,
+                                    cudaStream_t st) {
+    if (!ssm_alpha || num_heads_total <= 0) return cudaErrorInvalidValue;
+    const int threads = 128;
+    const int blocks = (num_heads_total + threads - 1) / threads;
+    k_deltanet_alpha_init_f32<<<blocks, threads, 0, st>>>(ssm_alpha, num_heads_total);
+    return cudaGetLastError();
+}
+
 cudaError_t deltanet_recurrence_f32(const float* qkv,
                                     const float* ba,
                                     const float* A_log,
                                     const float* dt_bias,
-                                    float* S_layer,
+                                    uint16_t* S_layer,
+                                    float* ssm_alpha,
                                     float* o_raw,
                                     int T,
                                     bool write_state,
@@ -1699,10 +1767,10 @@ cudaError_t deltanet_recurrence_f32(const float* qkv,
         const dim3 grid(2, 32, 1);
         if (write_state) {
             k_deltanet_recurrence_f32<true, true><<<grid, 128, 0, st>>>(
-                qkv, ba, A_log, dt_bias, S_layer, o_raw, T, 0, 0, eps_l2);
+                qkv, ba, A_log, dt_bias, S_layer, ssm_alpha, o_raw, T, 0, 0, eps_l2);
         } else {
             k_deltanet_recurrence_f32<false, true><<<grid, 128, 0, st>>>(
-                qkv, ba, A_log, dt_bias, S_layer, o_raw, T, 0, 0, eps_l2);
+                qkv, ba, A_log, dt_bias, S_layer, ssm_alpha, o_raw, T, 0, 0, eps_l2);
         }
         return cudaGetLastError();
     }
@@ -1710,7 +1778,7 @@ cudaError_t deltanet_recurrence_f32(const float* qkv,
         return cudaErrorInvalidValue;
     }
     k_deltanet_recurrence_generic_f32<<<H_v, 32, 0, st>>>(
-        qkv, ba, A_log, dt_bias, S_layer, o_raw, T, H_k, H_v, D_k, D_v, eps_l2);
+        qkv, ba, A_log, dt_bias, S_layer, ssm_alpha, o_raw, T, H_k, H_v, D_k, D_v, eps_l2);
     return cudaGetLastError();
 }
 
@@ -1718,7 +1786,8 @@ cudaError_t deltanet_commit_verify_f32(const float* replay_qkv,
                                        const float* replay_ba,
                                        const float* A_log_all,
                                        const float* dt_bias_all,
-                                       float* S_all,
+                                       uint16_t* S_all,
+                                       float* ssm_alpha_all,
                                        int num_ssm_layers,
                                        int max_B,
                                        int n_commit,
@@ -1730,7 +1799,7 @@ cudaError_t deltanet_commit_verify_f32(const float* replay_qkv,
     }
     const dim3 grid(2, 32, num_ssm_layers);
     k_deltanet_recurrence_f32<true, false><<<grid, 128, 0, st>>>(
-        replay_qkv, replay_ba, A_log_all, dt_bias_all, S_all, nullptr,
+        replay_qkv, replay_ba, A_log_all, dt_bias_all, S_all, ssm_alpha_all, nullptr,
         n_commit, max_B * 8192, max_B * 64, eps_l2);
     return cudaGetLastError();
 }
@@ -1743,17 +1812,19 @@ cudaError_t deltanet_rmsnorm_gated_silu_f32(const float* o_raw,
                                             float eps,
                                             cudaStream_t st,
                                             int H_v,
-                                            int D_v) {
+                                            int D_v,
+                                            bool per_head_norm) {
     if (!o_raw || !z || !norm_w || !out || T <= 0 || H_v <= 0 || D_v <= 0) {
         return cudaErrorInvalidValue;
     }
+    const int norm_stride = per_head_norm ? D_v : 0;
     if (H_v == 32 && D_v == 128) {
         const dim3 grid(32, T);
-        k_deltanet_rmsnorm_gated_silu_f32<<<grid, 128, 0, st>>>(o_raw, z, norm_w, out, eps);
+        k_deltanet_rmsnorm_gated_silu_f32<<<grid, 128, 0, st>>>(o_raw, z, norm_w, out, eps, norm_stride);
     } else {
         const dim3 grid(H_v, T);
         k_deltanet_rmsnorm_gated_silu_generic_f32<<<grid, 32, 0, st>>>(
-            o_raw, z, norm_w, out, H_v, D_v, eps);
+            o_raw, z, norm_w, out, H_v, D_v, eps, norm_stride);
     }
     return cudaGetLastError();
 }

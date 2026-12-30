@@ -68,3 +68,8 @@
   - `.mxw v3` Mixed-Precision (`IQ3_300`, `NF3_K32`, `Q4_K32`, `Q5_K32`, `Q5_S32_F16`, `TIERED_VOCAB`), Gated DeltaNet + Full Attention, `HYBRID`-KV (`8k`) + `50,25 MiB` FP32-DeltaNet/Conv-State (`1.718,51 MiB` Datei, `1.869,99 MiB` Single-Arena @ `8k`, `0 B` Spill, `0 B` Laufzeit-Allokation)
   - Verifiziert auf Quadro K620: `eval_ppl = 7,8311`, `pp512 = 64,30 tok/s`, `tg128 = 8,00 tok/s`, `decode @ 8k = 7,68 tok/s`, SpecDec Burst `9,56 tok/s` (`24/24` Seed-Identity), Host-RAM-Session-Switch `43,5 ms` (`395×`)
   - CLI (`mxw_chat --stdio-json` + Host-RAM Prefix-LRU-Cache) und Web-Stack (`web/`, `scripts/run_web.sh`, `tests/test_web_qwen35.py`) auf `Qwen3.5-4B` (`8k`, `hybrid`) umgestellt; `maxwell-web.service`-Cutover vorbereitet
+
+## v4.1 Lauf 4 (`feat/v4.1`)
+- `src/cuda/kernels_qwen35.cu`: Verwaiste Helfer `load_k_slot_d256_hybrid` / `load_v_slot_d256_hybrid` entfernt (0 Warnings).
+- `tools/export_mxw_v41.py`: Chained Calibration + algebraisches Balancing + SwiGLU-Permutation + 4-Spalten Block-Cholesky-GPTQ implementiert (`<= 1.720,00 MiB`).
+- `web/worker.py`, `web/static/index.html`, `web/static/app.js`: Auto-Auswahl `qwen35-4b-v41.mxw` (Fallback `v3.mxw`) & Default `MXW_MAX_SEQ=12288` (`12k`).

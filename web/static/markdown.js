@@ -17,55 +17,87 @@
     return /^https?:\/\/[^\s<>"'`]+$/i.test(trimmed);
   }
 
+  function decodeEscapedUrl(url) {
+    return String(url || "")
+      .replace(/&amp;/g, "&")
+      .replace(/&#39;/g, "'");
+  }
+
+  function trimBalancedUrl(rawUrl) {
+    var cleanUrl = rawUrl;
+    var trailing = "";
+    while (cleanUrl.length > 0) {
+      var last = cleanUrl.slice(-1);
+      if (/[.,;:!?]/.test(last)) {
+        trailing = last + trailing;
+        cleanUrl = cleanUrl.slice(0, -1);
+      } else if (last === ")") {
+        var opens = (cleanUrl.match(/\(/g) || []).length;
+        var closes = (cleanUrl.match(/\)/g) || []).length;
+        if (closes > opens) {
+          trailing = last + trailing;
+          cleanUrl = cleanUrl.slice(0, -1);
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    return { url: cleanUrl, trailing: trailing };
+  }
+
   function renderInline(escapedText) {
     // Protect inline code spans first.
     var codeSpans = [];
+    var links = [];
     var s = escapedText.replace(/`([^`\n]+)`/g, function (_m, code) {
       var idx = codeSpans.length;
       codeSpans.push('<code class="md-inline-code">' + code + "</code>");
       return "\u0000IC" + idx + "\u0000";
     });
 
-    // Safe Markdown links: [label](url)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_m, label, url) {
-      // Unescape &amp; in URL for validation, then re-escape attribute safely.
-      var decodedUrl = url.replace(/&amp;/g, "&");
-      if (!isSafeHttpUrl(decodedUrl)) {
-        return label + " (" + url + ")";
-      }
-      var safeHref = escapeHtml(decodedUrl);
-      return (
-        '<a href="' +
-        safeHref +
-        '" target="_blank" rel="noopener noreferrer">' +
-        label +
-        "</a>"
-      );
-    });
-
-    // Auto-link bare http(s) URLs not already inside an anchor tag.
+    // Safe Markdown links: [label](url) with balanced parentheses support (e.g. Wikipedia URLs)
+    // Immediately protect rendered <a> tags with \u0000LK<idx>\u0000 before autolinking & emphasis.
     s = s.replace(
-      /(^|[\s(>])(https?:\/\/[^\s<)"']+)/g,
-      function (match, prefix, rawUrl) {
-        // Trim trailing punctuation from bare URLs.
-        var cleanUrl = rawUrl;
-        var trailing = "";
-        while (/[.,;:!?]$/.test(cleanUrl)) {
-          trailing = cleanUrl.slice(-1) + trailing;
-          cleanUrl = cleanUrl.slice(0, -1);
+      /\[([^\]]+)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g,
+      function (_m, label, url) {
+        var decodedUrl = decodeEscapedUrl(url);
+        if (!isSafeHttpUrl(decodedUrl)) {
+          return label + " (" + url + ")";
         }
-        var decodedUrl = cleanUrl.replace(/&amp;/g, "&");
+        var safeHref = escapeHtml(decodedUrl);
+        var idx = links.length;
+        links.push(
+          '<a href="' +
+            safeHref +
+            '" target="_blank" rel="noopener noreferrer">' +
+            label +
+            "</a>"
+        );
+        return "\u0000LK" + idx + "\u0000";
+      }
+    );
+
+    // Auto-link bare http(s) URLs not already inside an anchor tag (with balanced parens).
+    s = s.replace(
+      /(^|[\s(>])(https?:\/\/[^\s<>"']+)/g,
+      function (match, prefix, rawUrl) {
+        var trimmed = trimBalancedUrl(rawUrl);
+        var cleanUrl = trimmed.url;
+        var trailing = trimmed.trailing;
+        var decodedUrl = decodeEscapedUrl(cleanUrl);
         if (!isSafeHttpUrl(decodedUrl)) return match;
         var safeHref = escapeHtml(decodedUrl);
-        return (
-          prefix +
+        var idx = links.length;
+        links.push(
           '<a href="' +
-          safeHref +
-          '" target="_blank" rel="noopener noreferrer">' +
-          cleanUrl +
-          "</a>" +
-          trailing
+            safeHref +
+            '" target="_blank" rel="noopener noreferrer">' +
+            cleanUrl +
+            "</a>"
         );
+        return prefix + "\u0000LK" + idx + "\u0000" + trailing;
       }
     );
 
@@ -80,7 +112,10 @@
     s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
     s = s.replace(/(^|[^_\w])_([^_\n]+)_(?![_\w])/g, "$1<em>$2</em>");
 
-    // Restore inline code spans.
+    // Restore protected links and inline code spans.
+    s = s.replace(/\u0000LK(\d+)\u0000/g, function (_m, idx) {
+      return links[Number(idx)] || "";
+    });
     s = s.replace(/\u0000IC(\d+)\u0000/g, function (_m, idx) {
       return codeSpans[Number(idx)] || "";
     });
@@ -123,7 +158,9 @@
   }
 
   function render(markdownText) {
-    var raw = String(markdownText == null ? "" : markdownText).replace(/\r\n?/g, "\n");
+    var raw = String(markdownText == null ? "" : markdownText)
+      .replace(/\u0000/g, "")
+      .replace(/\r\n?/g, "\n");
     if (!raw.trim()) return "";
 
     // Step 1: Extract fenced code blocks first so their contents are never parsed as Markdown.

@@ -20,6 +20,9 @@ public:
     // The single cudaMalloc of the whole engine.
     cudaError_t init(size_t bytes) {
         release();
+        if (bytes == 0 || bytes > SIZE_MAX - (kAlign - 1)) {
+            return cudaErrorInvalidValue;
+        }
         cap_ = align_up(bytes);
         cudaError_t e = cudaMalloc(&base_, cap_);
         if (e != cudaSuccess) { base_ = nullptr; cap_ = 0; }
@@ -31,23 +34,30 @@ public:
         base_ = nullptr; cap_ = off_ = 0;
     }
 
-    // Bump allocation; returns nullptr on overflow (caller reports an error).
+    // Bump allocation; returns nullptr on overflow or invalid align (caller reports an error).
     void* alloc(size_t bytes, size_t align = kAlign) {
+        if (!base_ || align == 0 || (align & (align - 1)) != 0) return nullptr;
         if (align < kAlign) align = kAlign;
+        if (off_ > SIZE_MAX - (align - 1)) return nullptr;
         const size_t start = (off_ + align - 1) & ~(align - 1);
-        const size_t end = start + bytes;
-        if (!base_ || end > cap_) return nullptr;
-        off_ = end;
+        if (start > cap_ || bytes > cap_ - start) return nullptr;
+        off_ = start + bytes;
         return static_cast<char*>(base_) + start;
     }
     template <typename T>
-    T* alloc_n(size_t n) { return static_cast<T*>(alloc(n * sizeof(T))); }
+    T* alloc_n(size_t n) {
+        if (sizeof(T) > 0 && n > SIZE_MAX / sizeof(T)) return nullptr;
+        return static_cast<T*>(alloc(n * sizeof(T)));
+    }
 
     size_t used() const { return off_; }
     size_t capacity() const { return cap_; }
     void*  base() const { return base_; }
 
-    static size_t align_up(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
+    static size_t align_up(size_t n) {
+        if (n > SIZE_MAX - (kAlign - 1)) return SIZE_MAX;
+        return (n + kAlign - 1) & ~(kAlign - 1);
+    }
 
 private:
     void*  base_ = nullptr;
@@ -73,7 +83,7 @@ public:
         return e;
     }
     void release() { if (ptr_) { cudaFreeHost(ptr_); ptr_ = nullptr; } }
-    char* half(int i) const { return static_cast<char*>(ptr_) + (i ? kHalf : 0); }
+    char* half(int i) const { return ptr_ ? (static_cast<char*>(ptr_) + (i ? kHalf : 0)) : nullptr; }
     bool  valid() const { return ptr_ != nullptr; }
 
 private:

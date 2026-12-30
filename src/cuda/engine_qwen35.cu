@@ -43,6 +43,7 @@ struct Qwen35LayerW {
     const float* ssm_a_log     = nullptr;
     const float* ssm_dt_bias   = nullptr;
     const float* ssm_norm      = nullptr;
+    bool         ssm_norm_per_head = false;
 
     // Gated Full-Attention weights
     V3WeightView q_proj{};
@@ -57,6 +58,8 @@ struct Qwen35LayerW {
     V3WeightView gate_proj{};
     V3WeightView up_proj{};
     V3WeightView down_proj{};
+    V3WeightView down_proj_hi{};
+    int          down_hi_k = 0;
 };
 
 void set_err(std::string* err, const std::string& msg) {
@@ -255,17 +258,20 @@ public:
             kv_bytes += au(total_kv_slots * static_cast<size_t>(D_) * sizeof(float)); // vc
         }
 
-        // Contiguous active recurrent state region (DeltaNet S + Conv1d state)
+        // Contiguous active recurrent state region (FP16 DeltaNet S + FP32 alpha_head + Conv1d state)
         const size_t ssm_state_elems = static_cast<size_t>(num_ssm_) *
                                        static_cast<size_t>(lin_nv_) *
                                        static_cast<size_t>(lin_dk_) *
                                        static_cast<size_t>(lin_dv_);
+        const size_t ssm_alpha_elems = static_cast<size_t>(num_ssm_) *
+                                       static_cast<size_t>(lin_nv_);
         const size_t ssm_conv_elems  = static_cast<size_t>(num_ssm_) *
                                        static_cast<size_t>(lin_hist_) *
                                        static_cast<size_t>(lin_conv_dim_);
-        ssm_state_bytes_    = au(ssm_state_elems * sizeof(float));
+        ssm_state_bytes_    = au(ssm_state_elems * sizeof(uint16_t));
+        ssm_alpha_bytes_    = au(ssm_alpha_elems * sizeof(float));
         ssm_conv_bytes_     = au(ssm_conv_elems * sizeof(float));
-        state_region_bytes_ = ssm_state_bytes_ + ssm_conv_bytes_;
+        state_region_bytes_ = ssm_state_bytes_ + ssm_alpha_bytes_ + ssm_conv_bytes_;
 
         // Activation scratchpads
         const size_t q_dim  = static_cast<size_t>(nH_) * static_cast<size_t>(D_);
@@ -425,7 +431,12 @@ public:
             v.p0    = base;
             v.p1    = (d.scales_offset > 0) ? (base + d.scales_offset) : nullptr;
             v.p2    = (d.reserved > 0) ? (base + d.reserved) : nullptr;
-            v.tier_h_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB) ? static_cast<int>(d.num_blocks) : 0;
+            v.tier_h_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB || d.dtype == MXW_DTYPE_TIERED_VOCAB_V4)
+                                ? static_cast<int>(d.num_blocks)
+                                : 0;
+            v.tier_m_rows = (d.dtype == MXW_DTYPE_TIERED_VOCAB_V4)
+                                ? static_cast<int>(hdr_.vocab_tier_m_rows)
+                                : 0;
             return v;
         };
         auto as_f32 = [&](const MxwTensorDesc& d) -> const float* {
@@ -436,14 +447,18 @@ public:
         lm_head_    = V3WeightView{};
         final_norm_ = nullptr;
         bool has_embed = false, has_lm_head = false;
+        const MxwTensorDesc* embed_desc = nullptr;
+        const MxwTensorDesc* lm_desc    = nullptr;
 
         for (const auto& d : td) {
             if (d.layer_idx == -1) {
                 if (d.role == MXW_TENSOR_EMBED_TOKENS) {
                     embed_ = make_view(d);
+                    embed_desc = &d;
                     has_embed = true;
                 } else if (d.role == MXW_TENSOR_LM_HEAD) {
                     lm_head_ = make_view(d);
+                    lm_desc = &d;
                     has_lm_head = true;
                 } else if (d.role == MXW_TENSOR_FINAL_NORM) {
                     final_norm_ = as_f32(d);
@@ -468,6 +483,7 @@ public:
                 case MXW_TENSOR_GATE_PROJ:      w.gate_proj      = make_view(d); break;
                 case MXW_TENSOR_UP_PROJ:        w.up_proj        = make_view(d); break;
                 case MXW_TENSOR_DOWN_PROJ:      w.down_proj      = make_view(d); break;
+                case MXW_TENSOR_DOWN_PROJ_HI:   w.down_proj_hi   = make_view(d); w.down_hi_k = static_cast<int>(d.cols); break;
                 case MXW_TENSOR_SSM_IN_QKV:     w.ssm_in_qkv     = make_view(d); break;
                 case MXW_TENSOR_SSM_IN_Z:       w.ssm_in_z       = make_view(d); break;
                 case MXW_TENSOR_SSM_IN_BA:      w.ssm_in_ba      = make_view(d); break;
@@ -475,18 +491,116 @@ public:
                 case MXW_TENSOR_SSM_CONV_BIAS:  w.ssm_conv_bias  = as_f32(d); break;
                 case MXW_TENSOR_SSM_A_LOG:      w.ssm_a_log      = as_f32(d); break;
                 case MXW_TENSOR_SSM_DT_BIAS:    w.ssm_dt_bias    = as_f32(d); break;
-                case MXW_TENSOR_SSM_NORM:       w.ssm_norm       = as_f32(d); break;
+                case MXW_TENSOR_SSM_NORM:       w.ssm_norm       = as_f32(d); w.ssm_norm_per_head = (static_cast<int>(d.cols) == lin_val_dim_); break;
                 case MXW_TENSOR_SSM_OUT_PROJ:   w.ssm_out_proj   = make_view(d); break;
                 default: break;
             }
         }
         if ((hdr_.flags & MXW_FLAG_TIE_WORD_EMBEDDINGS) != 0) {
             lm_head_ = embed_;
+            lm_desc = embed_desc;
             has_lm_head = has_embed;
         }
         if (!has_embed || !has_lm_head || !final_norm_) {
             set_err(err, "missing global tensor(s) in Qwen3.5 .mxw file");
             return false;
+        }
+
+        // Determine valid_vocab_ (mask trailing zero-padding rows such as 248070..248319 in Qwen3.5-4B)
+        valid_vocab_ = V_;
+        if (cfg.active_vocab_size > 0 && cfg.active_vocab_size <= static_cast<uint32_t>(V_)) {
+            valid_vocab_ = static_cast<int>(cfg.active_vocab_size);
+        } else if (hdr_.active_vocab_size > 0 && hdr_.active_vocab_size <= static_cast<uint32_t>(V_)) {
+            valid_vocab_ = static_cast<int>(hdr_.active_vocab_size);
+        } else if (lm_desc && lm_desc->dtype == MXW_DTYPE_TIERED_VOCAB) {
+            const int min_valid = static_cast<int>(std::max(hdr_.think_end_token_id, hdr_.im_end_token_id)) + 1;
+            const MxwTieredVocabLayout L = mxw_tiered_vocab_layout(
+                static_cast<uint64_t>(V_), static_cast<uint64_t>(H_), static_cast<uint64_t>(lm_desc->num_blocks));
+            const uint64_t sb_per_row = static_cast<uint64_t>(H_) / MXW_SUPERBLOCK_SIZE;
+            std::vector<uint32_t> row_map(static_cast<size_t>(V_));
+            if (fseeko(f, static_cast<off_t>(lm_desc->data_offset + L.row_map_off), SEEK_SET) == 0 &&
+                std::fread(row_map.data(), sizeof(uint32_t), row_map.size(), f) == row_map.size()) {
+                auto read_row_ksc = [&](int row_idx, std::vector<uint32_t>& dst) -> bool {
+                    const uint32_t rm = row_map[static_cast<size_t>(row_idx)];
+                    const bool is_l = (rm & 0x80000000u) != 0u;
+                    const uint64_t pr = static_cast<uint64_t>(rm & 0x7FFFFFFFu);
+                    const uint64_t base_off = lm_desc->data_offset +
+                                              (is_l ? L.tier_l_kscale_off : L.tier_h_kscale_off) +
+                                              pr * sb_per_row * sizeof(uint32_t);
+                    return fseeko(f, static_cast<off_t>(base_off), SEEK_SET) == 0 &&
+                           std::fread(dst.data(), sizeof(uint32_t), dst.size(), f) == dst.size();
+                };
+                std::vector<uint32_t> last_ksc(static_cast<size_t>(sb_per_row));
+                std::vector<uint32_t> ksc(static_cast<size_t>(sb_per_row));
+                if (V_ > min_valid && read_row_ksc(V_ - 1, last_ksc)) {
+                    bool last_all_zero = true;
+                    for (uint32_t ks : last_ksc) {
+                        if ((ks & 0x7FFFu) != 0u) { last_all_zero = false; break; }
+                    }
+                    int v_end = V_ - 1;
+                    while (v_end > min_valid && read_row_ksc(v_end - 1, ksc)) {
+                        if (last_all_zero) {
+                            bool all_zero = true;
+                            for (uint32_t ks : ksc) {
+                                if ((ks & 0x7FFFu) != 0u) { all_zero = false; break; }
+                            }
+                            if (!all_zero) break;
+                        } else {
+                            if (ksc != last_ksc) break;
+                        }
+                        --v_end;
+                    }
+                    // Strip trailing zero rows, or Qwen3.5 Tier-L alignment padding tail after think_end/im_end.
+                    if (last_all_zero) {
+                        valid_vocab_ = v_end;
+                    } else if (hdr_.arch_id == MXW_ARCH_QWEN3_5 && min_valid > 0 &&
+                               min_valid < V_ && (V_ - min_valid) <= 512 &&
+                               (row_map[static_cast<size_t>(min_valid - 1)] & 0x80000000u) == 0u) {
+                        bool tail_all_tier_l = true;
+                        for (int r = min_valid; r < V_; ++r) {
+                            if ((row_map[static_cast<size_t>(r)] & 0x80000000u) == 0u) {
+                                tail_all_tier_l = false;
+                                break;
+                            }
+                        }
+                        if (tail_all_tier_l) valid_vocab_ = min_valid;
+                    }
+                }
+            }
+        } else if (lm_desc && lm_desc->dtype == MXW_DTYPE_TIERED_VOCAB_V4) {
+            const int min_valid = static_cast<int>(std::max(hdr_.think_end_token_id, hdr_.im_end_token_id)) + 1;
+            const MxwTieredVocabV4Layout L = mxw_tiered_vocab_v4_layout(
+                static_cast<uint64_t>(V_), static_cast<uint64_t>(H_),
+                static_cast<uint64_t>(lm_desc->num_blocks), static_cast<uint64_t>(hdr_.vocab_tier_m_rows));
+            const uint64_t sb_per_row = static_cast<uint64_t>(H_) / MXW_SUPERBLOCK_SIZE;
+            std::vector<uint32_t> row_map(static_cast<size_t>(V_));
+            if (fseeko(f, static_cast<off_t>(lm_desc->data_offset + L.row_map_off), SEEK_SET) == 0 &&
+                std::fread(row_map.data(), sizeof(uint32_t), row_map.size(), f) == row_map.size()) {
+                std::vector<uint32_t> ksc(static_cast<size_t>(sb_per_row));
+                auto row_is_zero = [&](int row_idx) -> bool {
+                    const uint32_t rm = row_map[static_cast<size_t>(row_idx)];
+                    const uint32_t tier = rm >> 30;
+                    const uint64_t pr = static_cast<uint64_t>(rm & 0x3FFFFFFFu);
+                    const uint64_t plane_off = (tier == 0u) ? L.tier_h_kscale_off
+                                             : (tier == 1u) ? L.tier_m_kscale_off
+                                                            : L.tier_l_uf_kscale_off;
+                    const uint64_t base_off = lm_desc->data_offset + plane_off + pr * sb_per_row * sizeof(uint32_t);
+                    if (fseeko(f, static_cast<off_t>(base_off), SEEK_SET) != 0 ||
+                        std::fread(ksc.data(), sizeof(uint32_t), ksc.size(), f) != ksc.size()) {
+                        return false;
+                    }
+                    const uint32_t mask = (tier == 2u) ? 0x0FFFu : 0x7FFFu;
+                    for (uint32_t ks : ksc) {
+                        if ((ks & mask) != 0u) return false;
+                    }
+                    return true;
+                };
+                if (V_ > min_valid && row_is_zero(V_ - 1)) {
+                    int v_end = V_ - 1;
+                    while (v_end > min_valid && row_is_zero(v_end - 1)) --v_end;
+                    valid_vocab_ = v_end;
+                }
+            }
         }
         for (int l = 0; l < L_; ++l) {
             const auto& w = layers_[l];
@@ -532,12 +646,14 @@ public:
         // ---- Sub-allocate contiguous active recurrent state region ----
         d_state_region_   = nullptr;
         d_ssm_state_      = nullptr;
+        d_ssm_alpha_      = nullptr;
         d_ssm_conv_state_ = nullptr;
         if (state_region_bytes_ > 0) {
             d_state_region_ = static_cast<char*>(arena_.alloc(state_region_bytes_));
             if (!d_state_region_) { set_err(err, "arena overflow (SSM state)"); return false; }
-            d_ssm_state_      = reinterpret_cast<float*>(d_state_region_);
-            d_ssm_conv_state_ = reinterpret_cast<float*>(d_state_region_ + ssm_state_bytes_);
+            d_ssm_state_      = reinterpret_cast<uint16_t*>(d_state_region_);
+            d_ssm_alpha_      = reinterpret_cast<float*>(d_state_region_ + ssm_state_bytes_);
+            d_ssm_conv_state_ = reinterpret_cast<float*>(d_state_region_ + ssm_state_bytes_ + ssm_alpha_bytes_);
         }
 
         // ---- Sub-allocate activation scratchpads ----
@@ -721,6 +837,9 @@ public:
         if (!loaded_) return;
         if (state_region_bytes_ > 0 && d_state_region_) {
             cudaMemsetAsync(d_state_region_, 0, state_region_bytes_, stream_);
+            if (num_ssm_ > 0 && d_ssm_alpha_) {
+                mxw_cuda::deltanet_alpha_init_f32(d_ssm_alpha_, num_ssm_ * lin_nv_, stream_);
+            }
         }
         if (d_sample_scratch_) {
             cudaMemsetAsync(d_sample_scratch_, 0, sizeof(mxw_cuda::SampleScratch), stream_);
@@ -734,6 +853,7 @@ public:
         sample_counter_ = 0;
         last_seed_ = ~0ull;
         verify_pending_ = false;
+        logits_valid_ = false;
     }
 
     bool save_state_snapshot() override {
@@ -766,6 +886,7 @@ public:
         last_seed_      = snapshot_last_seed_;
         pen_dirty_      = true;
         verify_pending_ = false;
+        logits_valid_   = false;
         return true;
     }
 
@@ -777,13 +898,19 @@ public:
         uint32_t num_full_attn;
         uint32_t n_kv;
         uint32_t head_dim;
+        uint32_t vocab_size;
+        uint32_t num_ssm;
+        uint32_t lin_nv;
+        uint32_t lin_dk;
+        uint32_t lin_dv;
+        uint32_t lin_k;
         uint32_t reserved;
         uint64_t state_region_bytes;
         uint64_t kv_payload_bytes;
         uint64_t history_bytes;
     };
     static constexpr uint32_t kSessionBlobMagic   = 0x3553584Du; // "MXS5"
-    static constexpr uint32_t kSessionBlobVersion = 1u;
+    static constexpr uint32_t kSessionBlobVersion = 3u; // v3: FP16 DeltaNet state + FP32 alpha_head
 
     bool export_session_state(uint32_t seq_len,
                               std::vector<uint8_t>& out_blob,
@@ -792,6 +919,10 @@ public:
         if (verify_pending_) { set_err(err, "cannot export session state while verify is pending"); return false; }
         if (seq_len == 0 || seq_len > static_cast<uint32_t>(max_seq_)) {
             set_err(err, "export_session_state: seq_len out of range");
+            return false;
+        }
+        if (seq_len != static_cast<uint32_t>(history_len_)) {
+            set_err(err, "export_session_state: seq_len != history_len");
             return false;
         }
         if (kv_dtype_ != KvCacheDtype::HYBRID && kv_dtype_ != KvCacheDtype::FP32) {
@@ -819,6 +950,12 @@ public:
         sh.num_full_attn      = static_cast<uint32_t>(num_full_attn_);
         sh.n_kv               = static_cast<uint32_t>(nKV_);
         sh.head_dim           = static_cast<uint32_t>(D_);
+        sh.vocab_size         = static_cast<uint32_t>(V_);
+        sh.num_ssm            = static_cast<uint32_t>(num_ssm_);
+        sh.lin_nv             = static_cast<uint32_t>(lin_nv_);
+        sh.lin_dk             = static_cast<uint32_t>(lin_dk_);
+        sh.lin_dv             = static_cast<uint32_t>(lin_dv_);
+        sh.lin_k              = static_cast<uint32_t>(lin_k_);
         sh.reserved           = 0u;
         sh.state_region_bytes = static_cast<uint64_t>(state_region_bytes_);
         sh.kv_payload_bytes   = static_cast<uint64_t>(kv_payload_bytes);
@@ -892,8 +1029,14 @@ public:
         if (sh.kv_dtype != static_cast<uint32_t>(kv_dtype_) ||
             sh.num_full_attn != static_cast<uint32_t>(num_full_attn_) ||
             sh.n_kv != static_cast<uint32_t>(nKV_) ||
-            sh.head_dim != static_cast<uint32_t>(D_)) {
-            set_err(err, "import_session_state: engine geometry or kv_dtype mismatch");
+            sh.head_dim != static_cast<uint32_t>(D_) ||
+            sh.vocab_size != static_cast<uint32_t>(V_) ||
+            sh.num_ssm != static_cast<uint32_t>(num_ssm_) ||
+            sh.lin_nv != static_cast<uint32_t>(lin_nv_) ||
+            sh.lin_dk != static_cast<uint32_t>(lin_dk_) ||
+            sh.lin_dv != static_cast<uint32_t>(lin_dv_) ||
+            sh.lin_k != static_cast<uint32_t>(lin_k_)) {
+            set_err(err, "import_session_state: engine geometry, SSM dims, or kv_dtype mismatch");
             return false;
         }
 
@@ -912,6 +1055,16 @@ public:
             blob_bytes != expected_total) {
             set_err(err, "import_session_state: blob payload size mismatch");
             return false;
+        }
+
+        // Validate all imported history token IDs BEFORE mutating live engine state.
+        const uint32_t* h_check = reinterpret_cast<const uint32_t*>(
+            blob + sizeof(SessionBlobHeader) + state_region_bytes_ + expected_kv_bytes);
+        for (size_t i = 0; i < sl; ++i) {
+            if (h_check[i] >= static_cast<uint32_t>(V_)) {
+                set_err(err, "import_session_state: history token ID out of range");
+                return false;
+            }
         }
 
         reset_kv_cache();
@@ -963,7 +1116,7 @@ public:
         if (!loaded_) { set_err(err, "engine not loaded"); return false; }
         if (token >= static_cast<uint32_t>(V_)) { set_err(err, "token out of range"); return false; }
         if (pos >= static_cast<uint32_t>(max_seq_)) { set_err(err, "pos out of range"); return false; }
-        verify_pending_ = false;
+        discard_pending_verify();
 
         namespace K = mxw_cuda;
         cudaStream_t st = stream_;
@@ -987,15 +1140,16 @@ public:
                                          lin_conv_dim_, lin_val_dim_, H_, st), "ssm_in_qkv_z");
                 CK35(K::gemv_v3_f32(w.ssm_in_ba,  d_xn_, nullptr, nullptr, d_ba_,  2 * lin_nv_,   H_, eps_, st), "ssm_in_ba");
 
-                float* cstate = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
-                float* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* cstate    = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                uint16_t* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* salpha    = d_ssm_alpha_      + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
                 CK35(K::conv1d_silu_k4_decode_f32(d_qkv_, w.ssm_conv1d, w.ssm_conv_bias,
                                                   cstate, d_qkv_, lin_conv_dim_, st), "conv1d_decode");
                 CK35(K::deltanet_recurrence_f32(d_qkv_, d_ba_, w.ssm_a_log, w.ssm_dt_bias,
-                                                sstate, d_ssm_out_, 1, true, 1e-6f, st,
+                                                sstate, salpha, d_ssm_out_, 1, true, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "deltanet_rec");
                 CK35(K::deltanet_rmsnorm_gated_silu_f32(d_ssm_out_, d_z_, w.ssm_norm, d_ssm_out_,
-                                                        1, eps_, st, lin_nv_, lin_dv_), "deltanet_norm");
+                                                        1, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "deltanet_norm");
                 CK35(K::gemv_v3_f32(w.ssm_out_proj, d_ssm_out_, nullptr, d_x_, d_x_,
                                     H_, lin_val_dim_, eps_, st), "ssm_out_proj");
             } else {
@@ -1030,18 +1184,21 @@ public:
             // SwiGLU FFN with fused (1+w) post_attn_norm prolog + fused residual epilog
             CK35(K::gateup_swiglu_v3_f32(w.gate_proj, w.up_proj, d_x_, w.post_norm, d_ffn_,
                                          I_, H_, eps_, st), "gateup_swiglu");
-            CK35(K::gemv_v3_f32(w.down_proj, d_ffn_, nullptr, d_x_, d_x_, H_, I_, eps_, st), "down_proj");
+            if (w.down_hi_k > 0) {
+                CK35(K::gemv_v3_f32(w.down_proj_hi, d_ffn_, nullptr, d_x_, d_x_, H_, w.down_hi_k, eps_, st), "down_proj_hi");
+                CK35(K::gemv_v3_f32(w.down_proj, d_ffn_ + w.down_hi_k, nullptr, d_x_, d_x_, H_, I_ - w.down_hi_k, eps_, st), "down_proj");
+            } else {
+                CK35(K::gemv_v3_f32(w.down_proj, d_ffn_, nullptr, d_x_, d_x_, H_, I_, eps_, st), "down_proj");
+            }
         }
 
         if (compute_logits) {
             CK35(K::rmsnorm_zc_f32(d_x_, final_norm_, d_xn_, H_, eps_, st), "final_norm");
-            if (lm_head_.dtype == MXW_DTYPE_TIERED_VOCAB) {
-                CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st,
-                                             d_argmax_, d_lmhead_scratch_, true), "lmhead_v3");
-            } else {
-                CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st), "lmhead_v3");
-                CK35(K::argmax_logits(d_logits_, V_, d_argmax_, st), "argmax_logits");
-            }
+            CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st,
+                                         d_argmax_, d_lmhead_scratch_, true, valid_vocab_), "lmhead_v3");
+            logits_valid_ = true;
+        } else {
+            logits_valid_ = false;
         }
         record_token(token, pos);
         return true;
@@ -1058,7 +1215,7 @@ public:
         for (size_t i = 0; i < count; ++i) {
             if (tokens[i] >= static_cast<uint32_t>(V_)) { set_err(err, "token out of range"); return false; }
         }
-        verify_pending_ = false;
+        discard_pending_verify();
 
         static constexpr int kMinChunk = 8;
         if (prefill_chunk_ < kMinChunk || count < static_cast<size_t>(kMinChunk)) {
@@ -1117,15 +1274,16 @@ public:
                     CK35(K::gemm_v3_f32(w.ssm_in_z,   d_pxn_, d_pz_,   nullptr, lin_val_dim_,  C, H_, st), "p_ssm_z");
                     CK35(K::gemm_v3_f32(w.ssm_in_ba,  d_pxn_, d_pba_,  nullptr, 2 * lin_nv_,   C, H_, st), "p_ssm_ba");
 
-                    float* cstate = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
-                    float* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                    float* cstate    = d_ssm_conv_state_ + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                    uint16_t* sstate = d_ssm_state_      + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                    float* salpha    = d_ssm_alpha_      + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
                     CK35(K::conv1d_silu_k4_prefill_f32(d_pqkv_, w.ssm_conv1d, w.ssm_conv_bias,
                                                        cstate, d_pqkv_, C, lin_conv_dim_, st), "p_conv1d");
                     CK35(K::deltanet_recurrence_f32(d_pqkv_, d_pba_, w.ssm_a_log, w.ssm_dt_bias,
-                                                    sstate, d_pssm_out_, C, true, 1e-6f, st,
+                                                    sstate, salpha, d_pssm_out_, C, true, 1e-6f, st,
                                                     lin_nk_, lin_nv_, lin_dk_, lin_dv_), "p_deltanet_rec");
                     CK35(K::deltanet_rmsnorm_gated_silu_f32(d_pssm_out_, d_pz_, w.ssm_norm, d_pssm_out_,
-                                                            C, eps_, st, lin_nv_, lin_dv_), "p_deltanet_norm");
+                                                            C, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "p_deltanet_norm");
                     CK35(K::gemm_v3_f32(w.ssm_out_proj, d_pssm_out_, d_px_, d_px_,
                                         H_, C, lin_val_dim_, st), "p_ssm_out");
                 } else {
@@ -1155,10 +1313,11 @@ public:
                     CK35(K::gemm_v3_f32(w.o_proj, d_pattn_, d_px_, d_px_, H_, C, q_dim, st), "p_o_proj");
                 }
 
-                // SwiGLU FFN (fused 128x64 gateup_swiglu for C > 32 on IQ3_300/Q4_K32)
+                // SwiGLU FFN (fused 128x64 gateup_swiglu for C > 32 on IQ3_300/CF3_300/CF3_K32/Q4_K32)
                 CK35(K::rmsnorm_zc_batched_f32(d_px_, w.post_norm, d_pxn_, C, H_, eps_, st), "p_post_norm");
                 if (C > 32 && w.gate_proj.dtype == w.up_proj.dtype &&
-                    (w.gate_proj.dtype == MXW_DTYPE_IQ3_300 || w.gate_proj.dtype == MXW_DTYPE_Q4_K32)) {
+                    (w.gate_proj.dtype == MXW_DTYPE_IQ3_300 || w.gate_proj.dtype == MXW_DTYPE_Q4_K32 ||
+                     w.gate_proj.dtype == MXW_DTYPE_CF3_300 || w.gate_proj.dtype == MXW_DTYPE_CF3_K32)) {
                     CK35(K::gemm_gateup_swiglu_v3_f32(w.gate_proj, w.up_proj, d_pxn_, d_pffn_gate_,
                                                       I_, C, H_, st), "p_gateup_swiglu");
                 } else {
@@ -1166,19 +1325,19 @@ public:
                     CK35(K::gemm_v3_f32(w.up_proj,   d_pxn_, d_pffn_up_,   nullptr, I_, C, H_, st), "p_up");
                     CK35(K::swiglu_batched(d_pffn_gate_, d_pffn_up_, C * I_, st), "p_swiglu");
                 }
-                CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_, d_px_, d_px_, H_, C, I_, st), "p_down");
+                if (w.down_hi_k > 0) {
+                    CK35(K::gemm_v3_f32(w.down_proj_hi, d_pffn_gate_, d_px_, d_px_, H_, C, w.down_hi_k, st, I_), "p_down_hi");
+                    CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_ + w.down_hi_k, d_px_, d_px_, H_, C, I_ - w.down_hi_k, st, I_), "p_down");
+                } else {
+                    CK35(K::gemm_v3_f32(w.down_proj, d_pffn_gate_, d_px_, d_px_, H_, C, I_, st), "p_down");
+                }
             }
 
             if (is_last) {
                 const float* last_x = d_px_ + static_cast<size_t>(C - 1) * static_cast<size_t>(H_);
                 CK35(K::rmsnorm_zc_f32(last_x, final_norm_, d_xn_, H_, eps_, st), "p_final_norm");
-                if (lm_head_.dtype == MXW_DTYPE_TIERED_VOCAB) {
-                    CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st,
-                                                 d_argmax_, d_lmhead_scratch_, true), "p_lmhead_v3");
-                } else {
-                    CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st), "p_lmhead_v3");
-                    CK35(K::argmax_logits(d_logits_, V_, d_argmax_, st), "p_argmax");
-                }
+                CK35(K::lmhead_tiered_v3_f32(lm_head_, d_xn_, d_logits_, V_, H_, st,
+                                             d_argmax_, d_lmhead_scratch_, true, valid_vocab_), "p_lmhead_v3");
             }
             off += static_cast<size_t>(C);
         }
@@ -1190,11 +1349,12 @@ public:
         std::memcpy(h_history_.data() + start_pos, tokens, count * sizeof(uint32_t));
         history_len_ = static_cast<int>(start_pos + count);
         pen_dirty_ = true;
+        logits_valid_ = true;
         return true;
     }
 
     uint32_t sample_next_token(const SamplingParams& p) override {
-        if (!loaded_) return kInvalidToken;
+        if (!loaded_ || !logits_valid_) return kInvalidToken;
         if (!std::isfinite(p.temperature) || p.temperature < 0.0f ||
             !std::isfinite(p.top_p) || p.top_p < 0.0f || p.top_p > 1.0f ||
             !(p.repetition_penalty > 0.0f) || !std::isfinite(p.repetition_penalty) ||
@@ -1269,7 +1429,7 @@ public:
     }
 
     bool copy_logits(float* out, size_t n) const override {
-        if (!loaded_ || !out || n != static_cast<size_t>(V_)) return false;
+        if (!loaded_ || !logits_valid_ || !out || n != static_cast<size_t>(V_)) return false;
         return cudaMemcpyAsync(out, d_logits_, n * sizeof(float), cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
                cudaStreamSynchronize(stream_) == cudaSuccess;
     }
@@ -1293,6 +1453,7 @@ public:
             set_err(err, "invalid sampling parameters");
             return false;
         }
+        discard_pending_verify();
         const bool penalties_active = (sp.presence_penalty != 0.0f || sp.repetition_penalty != 1.0f);
         const bool stochastic       = (sp.temperature > 0.0f && sp.top_k != 1u);
         const bool want_argmax      = (!stochastic && !penalties_active);
@@ -1429,7 +1590,7 @@ public:
                  "conv1d_k4_commit");
             CK35(mxw_cuda::deltanet_commit_verify_f32(d_verify_replay_qkv_, d_verify_replay_ba_,
                                                       d_ssm_a_log_all_, d_ssm_dt_bias_all_,
-                                                      d_ssm_state_, num_ssm_, 4, n_commit,
+                                                      d_ssm_state_, d_ssm_alpha_, num_ssm_, 4, n_commit,
                                                       1e-6f, stream_),
                  "deltanet_commit_verify");
         }
@@ -1439,6 +1600,7 @@ public:
         sample_counter_ = verify_base_counter_ +
                           ((verify_was_stochastic_ && commit_sampled) ? static_cast<uint64_t>(n_commit) : 0ull);
         verify_pending_ = false;
+        logits_valid_ = false;
         return true;
     }
 
@@ -1448,6 +1610,7 @@ public:
         if (!tokens || !host_logits_out) { set_err(err, "null tokens/host_logits_out"); return false; }
         if (B < 2 || B > 4) { set_err(err, "verify B must be in {2, 3, 4}"); return false; }
         if (pos < 0 || pos + B > max_seq_) { set_err(err, "verify pos out of range"); return false; }
+        discard_pending_verify();
 
         bool ok = false;
         if (B == 2)      ok = forward_verify_batch_impl<2>(tokens, pos, false, true, false, err);
@@ -1502,8 +1665,9 @@ private:
                 float* qkv_dst = d_verify_replay_qkv_ + static_cast<size_t>(w.ssm_idx) * rqkv_layer_elems;
                 float* ba_dst  = d_verify_replay_ba_  + static_cast<size_t>(w.ssm_idx) * rba_layer_elems;
                 float* cring   = d_verify_conv_ring_  + static_cast<size_t>(w.ssm_idx) * ring_layer_elems;
-                float* cstate  = d_ssm_conv_state_    + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
-                float* sstate  = d_ssm_state_         + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* cstate    = d_ssm_conv_state_    + static_cast<size_t>(w.ssm_idx) * conv_layer_elems;
+                uint16_t* sstate = d_ssm_state_         + static_cast<size_t>(w.ssm_idx) * ssm_layer_elems;
+                float* salpha    = d_ssm_alpha_         + static_cast<size_t>(w.ssm_idx) * static_cast<size_t>(lin_nv_);
 
                 CK35(K::gemv_v3_multi_f32(w.ssm_in_qkv, d_vxn_, nullptr, qkv_dst, lin_conv_dim_, H_, B, st), "v_ssm_qkv");
                 CK35(K::gemv_v3_multi_f32(w.ssm_in_z,   d_vxn_, nullptr, d_vz_,   lin_val_dim_,  H_, B, st), "v_ssm_z");
@@ -1512,10 +1676,10 @@ private:
                 CK35(K::conv1d_silu_k4_verify_f32(qkv_dst, w.ssm_conv1d, w.ssm_conv_bias,
                                                   cstate, cring, qkv_dst, B, lin_conv_dim_, st), "v_conv1d");
                 CK35(K::deltanet_recurrence_f32(qkv_dst, ba_dst, w.ssm_a_log, w.ssm_dt_bias,
-                                                sstate, d_vssm_out_, B, /*write_state=*/false, 1e-6f, st,
+                                                sstate, salpha, d_vssm_out_, B, /*write_state=*/false, 1e-6f, st,
                                                 lin_nk_, lin_nv_, lin_dk_, lin_dv_), "v_deltanet_rec");
                 CK35(K::deltanet_rmsnorm_gated_silu_f32(d_vssm_out_, d_vz_, w.ssm_norm, d_vssm_out_,
-                                                        B, eps_, st, lin_nv_, lin_dv_), "v_deltanet_norm");
+                                                        B, eps_, st, lin_nv_, lin_dv_, w.ssm_norm_per_head), "v_deltanet_norm");
                 CK35(K::gemv_v3_multi_f32(w.ssm_out_proj, d_vssm_out_, d_vx_, d_vx_,
                                           H_, lin_val_dim_, B, st), "v_ssm_out");
             } else {
@@ -1550,25 +1714,22 @@ private:
             // SwiGLU FFN
             CK35(K::rmsnorm_zc_batched_f32(d_vx_, w.post_norm, d_vxn_, B, H_, eps_, st), "v_post_norm");
             CK35(K::gateup_swiglu_v3_multi_f32(w.gate_proj, w.up_proj, d_vxn_, d_vffn_, I_, H_, B, st), "v_gateup");
-            CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_, d_vx_, d_vx_, H_, I_, B, st), "v_down");
+            if (w.down_hi_k > 0) {
+                CK35(K::gemv_v3_multi_f32(w.down_proj_hi, d_vffn_, d_vx_, d_vx_, H_, w.down_hi_k, B, st, I_), "v_down_hi");
+                CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_ + w.down_hi_k, d_vx_, d_vx_, H_, I_ - w.down_hi_k, B, st, I_), "v_down");
+            } else {
+                CK35(K::gemv_v3_multi_f32(w.down_proj, d_vffn_, d_vx_, d_vx_, H_, I_, B, st), "v_down");
+            }
         }
 
         // Final norm + LM-Head (writes into d_vlogits_ inside d_pslab_ only after Layer L-1)
         CK35(K::rmsnorm_zc_batched_f32(d_vx_, final_norm_, d_vxn_, B, H_, eps_, st), "v_final_norm");
-        if (lm_head_.dtype == MXW_DTYPE_TIERED_VOCAB) {
-            CK35(K::lmhead_tiered_v3_multi_f32(lm_head_, d_vxn_, write_logits ? d_vlogits_ : nullptr,
-                                               V_, H_, B, st,
-                                               want_argmax ? d_vsample_ : nullptr,
-                                               d_lmhead_scratch_, write_logits), "v_lmhead_v3");
-        } else {
-            CK35(K::gemv_v3_multi_f32(lm_head_, d_vxn_, nullptr, d_vlogits_, V_, H_, B, st), "v_lmhead_gen");
-            if (want_argmax) {
-                for (int b = 0; b < B; ++b) {
-                    CK35(K::argmax_logits(d_vlogits_ + static_cast<size_t>(b) * static_cast<size_t>(V_),
-                                          V_, d_vsample_ + b, st), "v_argmax_gen");
-                }
-            }
-        }
+        const bool need_vlogits = write_logits ||
+            (lm_head_.dtype != MXW_DTYPE_TIERED_VOCAB && lm_head_.dtype != MXW_DTYPE_TIERED_VOCAB_V4);
+        CK35(K::lmhead_tiered_v3_multi_f32(lm_head_, d_vxn_, need_vlogits ? d_vlogits_ : nullptr,
+                                           V_, H_, B, st,
+                                           want_argmax ? d_vsample_ : nullptr,
+                                           d_lmhead_scratch_, need_vlogits, valid_vocab_), "v_lmhead_v3");
 
         if (mark_pending) {
             verify_pending_ = true;
@@ -1601,6 +1762,13 @@ private:
         loaded_ = false;
     }
 
+    void discard_pending_verify() {
+        if (verify_pending_) {
+            sample_counter_ = verify_base_counter_;
+            verify_pending_ = false;
+        }
+    }
+
     void record_token(uint32_t token, uint32_t pos) {
         if (pos == static_cast<uint32_t>(history_len_)) {
             h_history_[pos] = token;
@@ -1626,7 +1794,7 @@ private:
     bool                  loaded_ = false;
     KvCacheDtype          kv_dtype_ = KvCacheDtype::HYBRID;
 
-    int   L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, max_seq_ = 0;
+    int   L_ = 0, H_ = 0, I_ = 0, nH_ = 0, nKV_ = 0, D_ = 0, V_ = 0, valid_vocab_ = 0, max_seq_ = 0;
     int   num_full_attn_ = 0, num_ssm_ = 0;
     int   lin_nk_ = 0, lin_nv_ = 0, lin_dk_ = 0, lin_dv_ = 0, lin_k_ = 0, lin_hist_ = 0;
     int   lin_key_dim_ = 0, lin_val_dim_ = 0, lin_conv_dim_ = 0;
@@ -1644,11 +1812,13 @@ private:
     float* vc_f32_ = nullptr;
 
     // Contiguous active recurrent state region + pinned host snapshot buffer
-    char*  d_state_region_   = nullptr;
-    float* d_ssm_state_      = nullptr;
-    float* d_ssm_conv_state_ = nullptr;
-    void*  h_state_snap_     = nullptr;
+    char*     d_state_region_   = nullptr;
+    uint16_t* d_ssm_state_      = nullptr;
+    float*    d_ssm_alpha_      = nullptr;
+    float*    d_ssm_conv_state_ = nullptr;
+    void*     h_state_snap_     = nullptr;
     size_t ssm_state_bytes_    = 0;
+    size_t ssm_alpha_bytes_    = 0;
     size_t ssm_conv_bytes_     = 0;
     size_t state_region_bytes_ = 0;
 
@@ -1673,6 +1843,7 @@ private:
     bool   can_verify_batch_ = false;
     bool   verify_pending_   = false;
     bool   verify_was_stochastic_ = false;
+    bool   logits_valid_     = false;
     int    verify_B_ = 0, verify_pos_ = 0;
     uint32_t verify_tokens_[4] = {0, 0, 0, 0};
     uint64_t verify_base_counter_ = 0;

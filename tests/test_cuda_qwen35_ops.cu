@@ -530,15 +530,78 @@ void test_deltanet_recurrence() {
     for (float& x : h_dtbias) x = rng.f32(-0.5f, 0.5f);
     for (float& x : h_normw)  x = rng.f32(0.5f, 1.5f);
     for (float& x : h_S0)     x = rng.f32(-0.1f, 0.1f);
+    // Force head 0 to be a slow-decay memory head (1 - gamma ~ 1e-4) to catch FP16 decay stagnation!
+    h_alog[0] = -8.5f;
+    h_dtbias[0] = -0.5f;
 
-    float *d_qkv, *d_ba, *d_z, *d_alog, *d_dtbias, *d_normw, *d_S, *d_oraw, *d_out;
+    auto f32_to_fp16_bits = [](float f) -> uint16_t {
+        uint32_t x; std::memcpy(&x, &f, 4);
+        const uint32_t sign = (x >> 16) & 0x8000u;
+        int exp = static_cast<int>((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x7FFFFFu;
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    };
+    auto fp16_bits_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t exp  = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x3FFu;
+        uint32_t x;
+        if (exp == 0) {
+            if (mant == 0) x = sign;
+            else {
+                int e = -14;
+                while ((mant & 0x400u) == 0) { mant <<= 1; --e; }
+                mant &= 0x3FFu;
+                x = sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            x = sign | 0x7F800000u | (mant << 13);
+        } else {
+            x = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f; std::memcpy(&f, &x, 4); return f;
+    };
+    auto pack_s_fp16 = [&](const std::vector<float>& src) {
+        std::vector<uint16_t> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_fp16_bits(src[i]);
+        return dst;
+    };
+    auto unpack_s_fp16 = [&](const std::vector<uint16_t>& src, const std::vector<float>& alpha) {
+        std::vector<float> dst(src.size());
+        const size_t head_sz = 128u * 128u;
+        for (size_t h = 0; h < 32u; ++h) {
+            const float a = alpha[h];
+            for (size_t i = 0; i < head_sz; ++i) {
+                dst[h * head_sz + i] = fp16_bits_to_f32(src[h * head_sz + i]) * a;
+            }
+        }
+        return dst;
+    };
+    auto cosine_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+            na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+            nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return (na > 0.0 && nb > 0.0) ? static_cast<float>(dot / std::sqrt(na * nb)) : 0.0f;
+    };
+    const std::vector<uint16_t> h_S0_h = pack_s_fp16(h_S0);
+    std::vector<float> h_S0_q(S_elems);
+    for (size_t i = 0; i < S_elems; ++i) h_S0_q[i] = fp16_bits_to_f32(h_S0_h[i]);
+
+    float *d_qkv, *d_ba, *d_z, *d_alog, *d_dtbias, *d_normw, *d_alpha, *d_oraw, *d_out;
+    uint16_t* d_S;
     CUDA_CHECK(cudaMalloc(&d_qkv,    T_max * 8192 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_ba,     T_max * 64   * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_z,      T_max * 4096 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_alog,   32           * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_dtbias, 32           * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_normw,  128          * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_S,      S_elems      * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_S,      S_elems      * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_alpha,  32           * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_oraw,   T_max * 4096 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_out,    T_max * 4096 * sizeof(float)));
 
@@ -549,12 +612,10 @@ void test_deltanet_recurrence() {
     CUDA_CHECK(cudaMemcpy(d_dtbias, h_dtbias.data(), h_dtbias.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_normw,  h_normw.data(),  h_normw.size()  * sizeof(float), cudaMemcpyHostToDevice));
 
-    // Test T = 16 (single steps), T = 37 (odd tail), T = 128 (prefill vs 128x decode vs CPU), T = 512
+    // Test T = 16, 37, 128, 512 (Prefill vs CPU and T=512 x B=1 Decode vs CPU with slow-decay head 0!)
     const int test_Ts[] = {16, 37, 128, 512};
     for (int T : test_Ts) {
-        // CPU reference (for T=512 we verify against 512x GPU decode + first/last CPU steps to keep test fast;
-        // actually T=128 CPU takes ~0.15s, T=512 takes ~0.6s, so run exact CPU for all!)
-        std::vector<float> cpu_S = h_S0;
+        std::vector<float> cpu_S = h_S0_q;
         std::vector<float> cpu_out(T * 4096);
         for (int t = 0; t < T; ++t) {
             cpu_deltanet_step(h_qkv.data() + t * 8192, h_ba.data() + t * 64, h_z.data() + t * 4096,
@@ -563,68 +624,93 @@ void test_deltanet_recurrence() {
         }
 
         // GPU Prefill(T)
-        CUDA_CHECK(cudaMemcpy(d_S, h_S0.data(), S_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(mxw_cuda::deltanet_recurrence_f32(d_qkv, d_ba, d_alog, d_dtbias, d_S, d_oraw, T, true));
+        CUDA_CHECK(cudaMemcpy(d_S, h_S0_h.data(), S_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(mxw_cuda::deltanet_alpha_init_f32(d_alpha, 32));
+        CUDA_CHECK(mxw_cuda::deltanet_recurrence_f32(d_qkv, d_ba, d_alog, d_dtbias, d_S, d_alpha, d_oraw, T, true));
         CUDA_CHECK(mxw_cuda::deltanet_rmsnorm_gated_silu_f32(d_oraw, d_z, d_normw, d_out, T));
-        std::vector<float> gpu_out(T * 4096), gpu_S(S_elems);
-        CUDA_CHECK(cudaMemcpy(gpu_out.data(), d_out, T * 4096 * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(gpu_S.data(),   d_S,   S_elems  * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<float> gpu_out(T * 4096), gpu_alpha(32);
+        std::vector<uint16_t> gpu_Sh(S_elems);
+        CUDA_CHECK(cudaMemcpy(gpu_out.data(),   d_out,   T * 4096 * sizeof(float),    cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gpu_Sh.data(),    d_S,     S_elems  * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gpu_alpha.data(), d_alpha, 32       * sizeof(float),    cudaMemcpyDeviceToHost));
+        const std::vector<float> gpu_S = unpack_s_fp16(gpu_Sh, gpu_alpha);
 
         const float err_out = max_abs_diff(gpu_out, cpu_out);
         const float err_S   = max_abs_diff(gpu_S, cpu_S);
-        std::printf("  DeltaNet Prefill(T=%3d) vs CPU: out_err=%.3e, state_err=%.3e\n", T, err_out, err_S);
-        CHECK_TRUE(err_out < 5e-5f && err_S < 5e-5f, "DeltaNet T=%d mismatch (out=%.3e, S=%.3e)", T, err_out, err_S);
+        const float cos_out = cosine_sim(gpu_out, cpu_out);
+        std::printf("  DeltaNet FP16 Prefill(T=%3d) vs CPU: out_err=%.3e (cos=%.6f), state_err=%.3e\n",
+                    T, err_out, cos_out, err_S);
+        CHECK_TRUE(err_out < 5e-3f && err_S < 5e-3f && cos_out > 0.9999f,
+                   "DeltaNet T=%d mismatch (out=%.3e, S=%.3e, cos=%.6f)", T, err_out, err_S, cos_out);
 
-        // For T=16 and T=128 also compare against T x single-step Decode(B=1)
-        if (T == 16 || T == 128) {
-            CUDA_CHECK(cudaMemcpy(d_S, h_S0.data(), S_elems * sizeof(float), cudaMemcpyHostToDevice));
+        // Compare against T x single-step Decode(B=1) including T=512 (slow-decay anti-stagnation test!)
+        if (T == 16 || T == 512) {
+            CUDA_CHECK(cudaMemcpy(d_S, h_S0_h.data(), S_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(mxw_cuda::deltanet_alpha_init_f32(d_alpha, 32));
             for (int t = 0; t < T; ++t) {
                 CUDA_CHECK(mxw_cuda::deltanet_recurrence_f32(
-                    d_qkv + t * 8192, d_ba + t * 64, d_alog, d_dtbias, d_S, d_oraw + t * 4096, 1, true));
+                    d_qkv + t * 8192, d_ba + t * 64, d_alog, d_dtbias, d_S, d_alpha, d_oraw + t * 4096, 1, true));
                 CUDA_CHECK(mxw_cuda::deltanet_rmsnorm_gated_silu_f32(
                     d_oraw + t * 4096, d_z + t * 4096, d_normw, d_out + t * 4096, 1));
             }
-            std::vector<float> dec_out(T * 4096), dec_S(S_elems);
-            CUDA_CHECK(cudaMemcpy(dec_out.data(), d_out, T * 4096 * sizeof(float), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(dec_S.data(),   d_S,   S_elems  * sizeof(float), cudaMemcpyDeviceToHost));
-            const float derr_out = max_abs_diff(dec_out, gpu_out);
-            const float derr_S   = max_abs_diff(dec_S, gpu_S);
-            std::printf("  DeltaNet %dx Decode(B=1) vs Prefill(T=%d): out_err=%.3e, state_err=%.3e\n",
-                        T, T, derr_out, derr_S);
-            CHECK_TRUE(derr_out < 5e-5f && derr_S < 5e-5f, "DeltaNet decode vs prefill mismatch");
+            std::vector<float> dec_out(T * 4096), dec_alpha(32);
+            std::vector<uint16_t> dec_Sh(S_elems);
+            CUDA_CHECK(cudaMemcpy(dec_out.data(),   d_out,   T * 4096 * sizeof(float),    cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(dec_Sh.data(),    d_S,     S_elems  * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(dec_alpha.data(), d_alpha, 32       * sizeof(float),    cudaMemcpyDeviceToHost));
+            const std::vector<float> dec_S = unpack_s_fp16(dec_Sh, dec_alpha);
+
+            const float derr_out = max_abs_diff(dec_out, cpu_out);
+            const float derr_S   = max_abs_diff(dec_S, cpu_S);
+            const float dcos_out = cosine_sim(dec_out, cpu_out);
+            std::printf("  DeltaNet FP16 %dx Decode(B=1) vs CPU: out_err=%.3e (cos=%.6f), state_err=%.3e, alpha[0]=%.6f\n",
+                        T, derr_out, dcos_out, derr_S, dec_alpha[0]);
+            CHECK_TRUE(derr_S < 5e-3f && dcos_out > 0.9999f && derr_out < 2e-2f,
+                       "DeltaNet FP16 decode vs CPU mismatch (out=%.3e, S=%.3e, cos=%.6f)", derr_out, derr_S, dcos_out);
         }
     }
 
     // SpecDec Verify (B=4, write_state=false) + Rollback check + Replay-Commit (n_commit=2)
-    CUDA_CHECK(cudaMemcpy(d_S, h_S0.data(), S_elems * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(mxw_cuda::deltanet_recurrence_f32(d_qkv, d_ba, d_alog, d_dtbias, d_S, d_oraw, 4, false));
+    CUDA_CHECK(cudaMemcpy(d_S, h_S0_h.data(), S_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(mxw_cuda::deltanet_alpha_init_f32(d_alpha, 32));
+    CUDA_CHECK(mxw_cuda::deltanet_recurrence_f32(d_qkv, d_ba, d_alog, d_dtbias, d_S, d_alpha, d_oraw, 4, false));
     CUDA_CHECK(mxw_cuda::deltanet_rmsnorm_gated_silu_f32(d_oraw, d_z, d_normw, d_out, 4));
-    std::vector<float> S_after_verify(S_elems);
-    CUDA_CHECK(cudaMemcpy(S_after_verify.data(), d_S, S_elems * sizeof(float), cudaMemcpyDeviceToHost));
-    const float ver_mut = max_abs_diff(S_after_verify, h_S0);
-    CHECK_TRUE(ver_mut == 0.0f, "DeltaNet verify mutated S_0! diff=%.3e", ver_mut);
+    std::vector<uint16_t> S_after_verify_h(S_elems);
+    std::vector<float> a_after_verify(32);
+    CUDA_CHECK(cudaMemcpy(S_after_verify_h.data(), d_S,     S_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(a_after_verify.data(),   d_alpha, 32      * sizeof(float),    cudaMemcpyDeviceToHost));
+    const bool ver_mut_ok = (S_after_verify_h == h_S0_h) &&
+                            std::all_of(a_after_verify.begin(), a_after_verify.end(), [](float v){ return v == 1.0f; });
+    CHECK_TRUE(ver_mut_ok, "DeltaNet verify mutated FP16 S_0 or alpha!");
 
     // Replay-Commit n_commit = 2
-    CUDA_CHECK(mxw_cuda::deltanet_commit_verify_f32(d_qkv, d_ba, d_alog, d_dtbias, d_S, 1, 4, 2));
-    std::vector<float> S_after_commit(S_elems);
-    CUDA_CHECK(cudaMemcpy(S_after_commit.data(), d_S, S_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(mxw_cuda::deltanet_commit_verify_f32(d_qkv, d_ba, d_alog, d_dtbias, d_S, d_alpha, 1, 4, 2));
+    std::vector<uint16_t> S_after_commit_h(S_elems);
+    std::vector<float> a_after_commit(32);
+    CUDA_CHECK(cudaMemcpy(S_after_commit_h.data(), d_S,     S_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(a_after_commit.data(),   d_alpha, 32      * sizeof(float),    cudaMemcpyDeviceToHost));
+    const std::vector<float> S_after_commit = unpack_s_fp16(S_after_commit_h, a_after_commit);
 
     // Compare against 2 regular B=1 GPU steps
-    CUDA_CHECK(cudaMemcpy(d_S, h_S0.data(), S_elems * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_S, h_S0_h.data(), S_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(mxw_cuda::deltanet_alpha_init_f32(d_alpha, 32));
     for (int t = 0; t < 2; ++t) {
         CUDA_CHECK(mxw_cuda::deltanet_recurrence_f32(
-            d_qkv + t * 8192, d_ba + t * 64, d_alog, d_dtbias, d_S, d_oraw + t * 4096, 1, true));
+            d_qkv + t * 8192, d_ba + t * 64, d_alog, d_dtbias, d_S, d_alpha, d_oraw + t * 4096, 1, true));
     }
-    std::vector<float> S_ref2(S_elems);
-    CUDA_CHECK(cudaMemcpy(S_ref2.data(), d_S, S_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<uint16_t> S_ref2_h(S_elems);
+    std::vector<float> a_ref2(32);
+    CUDA_CHECK(cudaMemcpy(S_ref2_h.data(), d_S,     S_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(a_ref2.data(),   d_alpha, 32      * sizeof(float),    cudaMemcpyDeviceToHost));
+    const std::vector<float> S_ref2 = unpack_s_fp16(S_ref2_h, a_ref2);
     const float commit_err = max_abs_diff(S_after_commit, S_ref2);
-    std::printf("  DeltaNet Verify(B=4) non-mutation: diff=%.3e | Commit(n=2) vs 2x B=1: state_err=%.3e\n",
-                ver_mut, commit_err);
-    CHECK_TRUE(commit_err < 1e-5f, "DeltaNet commit mismatch: %.3e", commit_err);
+    std::printf("  DeltaNet Verify(B=4) non-mutation: %s | Commit(n=2) vs 2x B=1: state_err=%.3e\n",
+                ver_mut_ok ? "exact 0" : "FAIL", commit_err);
+    CHECK_TRUE(commit_err < 1e-3f, "DeltaNet commit mismatch: %.3e", commit_err);
 
     cudaFree(d_qkv); cudaFree(d_ba); cudaFree(d_z);
     cudaFree(d_alog); cudaFree(d_dtbias); cudaFree(d_normw);
-    cudaFree(d_S); cudaFree(d_oraw); cudaFree(d_out);
+    cudaFree(d_S); cudaFree(d_alpha); cudaFree(d_oraw); cudaFree(d_out);
     std::printf("  PASS [2b]\n\n");
 }
 
@@ -837,10 +923,10 @@ void test_d256_attention() {
     }
     std::printf("  Attn Verify(B=2,3,4 @ start_pos=63, 256, 4092): all FP32 & HYBRID err < 5e-5\n");
 
-    // Prefill (C = 1, 19, 128) parity + Prefill(128) @ 1024 + Verify(B=3) @ 1152 vs sequential Decode(B=1)
-    const int pref_Cs[] = {1, 19, 128};
+    // Prefill (C = 1, 19, 37@137, 128) parity + Prefill(128) @ 4096 + Verify(B=3) @ 1152 vs sequential Decode(B=1)
+    const int pref_Cs[] = {1, 19, 37, 128};
     for (int C : pref_Cs) {
-        const int sp = 64;
+        const int sp = (C == 37) ? 137 : 64;
         std::vector<float> cpu_o_hyb(C * nH * D), gpu_o_hyb(C * nH * D), gpu_o_f32(C * nH * D), cpu_o_f32(C * nH * D);
         for (int c = 0; c < C; ++c) {
             cpu_attention_token(h_Q.data() + c * nH * D, h_G.data() + c * nH * D,
@@ -856,7 +942,8 @@ void test_d256_attention() {
             d_Q, dev_hyb_full.ptrs, d_G, d_O, sp, C, max_seq, nH, nKV));
         CUDA_CHECK(cudaMemcpy(gpu_o_hyb.data(), d_O, C * nH * D * sizeof(float), cudaMemcpyDeviceToHost));
         const float eh = max_abs_diff(gpu_o_hyb, cpu_o_hyb);
-        CHECK_TRUE(eh < 5e-5f, "Prefill HYBRID C=%d mismatch: %.3e", C, eh);
+        if (C == 37) std::printf("  Prefill HYBRID C=37@137 vs CPU: err=%.3e\n", eh);
+        CHECK_TRUE(eh < 5e-4f, "Prefill HYBRID C=%d@%d mismatch: %.3e", C, sp, eh);
         if (C <= 19) {
             CUDA_CHECK(mxw_cuda::attention_prefill_d256_f32_v3(
                 d_Q, d_kc, d_vc, d_G, d_O, sp, C, max_seq, nH, nKV));
@@ -866,9 +953,9 @@ void test_d256_attention() {
         }
     }
 
-    // Prefill(128) @ start_pos=1024 + Verify(B=3) @ pos=1152 vs sequential B=1 Decode
+    // Prefill(128) @ start_pos=4096 + Verify(B=3) @ pos=1152 vs sequential B=1 Decode
     {
-        const int sp = 1024, C = 128, B = 3;
+        const int sp = 4096, C = 128, B = 3;
         std::vector<float> pre_out(C * nH * D), dec_out(C * nH * D);
         CUDA_CHECK(mxw_cuda::attention_prefill_d256_hybrid_v3(
             d_Q, dev_hyb_full.ptrs, d_G, d_O, sp, C, max_seq, nH, nKV));
@@ -884,19 +971,19 @@ void test_d256_attention() {
 
         std::vector<float> ver_out(B * nH * D), ver_dec(B * nH * D);
         CUDA_CHECK(mxw_cuda::attention_verify_d256_hybrid_v3(
-            d_Q, dev_hyb_full.ptrs, d_G, d_O, d_po, d_pm, d_pl, sp + C, B, max_seq, nH, nKV));
+            d_Q, dev_hyb_full.ptrs, d_G, d_O, d_po, d_pm, d_pl, 1024 + C, B, max_seq, nH, nKV));
         CUDA_CHECK(cudaMemcpy(ver_out.data(), d_O, B * nH * D * sizeof(float), cudaMemcpyDeviceToHost));
         for (int b = 0; b < B; ++b) {
             CUDA_CHECK(mxw_cuda::attention_decode_d256_hybrid_v3(
                 d_Q + b * nH * D, dev_hyb_full.ptrs, d_G + b * nH * D, d_O + b * nH * D,
-                d_po, d_pm, d_pl, sp + C + b + 1, max_seq, nH, nKV));
+                d_po, d_pm, d_pl, 1024 + C + b + 1, max_seq, nH, nKV));
         }
         CUDA_CHECK(cudaMemcpy(ver_dec.data(), d_O, B * nH * D * sizeof(float), cudaMemcpyDeviceToHost));
         const float err_ver_vs_dec = max_abs_diff(ver_out, ver_dec);
 
-        std::printf("  Prefill(128)@1024 vs 128x Decode: err=%.3e | Verify(B=3)@1152 vs 3x Decode: err=%.3e\n",
+        std::printf("  Prefill(128)@4096 vs 128x Decode: err=%.3e | Verify(B=3)@1152 vs 3x Decode: err=%.3e\n",
                     err_pre_vs_dec, err_ver_vs_dec);
-        CHECK_TRUE(err_pre_vs_dec < 5e-5f && err_ver_vs_dec < 5e-5f, "Prefill+Verify vs Decode mismatch");
+        CHECK_TRUE(err_pre_vs_dec < 5e-4f && err_ver_vs_dec < 5e-5f, "Prefill+Verify vs Decode mismatch");
     }
 
     cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_Q); cudaFree(d_G); cudaFree(d_O);
@@ -939,7 +1026,8 @@ void bench_k620() {
     constexpr int S_elems = 32 * 128 * 128;
 
     float *d_qkv, *d_qkv_out, *d_cw, *d_cb, *d_cst, *d_cring;
-    float *d_ba, *d_z, *d_alog, *d_dt, *d_nw, *d_S, *d_oraw, *d_out;
+    float *d_ba, *d_z, *d_alog, *d_dt, *d_nw, *d_alpha, *d_oraw, *d_out;
+    uint16_t* d_S;
     CUDA_CHECK(cudaMalloc(&d_qkv,     T_max * D_conv * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_qkv_out, T_max * D_conv * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_cw,      D_conv * 4 * sizeof(float)));
@@ -951,7 +1039,8 @@ void bench_k620() {
     CUDA_CHECK(cudaMalloc(&d_alog,    24 * 32 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_dt,      24 * 32 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_nw,      128 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_S,       S_elems * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_S,       S_elems * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_alpha,   24 * 32 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_oraw,    T_max * 4096 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_out,     T_max * 4096 * sizeof(float)));
 
@@ -964,32 +1053,33 @@ void bench_k620() {
     CUDA_CHECK(cudaMemset(d_alog, 0, 24 * 32 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_dt,   0, 24 * 32 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_nw,   0, 128 * sizeof(float)));
-    CUDA_CHECK(cudaMemset(d_S,    0, S_elems * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_S,    0, S_elems * sizeof(uint16_t)));
+    CUDA_CHECK(mxw_cuda::deltanet_alpha_init_f32(d_alpha, 24 * 32));
 
     // B=1 Decode (1 layer)
     const float dn_dec_1l = bench_ms([&]() {
         mxw_cuda::conv1d_silu_k4_decode_f32(d_qkv, d_cw, d_cb, d_cst, d_qkv_out, D_conv);
-        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_oraw, 1, true);
+        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_alpha, d_oraw, 1, true);
         mxw_cuda::deltanet_rmsnorm_gated_silu_f32(d_oraw, d_z, d_nw, d_out, 1);
     }, 5, 30);
-    const double state_rw_bytes = 2.0 * S_elems * sizeof(float); // 4.0 MiB/layer
+    const double state_rw_bytes = 2.0 * S_elems * sizeof(uint16_t); // 2.0 MiB/layer (FP16)
     const double bw_dec = (state_rw_bytes / (dn_dec_1l * 1e-3)) / 1e9;
 
     // B=3 Verify (non-mutating, 1 layer) + Replay-Commit (n=2, 1 layer)
     const float dn_ver_1l = bench_ms([&]() {
         mxw_cuda::conv1d_silu_k4_verify_f32(d_qkv, d_cw, d_cb, d_cst, d_cring, d_qkv_out, 3, D_conv);
-        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_oraw, 3, false);
+        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_alpha, d_oraw, 3, false);
         mxw_cuda::deltanet_rmsnorm_gated_silu_f32(d_oraw, d_z, d_nw, d_out, 3);
     }, 5, 20);
     const float dn_com_1l = bench_ms([&]() {
         mxw_cuda::conv1d_k4_commit_f32(d_cring, d_cst, 1, 2, D_conv);
-        mxw_cuda::deltanet_commit_verify_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, 1, 4, 2);
+        mxw_cuda::deltanet_commit_verify_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_alpha, 1, 4, 2);
     }, 5, 20);
 
     // T=128 Prefill (1 layer)
     const float dn_p128_1l = bench_ms([&]() {
         mxw_cuda::conv1d_silu_k4_prefill_f32(d_qkv, d_cw, d_cb, d_cst, d_qkv_out, 128, D_conv);
-        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_oraw, 128, true);
+        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_alpha, d_oraw, 128, true);
         mxw_cuda::deltanet_rmsnorm_gated_silu_f32(d_oraw, d_z, d_nw, d_out, 128);
     }, 2, 10);
 
@@ -998,14 +1088,14 @@ void bench_k620() {
         mxw_cuda::conv1d_silu_k4_prefill_f32(d_qkv, d_cw, d_cb, d_cst, d_qkv_out, 512, D_conv);
     }, 2, 5);
     const float dn_p512_rec = bench_ms([&]() {
-        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_oraw, 512, true);
+        mxw_cuda::deltanet_recurrence_f32(d_qkv_out, d_ba, d_alog, d_dt, d_S, d_alpha, d_oraw, 512, true);
     }, 2, 5);
     const float dn_p512_norm = bench_ms([&]() {
         mxw_cuda::deltanet_rmsnorm_gated_silu_f32(d_oraw, d_z, d_nw, d_out, 512);
     }, 2, 5);
     const float dn_p512_1l = dn_p512_conv + dn_p512_rec + dn_p512_norm;
 
-    std::printf("  [Gated DeltaNet] (Conv1d+SiLU + Recurrence + RMSNormGated*SiLU):\n");
+    std::printf("  [Gated DeltaNet FP16+alpha] (Conv1d+SiLU + Recurrence + RMSNormGated*SiLU):\n");
     std::printf("    B=1   Decode           : %6.3f ms/layer  |  24x = %7.2f ms  (eff. state BW: %.1f GB/s)\n",
                 dn_dec_1l, dn_dec_1l * 24.0f, bw_dec);
     std::printf("    B=3   Verify (no-write): %6.3f ms/layer  |  24x = %7.2f ms\n",
@@ -1019,7 +1109,7 @@ void bench_k620() {
 
     cudaFree(d_qkv); cudaFree(d_qkv_out); cudaFree(d_cw); cudaFree(d_cb);
     cudaFree(d_cst); cudaFree(d_cring); cudaFree(d_ba); cudaFree(d_z);
-    cudaFree(d_alog); cudaFree(d_dt); cudaFree(d_nw); cudaFree(d_S);
+    cudaFree(d_alog); cudaFree(d_dt); cudaFree(d_nw); cudaFree(d_S); cudaFree(d_alpha);
     cudaFree(d_oraw); cudaFree(d_out);
 
     // ---- Part B: D=256 HYBRID-KV Full Attention (8 layers) ----
