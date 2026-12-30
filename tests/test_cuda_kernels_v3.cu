@@ -1096,6 +1096,219 @@ void run_benchmarks(Rng& rng) {
     CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
+bool test_v42_dense_features(Rng& rng) {
+    std::printf("\n=== v4.2-dense Parity & Microbenchmarks (meta16, GateUp, Split-Down, Q4+Conv1d) ===\n");
+    bool ok = true;
+
+    auto make_meta16_copy = [](const HostDevMatrix& src, HostDevMatrix& dst) {
+        dst.dtype = src.dtype;
+        dst.M = src.M; dst.K = src.K;
+        dst.tier_h = src.tier_h; dst.tier_m = src.tier_m;
+        dst.h0 = src.h0;
+        const size_t num_sb = static_cast<size_t>(src.M) * (static_cast<size_t>(src.K) / MXW_SUPERBLOCK_SIZE);
+        if (src.dtype == MXW_DTYPE_IQ3_300) {
+            // p2 = LUT[512], p1 = meta16[num_sb]
+            dst.h2.assign(src.h2.begin(), src.h2.begin() + 512);
+            dst.h1.resize(num_sb * 16);
+            mxw_cuda::repack_meta16_host(
+                reinterpret_cast<const uint32_t*>(src.h1.data()),
+                reinterpret_cast<const uint32_t*>(src.h2.data() + 512),
+                reinterpret_cast<uint32_t*>(dst.h1.data()), num_sb);
+        } else if (src.dtype == MXW_DTYPE_CF3_300) {
+            dst.h1.resize(num_sb * 16);
+            mxw_cuda::repack_meta16_host(
+                reinterpret_cast<const uint32_t*>(src.h1.data()),
+                reinterpret_cast<const uint32_t*>(src.h2.data()),
+                reinterpret_cast<uint32_t*>(dst.h1.data()), num_sb);
+            dst.h2 = dst.h1;
+        }
+        dst.upload();
+    };
+
+    // 1. IQ3_300 & CF3_300 meta16 parity (GEMV + GateUp B=1)
+    {
+        const int M = 256, K = 2560;
+        std::vector<float> hx(K);
+        for (int i = 0; i < K; ++i) hx[i] = rng.f32(-1.0f, 1.0f);
+        float *dx, *dy_ref, *dy_m16;
+        CUDA_CHECK(cudaMalloc(&dx, K * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dy_ref, M * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&dy_m16, M * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), K * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (int dt : {MXW_DTYPE_IQ3_300, MXW_DTYPE_CF3_300}) {
+            HostDevMatrix mat, mat_m16, up, up_m16;
+            fill_random_matrix(mat, dt, M, K, rng);
+            make_meta16_copy(mat, mat_m16);
+            mxw_cuda::V3WeightView vm = mat_m16.view();
+            vm.meta16_packed = true;
+
+            CUDA_CHECK(mxw_cuda::gemv_v3_f32(mat.view(), dx, nullptr, nullptr, dy_ref, M, K));
+            CUDA_CHECK(mxw_cuda::gemv_v3_f32(vm,         dx, nullptr, nullptr, dy_m16, M, K));
+            std::vector<float> r0(M), r1(M);
+            CUDA_CHECK(cudaMemcpy(r0.data(), dy_ref, M * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(r1.data(), dy_m16, M * 4, cudaMemcpyDeviceToHost));
+            float err = max_abs_diff(r0, r1);
+            std::printf("  meta16 GEMV %-10s max_abs_err=%.2e [%s]\n", dtype_name(dt), err, err < 1e-4f ? "PASS" : "FAIL");
+            if (!(err < 1e-4f)) ok = false;
+
+            fill_random_matrix(up, dt, M, K, rng);
+            make_meta16_copy(up, up_m16);
+            mxw_cuda::V3WeightView um = up_m16.view();
+            um.meta16_packed = true;
+            CUDA_CHECK(mxw_cuda::gateup_swiglu_v3_f32(mat.view(), up.view(), dx, nullptr, dy_ref, M, K));
+            CUDA_CHECK(mxw_cuda::gateup_swiglu_v3_f32(vm,         um,        dx, nullptr, dy_m16, M, K));
+            CUDA_CHECK(cudaMemcpy(r0.data(), dy_ref, M * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(r1.data(), dy_m16, M * 4, cudaMemcpyDeviceToHost));
+            err = max_abs_diff(r0, r1);
+            std::printf("  meta16 GateUp %-8s max_abs_err=%.2e [%s]\n", dtype_name(dt), err, err < 1e-4f ? "PASS" : "FAIL");
+            if (!(err < 1e-4f)) ok = false;
+        }
+        cudaFree(dx); cudaFree(dy_ref); cudaFree(dy_m16);
+    }
+
+    // 2. Fused Split-Down (Q4_K32 [M, 2048] + CF3_300 [M, 7168], meta16) parity
+    {
+        const int M = 256, K_hi = 2048, K_lo = 7168, K_tot = K_hi + K_lo;
+        HostDevMatrix w_hi, w_lo, w_lo_m16;
+        fill_random_matrix(w_hi, MXW_DTYPE_Q4_K32,  M, K_hi, rng);
+        fill_random_matrix(w_lo, MXW_DTYPE_CF3_300, M, K_lo, rng);
+        make_meta16_copy(w_lo, w_lo_m16);
+        mxw_cuda::V3WeightView v_lo_m16 = w_lo_m16.view();
+        v_lo_m16.meta16_packed = true;
+
+        std::vector<float> hx(K_tot), hres(M);
+        for (int i = 0; i < K_tot; ++i) hx[i] = rng.f32(-1.0f, 1.0f);
+        for (int i = 0; i < M; ++i)     hres[i] = rng.f32(-1.0f, 1.0f);
+        float *dx, *dres, *dy_ref, *dy_fused;
+        CUDA_CHECK(cudaMalloc(&dx, K_tot * 4));
+        CUDA_CHECK(cudaMalloc(&dres, M * 4));
+        CUDA_CHECK(cudaMalloc(&dy_ref, M * 4));
+        CUDA_CHECK(cudaMalloc(&dy_fused, M * 4));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), K_tot * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dres, hres.data(), M * 4, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(mxw_cuda::gemv_v3_f32(w_hi.view(), dx,        nullptr, dres,   dy_ref, M, K_hi));
+        CUDA_CHECK(mxw_cuda::gemv_v3_f32(w_lo.view(), dx + K_hi, nullptr, dy_ref, dy_ref, M, K_lo));
+        CUDA_CHECK(mxw_cuda::gemv_split_down_v3_f32(w_hi.view(), v_lo_m16, dx, dres, dy_fused, M, K_hi, K_lo));
+
+        std::vector<float> r0(M), r1(M);
+        CUDA_CHECK(cudaMemcpy(r0.data(), dy_ref,   M * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(r1.data(), dy_fused, M * 4, cudaMemcpyDeviceToHost));
+        float err = max_abs_diff(r0, r1);
+        std::printf("  Split-Down Q4+CF3(m16) max_abs_err=%.2e [%s]\n", err, err < 1e-4f ? "PASS" : "FAIL");
+        if (!(err < 1e-4f)) ok = false;
+        cudaFree(dx); cudaFree(dres); cudaFree(dy_ref); cudaFree(dy_fused);
+    }
+
+    // 3. Fused SSM in_qkv (Q4_K32) + Conv1d(k=4) + SiLU parity
+    {
+        const int M = 256, K = 2560;
+        HostDevMatrix w_qkv;
+        fill_random_matrix(w_qkv, MXW_DTYPE_Q4_K32, M, K, rng);
+        std::vector<float> hx(K), hcw(M * 4), hcb(M), hst(M * 3);
+        for (int i = 0; i < K; ++i)     hx[i]  = rng.f32(-1.0f, 1.0f);
+        for (int i = 0; i < M * 4; ++i) hcw[i] = rng.f32(-0.5f, 0.5f);
+        for (int i = 0; i < M; ++i)     hcb[i] = rng.f32(-0.2f, 0.2f);
+        for (int i = 0; i < M * 3; ++i) hst[i] = rng.f32(-1.0f, 1.0f);
+
+        float *dx, *dcw, *dcb, *dst, *dy_raw, *dy_fused;
+        CUDA_CHECK(cudaMalloc(&dx, K * 4));
+        CUDA_CHECK(cudaMalloc(&dcw, M * 4 * 4));
+        CUDA_CHECK(cudaMalloc(&dcb, M * 4));
+        CUDA_CHECK(cudaMalloc(&dst, M * 3 * 4));
+        CUDA_CHECK(cudaMalloc(&dy_raw, M * 4));
+        CUDA_CHECK(cudaMalloc(&dy_fused, M * 4));
+        CUDA_CHECK(cudaMemcpy(dx,  hx.data(),  K * 4,     cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dcw, hcw.data(), M * 4 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dcb, hcb.data(), M * 4,     cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dst, hst.data(), M * 3 * 4, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(mxw_cuda::gemv_v3_f32(w_qkv.view(), dx, nullptr, nullptr, dy_raw, M, K));
+        std::vector<float> hraw(M), href_out(M), href_st(M * 3);
+        CUDA_CHECK(cudaMemcpy(hraw.data(), dy_raw, M * 4, cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            float s0 = hst[0 * M + m], s1 = hst[1 * M + m], s2 = hst[2 * M + m];
+            float u = hcb[m] + hcw[m * 4 + 0] * s0 + hcw[m * 4 + 1] * s1 + hcw[m * 4 + 2] * s2 + hcw[m * 4 + 3] * hraw[m];
+            href_out[m] = u / (1.0f + std::exp(-u));
+            href_st[0 * M + m] = s1;
+            href_st[1 * M + m] = s2;
+            href_st[2 * M + m] = hraw[m];
+        }
+
+        CUDA_CHECK(mxw_cuda::gemv_q4_conv1d_silu_k4_v3_f32(w_qkv.view(), dx, dcw, dcb, dst, dy_fused, M, K));
+        std::vector<float> hout(M), hst_out(M * 3);
+        CUDA_CHECK(cudaMemcpy(hout.data(),    dy_fused, M * 4,     cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hst_out.data(), dst,      M * 3 * 4, cudaMemcpyDeviceToHost));
+        float err_o = max_abs_diff(href_out, hout);
+        float err_s = max_abs_diff(href_st,  hst_out);
+        std::printf("  Q4+Conv1d+SiLU         out_err=%.2e state_err=%.2e [%s]\n",
+                    err_o, err_s, (err_o < 1e-4f && err_s < 1e-4f) ? "PASS" : "FAIL");
+        if (!(err_o < 1e-4f && err_s < 1e-4f)) ok = false;
+        cudaFree(dx); cudaFree(dcw); cudaFree(dcb); cudaFree(dst); cudaFree(dy_raw); cudaFree(dy_fused);
+    }
+
+    // 4. Microbenchmarks for v4.2-dense hot kernels
+    {
+        cudaEvent_t ev0, ev1;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+        auto bench = [&](const char* label, double bytes, auto fn) {
+            for (int i = 0; i < 3; ++i) fn();
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev0));
+            for (int i = 0; i < 10; ++i) fn();
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            ms /= 10.0f;
+            std::printf("  %-36s %6.3f ms   %5.2f GB/s\n", label, ms, (bytes / 1e9) / (ms / 1e3));
+        };
+
+        // GateUp IQ3_300 meta16 [9216, 2560]
+        {
+            const int M = 9216, K = 2560;
+            HostDevMatrix g, u, gm, um;
+            fill_random_matrix(g, MXW_DTYPE_IQ3_300, M, K, rng);
+            fill_random_matrix(u, MXW_DTYPE_IQ3_300, M, K, rng);
+            make_meta16_copy(g, gm); make_meta16_copy(u, um);
+            mxw_cuda::V3WeightView vg = gm.view(), vu = um.view();
+            vg.meta16_packed = true; vu.meta16_packed = true;
+            float *dx, *dy;
+            CUDA_CHECK(cudaMalloc(&dx, K * 4)); CUDA_CHECK(cudaMalloc(&dy, M * 4));
+            CUDA_CHECK(cudaMemset(dx, 0, K * 4));
+            const double bytes = 2.0 * static_cast<double>(gm.h0.size() + gm.h1.size());
+            bench("GateUp B=1 IQ3_300 meta16 [9216x2560]", bytes, [&]() {
+                mxw_cuda::gateup_swiglu_v3_f32(vg, vu, dx, nullptr, dy, M, K);
+            });
+            cudaFree(dx); cudaFree(dy);
+        }
+        // Split-Down [2560, 2048+7168]
+        {
+            const int M = 2560, K_hi = 2048, K_lo = 7168;
+            HostDevMatrix wh, wl, wlm;
+            fill_random_matrix(wh, MXW_DTYPE_Q4_K32,  M, K_hi, rng);
+            fill_random_matrix(wl, MXW_DTYPE_CF3_300, M, K_lo, rng);
+            make_meta16_copy(wl, wlm);
+            mxw_cuda::V3WeightView vlm = wlm.view(); vlm.meta16_packed = true;
+            float *dx, *dy;
+            CUDA_CHECK(cudaMalloc(&dx, (K_hi + K_lo) * 4)); CUDA_CHECK(cudaMalloc(&dy, M * 4));
+            CUDA_CHECK(cudaMemset(dx, 0, (K_hi + K_lo) * 4));
+            CUDA_CHECK(cudaMemset(dy, 0, M * 4));
+            const double bytes = static_cast<double>(wh.h0.size() + wh.h1.size() + wlm.h0.size() + wlm.h1.size());
+            bench("Split-Down B=1 Q4+CF3(m16) [2560x9216]", bytes, [&]() {
+                mxw_cuda::gemv_split_down_v3_f32(wh.view(), vlm, dx, dy, dy, M, K_hi, K_lo);
+            });
+            cudaFree(dx); cudaFree(dy);
+        }
+        CUDA_CHECK(cudaEventDestroy(ev0));
+        CUDA_CHECK(cudaEventDestroy(ev1));
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1106,6 +1319,7 @@ int main() {
     ok = test_gemv_and_swiglu_b1(rng) && ok;
     ok = test_multi_gemv_and_swiglu(rng) && ok;
     ok = test_gemm_and_tiered_lmhead(rng) && ok;
+    ok = test_v42_dense_features(rng) && ok;
     if (ok) run_benchmarks(rng);
     std::printf("\n=== test_cuda_kernels_v3: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;

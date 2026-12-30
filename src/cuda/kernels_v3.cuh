@@ -12,11 +12,24 @@ namespace mxw_cuda {
 struct V3WeightView {
     int         dtype;       // MxwDtype (FP32, FP16, IQ3_300, NF3_K32, Q4_K32, Q5_K32, Q5_S32_F16, TIERED_VOCAB, CF3_300, CF3_K32, TIERED_VOCAB_V4)
     const void* p0;          // Plane 0: data / qs / lo4 / lo2 / idx_sign0 / base for TIERED_VOCAB*
-    const void* p1;          // Plane 1: scales / kscales / uf_kscales (nullptr for FP32, FP16, TIERED_VOCAB*)
-    const void* p2;          // Plane 2: aux (hi1 / W2 / p2 / lut[512]+signs123; nullptr if unused)
+    const void* p1;          // Plane 1: scales / kscales / uf_kscales (or meta16[num_sb] when meta16_packed)
+    const void* p2;          // Plane 2: aux (hi1 / W2 / p2 / lut[512]+signs123; lut[512]+meta16 when IQ3_300 meta16_packed)
     int         tier_h_rows; // Tier-H row count (used for TIERED_VOCAB / TIERED_VOCAB_V4)
     int         tier_m_rows; // Tier-M row count (used only for TIERED_VOCAB_V4)
+    bool        meta16_packed = false; // True when IQ3_300 / CF3_300 / TIERED_VOCAB_V4 Tier-L metadata is packed as uint4{aux0, aux1, aux2, ksc}
 };
+
+// Host helper: repacks SoA metadata (p1_scales[num_sb], p2_aux3[num_sb*3]) into
+// contiguous 16-byte-aligned uint4 meta16[num_sb] = {aux0, aux1, aux2, scale}.
+inline void repack_meta16_host(const uint32_t* p1_scales, const uint32_t* p2_aux3,
+                               uint32_t* out_meta16, size_t num_sb) {
+    for (size_t sb = 0; sb < num_sb; ++sb) {
+        out_meta16[sb * 4 + 0] = p2_aux3[sb * 3 + 0];
+        out_meta16[sb * 4 + 1] = p2_aux3[sb * 3 + 1];
+        out_meta16[sb * 4 + 2] = p2_aux3[sb * 3 + 2];
+        out_meta16[sb * 4 + 3] = p1_scales[sb];
+    }
+}
 
 // ============================================================================
 // 1. Zero-Centered RMSNorm ((1.0f + w[i])) & Residual Helpers
@@ -56,6 +69,17 @@ cudaError_t gemv_pair_v3_f32(const V3WeightView& w0, const V3WeightView& w1,
 cudaError_t gateup_swiglu_v3_f32(const V3WeightView& gate_w, const V3WeightView& up_w,
                                  const float* x, const float* norm_w, float* out,
                                  int M, int K, float eps = 1e-6f, cudaStream_t st = 0);
+
+// Fused Split-Down GEMV (B = 1): y[row] = resid[row] + (W_hi[Q4_K32] * x[0..K_hi) + W_lo[CF3_300] * x[K_hi..K_hi+K_lo))
+cudaError_t gemv_split_down_v3_f32(const V3WeightView& w_hi, const V3WeightView& w_lo,
+                                   const float* x, const float* resid, float* y,
+                                   int M, int K_hi, int K_lo, cudaStream_t st = 0);
+
+// Fused SSM in_qkv (Q4_K32) + Causal Conv1d (k=4) + SiLU for B = 1 decode.
+cudaError_t gemv_q4_conv1d_silu_k4_v3_f32(const V3WeightView& w_qkv, const float* x,
+                                          const float* conv_w, const float* conv_bias,
+                                          float* conv_state, float* out_qkv,
+                                          int M, int K, cudaStream_t st = 0);
 
 // ============================================================================
 // 4. Multi-Vector SpecDec GEMV (B in {2, 3, 4}) for K in {2560, 4096, 9216, ...}
