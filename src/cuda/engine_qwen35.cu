@@ -368,6 +368,54 @@ public:
             act_bytes += pslab_bytes;
         }
 
+        // GPU-resident hybrid drafter (history ring + optional 4.00 MiB MXNG table)
+        std::string ngram_path;
+        mxw_cuda::MxngHeader ng_hdr{};
+        bool has_ngram_table = false;
+        if (V_ >= 248000) {
+            const char* env_ng = std::getenv("MXW_NGRAM_PATH");
+            std::vector<std::string> candidates;
+            if (env_ng != nullptr) {
+                if (env_ng[0] != '\0' && std::strcmp(env_ng, "0") != 0 && std::strcmp(env_ng, "off") != 0) {
+                    candidates.emplace_back(env_ng);
+                }
+            } else {
+                const size_t slash = path.find_last_of("/\\");
+                if (slash != std::string::npos) {
+                    candidates.push_back(path.substr(0, slash + 1) + "qwen35-4b-ngram.mxng");
+                }
+                candidates.emplace_back("artifacts/qwen35-4b-ngram.mxng");
+            }
+            for (const std::string& cand : candidates) {
+                FILE* nf = std::fopen(cand.c_str(), "rb");
+                if (!nf) continue;
+                bool ok_ng = false;
+                if (fseeko(nf, 0, SEEK_END) == 0) {
+                    const off_t nsz = ftello(nf);
+                    if (nsz == static_cast<off_t>(mxw_cuda::kMxngFileBytes) && fseeko(nf, 0, SEEK_SET) == 0) {
+                        if (std::fread(&ng_hdr, 1, sizeof(ng_hdr), nf) == sizeof(ng_hdr) &&
+                            ng_hdr.magic == mxw_cuda::kMxngMagic &&
+                            ng_hdr.version == mxw_cuda::kMxngVersion &&
+                            ng_hdr.num_buckets == mxw_cuda::kMxngNumBuckets &&
+                            ng_hdr.ways == mxw_cuda::kMxngWays) {
+                            ok_ng = true;
+                        }
+                    }
+                }
+                std::fclose(nf);
+                if (ok_ng) {
+                    ngram_path = cand;
+                    has_ngram_table = true;
+                    break;
+                }
+            }
+        }
+        act_bytes += au((static_cast<size_t>(max_seq_) + 8u) * sizeof(uint32_t)); // d_draft_hist_
+        act_bytes += au(4u * sizeof(uint32_t));                                  // d_draft_out_
+        if (has_ngram_table) {
+            act_bytes += au(mxw_cuda::kMxngTableBytes);                          // d_ngram_buckets_ (4.00 MiB)
+        }
+
         const size_t total_arena_bytes = weights_bytes + kv_bytes + state_region_bytes_ + act_bytes;
 
         // ---- Single cudaMalloc for the entire engine ----
@@ -891,6 +939,35 @@ public:
         seen_stamp_.assign(V_, 0u);
         seen_epoch_ = 1u;
 
+        // GPU-resident hybrid drafter buffers (inside Single-Arena)
+        d_draft_hist_ = static_cast<uint32_t*>(arena_.alloc((static_cast<size_t>(max_seq_) + 8u) * sizeof(uint32_t)));
+        d_draft_out_  = static_cast<uint32_t*>(arena_.alloc(4u * sizeof(uint32_t)));
+        if (!d_draft_hist_ || !d_draft_out_) { set_err(err, "arena overflow (drafter)"); return false; }
+        d_ngram_buckets_    = nullptr;
+        ngram_buckets_mask_ = 0u;
+        ngram_active_vocab_ = static_cast<uint32_t>(valid_vocab_ > 0 ? valid_vocab_ : V_);
+        if (has_ngram_table) {
+            d_ngram_buckets_ = static_cast<uint2*>(arena_.alloc(mxw_cuda::kMxngTableBytes));
+            if (!d_ngram_buckets_) { set_err(err, "arena overflow (ngram table)"); return false; }
+            mxw_cuda::PinnedStaging ng_stage;
+            CK35(ng_stage.init(), "PinnedStaging init (mxng)");
+            FILE* nf = std::fopen(ngram_path.c_str(), "rb");
+            if (!nf || fseeko(nf, static_cast<off_t>(mxw_cuda::kMxngHeaderBytes), SEEK_SET) != 0 ||
+                std::fread(ng_stage.half(0), 1, mxw_cuda::kMxngTableBytes, nf) != mxw_cuda::kMxngTableBytes) {
+                if (nf) std::fclose(nf);
+                set_err(err, "failed to read MXNG table payload");
+                return false;
+            }
+            std::fclose(nf);
+            CK35(cudaMemcpyAsync(d_ngram_buckets_, ng_stage.half(0), mxw_cuda::kMxngTableBytes,
+                                 cudaMemcpyHostToDevice, stream_), "H2D MXNG table");
+            CK35(cudaStreamSynchronize(stream_), "H2D MXNG sync");
+            ngram_buckets_mask_ = ng_hdr.num_buckets - 1u;
+            if (ng_hdr.active_vocab > 0u && ng_hdr.active_vocab <= static_cast<uint32_t>(V_)) {
+                ngram_active_vocab_ = ng_hdr.active_vocab;
+            }
+        }
+
         // Memory breakdown (kv_cache_bytes includes KV cache + 50.25 MiB active SSM state)
         mem_.weights_bytes     = weights_bytes;
         mem_.kv_cache_bytes    = kv_bytes + state_region_bytes_;
@@ -915,6 +992,8 @@ public:
                 prefill(ptoks.data(), 33, 0, nullptr);
                 reset_kv_cache();
             }
+            uint32_t dummy_drafts[3] = {0u, 0u, 0u};
+            (void)draft_tokens(0u, 3, 0, dummy_drafts);
         }
         CK35(cudaStreamSynchronize(stream_), "load sync");
         return true;
@@ -932,6 +1011,8 @@ public:
             cudaMemsetAsync(d_sample_scratch_, 0, sizeof(mxw_cuda::SampleScratch), stream_);
         }
         history_len_ = 0;
+        draft_hist_start_ = 0u;
+        draft_hist_len_   = 0u;
         pen_unique_count_ = 0;
         pen_synced_count_ = 0;
         pen_dirty_ = true;
@@ -1190,8 +1271,10 @@ public:
 
         const uint32_t* h_src = reinterpret_cast<const uint32_t*>(src);
         std::memcpy(h_history_.data(), h_src, expected_hist_bytes);
-        history_len_ = static_cast<int>(seq_len);
-        pen_dirty_   = true;
+        history_len_      = static_cast<int>(seq_len);
+        draft_hist_start_ = seq_len;
+        draft_hist_len_   = seq_len;
+        pen_dirty_        = true;
         return true;
     }
 
@@ -1299,6 +1382,13 @@ public:
             logits_valid_ = false;
         }
         record_token(token, pos);
+        if (d_draft_hist_ && h_tokens_) {
+            h_tokens_[pos] = token;
+            CK35(cudaMemcpyAsync(d_draft_hist_ + pos, h_tokens_ + pos, sizeof(uint32_t),
+                                 cudaMemcpyHostToDevice, st), "H2D draft_hist token");
+            if (pos == 0u) draft_hist_start_ = 0u;
+            draft_hist_len_ = pos + 1u;
+        }
         return true;
     }
 
@@ -1339,6 +1429,12 @@ public:
         std::memcpy(h_tokens_, tokens, count * sizeof(uint32_t));
         CK35(cudaMemcpyAsync(d_ptok_, h_tokens_, count * sizeof(uint32_t),
                              cudaMemcpyHostToDevice, st), "H2D prefill tokens");
+        if (d_draft_hist_) {
+            CK35(cudaMemcpyAsync(d_draft_hist_ + start_pos, h_tokens_, count * sizeof(uint32_t),
+                                 cudaMemcpyHostToDevice, st), "H2D draft_hist prefill");
+            if (start_pos == 0u) draft_hist_start_ = 0u;
+            draft_hist_len_ = start_pos + static_cast<uint32_t>(count);
+        }
 
         for (size_t off = 0; off < count; ) {
             const int C = static_cast<int>(std::min<size_t>(count - off, static_cast<size_t>(prefill_chunk_)));
@@ -1565,6 +1661,12 @@ public:
 
         namespace K = mxw_cuda;
         cudaStream_t st = stream_;
+        if (d_draft_hist_ && h_tokens_) {
+            std::memcpy(h_tokens_ + pos, tokens, static_cast<size_t>(B) * sizeof(uint32_t));
+            CK35(cudaMemcpyAsync(d_draft_hist_ + pos, h_tokens_ + pos,
+                                 static_cast<size_t>(B) * sizeof(uint32_t),
+                                 cudaMemcpyHostToDevice, st), "H2D draft_hist verify");
+        }
 
         if (penalties_active) {
             int base_n = 0;
@@ -1695,6 +1797,8 @@ public:
         for (int i = 0; i < n_commit; ++i) {
             record_token(verify_tokens_[i], static_cast<uint32_t>(verify_pos_ + i));
         }
+        if (verify_pos_ == 0) draft_hist_start_ = 0u;
+        draft_hist_len_ = static_cast<uint32_t>(verify_pos_ + n_commit);
         sample_counter_ = verify_base_counter_ +
                           ((verify_was_stochastic_ && commit_sampled) ? static_cast<uint64_t>(n_commit) : 0ull);
         verify_pending_ = false;
@@ -1722,6 +1826,34 @@ public:
                              cudaMemcpyDeviceToHost, stream_), "D2H verify logits");
         CK35(cudaStreamSynchronize(stream_), "verify logits sync");
         return true;
+    }
+
+    int draft_tokens(uint32_t next_tok,
+                     int max_draft,
+                     int accept_streak,
+                     uint32_t* out_drafts) override {
+        if (!loaded_ || !out_drafts || max_draft < 1 || !d_draft_hist_ || !d_draft_out_ || !h_scalar_) {
+            return 0;
+        }
+        if (max_draft > 3) max_draft = 3;
+        const cudaError_t e1 = mxw_cuda::specdec_draft_gpu_v3(
+            d_draft_hist_, draft_hist_start_, draft_hist_len_, next_tok,
+            d_ngram_buckets_, ngram_buckets_mask_, ngram_active_vocab_,
+            max_draft, accept_streak, d_draft_out_, stream_);
+        if (e1 != cudaSuccess) return 0;
+        if (cudaMemcpyAsync(h_scalar_, d_draft_out_, 4u * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+            return 0;
+        }
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return 0;
+        const uint32_t* h_out = reinterpret_cast<const uint32_t*>(h_scalar_);
+        int nd = static_cast<int>(h_out[0]);
+        if (nd < 0) nd = 0;
+        if (nd > max_draft) nd = max_draft;
+        for (int i = 0; i < nd; ++i) {
+            out_drafts[i] = h_out[1 + i];
+        }
+        return nd;
     }
 
 private:
@@ -1957,6 +2089,15 @@ private:
     float* d_vq_ = nullptr, *d_vgate_ = nullptr, *d_vk_ = nullptr, *d_vv_ = nullptr, *d_vattn_ = nullptr;
     float* d_vpart_o_ = nullptr, *d_vpart_m_ = nullptr, *d_vpart_l_ = nullptr;
     float* d_vffn_ = nullptr, *d_vlogits_ = nullptr;
+
+    // GPU-resident hybrid drafter (Single-Arena)
+    uint32_t* d_draft_hist_       = nullptr;
+    uint32_t* d_draft_out_        = nullptr;
+    uint2*    d_ngram_buckets_    = nullptr;
+    uint32_t  ngram_buckets_mask_ = 0u;
+    uint32_t  ngram_active_vocab_ = 0u;
+    uint32_t  draft_hist_start_   = 0u;
+    uint32_t  draft_hist_len_     = 0u;
 
     // Tokens, penalties, sampling
     uint32_t* d_ptok_ = nullptr, *d_pen_tokens_ = nullptr;

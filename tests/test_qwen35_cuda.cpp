@@ -218,7 +218,7 @@ std::vector<uint32_t> run_specdec_gen(mxw::InferenceEngine& eng,
         const int rem_pos = static_cast<int>(8191u - pos);
         const int max_d = std::min<int>({static_cast<int>(mxw::PromptLookupDrafter::kMaxDrafts),
                                          rem_gen - 1, rem_pos - 1});
-        const int nd = (max_d >= 1) ? drafter.draft_next(cur, stops, max_d, accept_streak, greedy_like, drafts, /*high_verify_cost=*/true) : 0;
+        const int nd = (max_d >= 1) ? eng.draft_tokens(cur, max_d, accept_streak, drafts) : 0;
 
         if (nd == 0) {
             drafter.push(cur);

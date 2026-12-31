@@ -2057,6 +2057,217 @@ cudaError_t attention_prefill_d256_f32_v3(const float* q,
 }
 
 // ============================================================================
+// Part B.5: GPU-Resident Hybrid SpecDec Drafter (Suffix-Scan + 4-Way MXNG)
+// ============================================================================
+
+__device__ __forceinline__ uint32_t draft_seq_get(const uint32_t* __restrict__ d_hist,
+                                                  uint32_t hist_start,
+                                                  uint32_t L,
+                                                  uint32_t next_tok,
+                                                  uint32_t idx) {
+    return (idx + 1u == L) ? next_tok : __ldg(&d_hist[hist_start + idx]);
+}
+
+__device__ __forceinline__ bool ngram_probe_warp0(const uint2* __restrict__ d_ngram_buckets,
+                                                  uint32_t num_buckets_mask,
+                                                  uint32_t active_vocab,
+                                                  const uint32_t* __restrict__ s_tail,
+                                                  uint32_t tail_len,
+                                                  int lane,
+                                                  uint32_t& out_tok,
+                                                  uint32_t& out_conf) {
+    bool hit = false;
+    uint32_t cand_val = 0u;
+    if (lane < 12) { // orders 5, 4, 3 only (order 2 disabled in Stage 2)
+        const uint32_t order = 5u - static_cast<uint32_t>(lane >> 2);
+        const uint32_t way   = static_cast<uint32_t>(lane & 3);
+        if (tail_len >= order) {
+            uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(order) * 0xBF58476D1CE4E5B9ULL);
+            const uint32_t base = tail_len - order;
+            for (uint32_t i = 0u; i < order; ++i) {
+                const uint32_t tok = s_tail[base + i];
+                h ^= static_cast<uint64_t>(tok) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+                h *= 0x94D049BB133111EBULL;
+                h ^= (h >> 31);
+            }
+            const uint32_t bucket = static_cast<uint32_t>(h) & num_buckets_mask;
+            const uint32_t key_fp = static_cast<uint32_t>(h >> 32) | 1u;
+            const uint2 slot = __ldg(&d_ngram_buckets[(bucket << 2) + way]);
+            if (slot.x == key_fp) {
+                const uint32_t tok_id = slot.y & 0x3FFFFu;
+                if (tok_id < active_vocab) {
+                    hit = true;
+                    cand_val = slot.y;
+                }
+            }
+        }
+    }
+    const unsigned mask = __ballot_sync(0xFFFFFFFFu, hit);
+    if (mask == 0u) return false;
+    const int winner_lane = __ffs(static_cast<int>(mask)) - 1;
+    const uint32_t win_val = __shfl_sync(0xFFFFFFFFu, cand_val, winner_lane);
+    out_tok  = win_val & 0x3FFFFu;
+    out_conf = (win_val >> 18) & 0xFFu;
+    return true;
+}
+
+__global__ void __launch_bounds__(256, 1)
+k_specdec_draft_gpu(const uint32_t* __restrict__ d_hist,
+                    uint32_t hist_start,
+                    uint32_t hist_len,
+                    uint32_t next_tok,
+                    const uint2* __restrict__ d_ngram_buckets,
+                    uint32_t num_buckets_mask,
+                    uint32_t active_vocab,
+                    int max_draft,
+                    int accept_streak,
+                    uint32_t* __restrict__ d_out) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (max_draft < 1) {
+        if (tid == 0) d_out[0] = 0u;
+        return;
+    }
+    if (max_draft > 3) max_draft = 3;
+
+    const uint32_t L = (hist_len >= hist_start) ? ((hist_len - hist_start) + 1u) : 1u;
+
+    __shared__ uint32_t s_best[8];
+    __shared__ uint32_t s_tail[8]; // last <= 5 tokens + up to 2 virtual drafts
+
+    // Stage 1: Parallel GPU History-Suffix-Scan over seq[0 .. L-2]
+    uint32_t best_score = 0u;
+    if (L >= 3u) {
+        const uint32_t q0 = next_tok;
+        const uint32_t q1 = __ldg(&d_hist[hist_start + L - 2u]);
+        const uint32_t q2 = (L >= 3u) ? __ldg(&d_hist[hist_start + L - 3u]) : 0xFFFFFFFFu;
+        const uint32_t q3 = (L >= 4u) ? __ldg(&d_hist[hist_start + L - 4u]) : 0xFFFFFFFFu;
+
+        // pos is the end index of the candidate suffix in seq[0..L-2], so seq[pos+1] exists.
+        for (uint32_t pos = static_cast<uint32_t>(tid); pos + 1u < L; pos += 256u) {
+            if (__ldg(&d_hist[hist_start + pos]) != q0) continue;
+            if (pos == 0u || __ldg(&d_hist[hist_start + pos - 1u]) != q1) continue;
+            uint32_t mlen = 2u;
+            if (pos >= 2u && L >= 3u && __ldg(&d_hist[hist_start + pos - 2u]) == q2) {
+                mlen = 3u;
+                if (pos >= 3u && L >= 4u && __ldg(&d_hist[hist_start + pos - 3u]) == q3) {
+                    mlen = 4u;
+                }
+            }
+            const uint32_t score = (mlen << 24) | (pos & 0x00FFFFFFu);
+            if (score > best_score) best_score = score;
+        }
+    }
+
+    // Warp reduction for max best_score
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const uint32_t other = __shfl_down_sync(0xFFFFFFFFu, best_score, offset);
+        if (other > best_score) best_score = other;
+    }
+    if (lane == 0) s_best[warp] = best_score;
+    __syncthreads();
+
+    if (warp != 0) return;
+
+    uint32_t win_score = (lane < 8) ? s_best[lane] : 0u;
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        const uint32_t other = __shfl_down_sync(0xFFFFFFFFu, win_score, offset);
+        if (other > win_score) win_score = other;
+    }
+    win_score = __shfl_sync(0xFFFFFFFFu, win_score, 0);
+
+    const uint32_t best_len = win_score >> 24;
+    const uint32_t best_pos = win_score & 0x00FFFFFFu;
+
+    uint32_t nd = 0u;
+    uint32_t d0 = 0u, d1 = 0u, d2 = 0u;
+
+    if (best_len >= 3u || (best_len == 2u && accept_streak > 0)) {
+        if (lane == 0) {
+            for (int d = 0; d < max_draft; ++d) {
+                const uint32_t idx = best_pos + 1u + static_cast<uint32_t>(d);
+                if (idx >= L) break;
+                const uint32_t tok = draft_seq_get(d_hist, hist_start, L, next_tok, idx);
+                if (tok >= active_vocab) break;
+                if (nd == 0u) d0 = tok;
+                else if (nd == 1u) d1 = tok;
+                else d2 = tok;
+                ++nd;
+            }
+        }
+        nd = __shfl_sync(0xFFFFFFFFu, nd, 0);
+        if (nd > 0u) {
+            if (lane == 0) {
+                d_out[0] = nd;
+                d_out[1] = d0;
+                d_out[2] = d1;
+                d_out[3] = d2;
+            }
+            return;
+        }
+    }
+
+    // Stage 2: Parallel 4-Way N-Gram Lookup in VRAM (if table loaded and Stage 1 found nothing)
+    // High-precision gating: orders {5,4,3} only, max 2 drafts (B <= 3; B=4 exclusive to Stage 1).
+    if (d_ngram_buckets != nullptr && L >= 3u) {
+        const uint32_t tail_len = (L < 5u) ? L : 5u;
+        if (lane < static_cast<int>(tail_len)) {
+            s_tail[lane] = draft_seq_get(d_hist, hist_start, L, next_tok, L - tail_len + static_cast<uint32_t>(lane));
+        }
+        __syncwarp();
+
+        uint32_t tok0 = 0u, conf0 = 0u;
+        if (ngram_probe_warp0(d_ngram_buckets, num_buckets_mask, active_vocab,
+                              s_tail, tail_len, lane, tok0, conf0) &&
+            conf0 >= 166u) {
+            nd = 1u;
+            d0 = tok0;
+
+            if (max_draft >= 2) {
+                if (lane == 0) s_tail[tail_len] = tok0;
+                __syncwarp();
+                uint32_t tok1 = 0u, conf1 = 0u;
+                if (ngram_probe_warp0(d_ngram_buckets, num_buckets_mask, active_vocab,
+                                      s_tail, tail_len + 1u, lane, tok1, conf1) &&
+                    conf1 >= 191u &&
+                    (conf0 * conf1) >= (255u * 140u) &&
+                    !(tok1 == tok0 && tok0 == next_tok)) {
+                    nd = 2u;
+                    d1 = tok1;
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        d_out[0] = nd;
+        d_out[1] = d0;
+        d_out[2] = d1;
+        d_out[3] = d2;
+    }
+}
+
+cudaError_t specdec_draft_gpu_v3(const uint32_t* d_hist,
+                                 uint32_t hist_start,
+                                 uint32_t hist_len,
+                                 uint32_t next_tok,
+                                 const uint2* d_ngram_buckets,
+                                 uint32_t num_buckets_mask,
+                                 uint32_t active_vocab,
+                                 int max_draft,
+                                 int accept_streak,
+                                 uint32_t* d_out,
+                                 cudaStream_t st) {
+    k_specdec_draft_gpu<<<1, 256, 0, st>>>(
+        d_hist, hist_start, hist_len, next_tok,
+        d_ngram_buckets, num_buckets_mask, active_vocab,
+        max_draft, accept_streak, d_out);
+    return cudaGetLastError();
+}
+
+// ============================================================================
 // Part C: Kernel Attributes, Spill & Occupancy Verification
 // ============================================================================
 
@@ -2094,6 +2305,7 @@ int qwen35_kernels_check_attrs(bool verbose,
         {"attn_verify_d256_f32_b4",         (const void*)k_attention_verify_d256<false, 4>,           128, 0},
         {"attn_prefill_d256_hybrid",        (const void*)k_attention_prefill_d256<true>,              256, 0},
         {"attn_prefill_d256_f32",           (const void*)k_attention_prefill_d256<false>,             256, 0},
+        {"specdec_draft_gpu",               (const void*)k_specdec_draft_gpu,                         256, 0},
     };
 
     size_t max_local = 0;
