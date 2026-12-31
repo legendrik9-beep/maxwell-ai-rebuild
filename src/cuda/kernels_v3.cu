@@ -3395,43 +3395,89 @@ __device__ __forceinline__ void dequant_16_to_As128(float (&As)[32][128],
 #pragma unroll
             for (int i = 0; i < 16; ++i) As[k_base + i][col_st] = 0.0f;
         }
+    } else if constexpr (DTYPE == MXW_DTYPE_Q5_K32 || DTYPE == MXW_DTYPE_Q5_S32_F16) {
+        const uint2* lo4_2 = static_cast<const uint2*>(p0);
+        const uint32_t* hi1 = static_cast<const uint32_t*>(p2);
+        float sc_even = 0.0f;
+        uint32_t hb_even = 0u;
+        uint2 w2 = make_uint2(0u, 0u);
+        if (m_valid) {
+            w2 = __ldg(&lo4_2[bi * 2 + half]);
+            if (half == 0) {
+                if constexpr (DTYPE == MXW_DTYPE_Q5_K32) {
+                    sc_even = k32_subscale(__ldg(&static_cast<const uint32_t*>(p1)[sb_idx]), sub);
+                } else {
+                    sc_even = fp16_u16_to_f32(__ldg(&static_cast<const uint16_t*>(p1)[bi]));
+                }
+                hb_even = __ldg(&hi1[bi]);
+            }
+        }
+        const float sc = __shfl_sync(0xffffffffu, sc_even, lane & ~1);
+        const uint32_t hb = __shfl_sync(0xffffffffu, hb_even, lane & ~1) >> (half * 16);
+        if (m_valid) {
+            const float M = 8388624.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t q0 = ((w2.x >> (i * 4)) & 0xFu) | (((hb >> i) & 1u) << 4);
+                const uint32_t q1 = ((w2.y >> (i * 4)) & 0xFu) | (((hb >> (i + 8)) & 1u) << 4);
+                As[k_base + i][col_st]     = (__uint_as_float(q0 | 0x4B000000u) - M) * sc;
+                As[k_base + 8 + i][col_st] = (__uint_as_float(q1 | 0x4B000000u) - M) * sc;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) As[k_base + i][col_st] = 0.0f;
+        }
     } else if constexpr (DTYPE == MXW_DTYPE_IQ3_300) {
         const uint32_t* is0_u32 = static_cast<const uint32_t*>(p0);
         const uint32_t* ksc = static_cast<const uint32_t*>(p1);
-        const uint32_t* s123 = meta16 ? ksc : reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(p2) + 512);
-        const int s_str = meta16 ? 4 : 3;
+        const uint32_t* s123 = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(p2) + 512);
         uint32_t w_is0 = 0u;
         uint32_t m_a = 0u, m_b = 0u;
         if (m_valid) {
             w_is0 = __ldg(&is0_u32[bi * 2 + half]);
-            if (half == 0) {
-                m_a = meta16 ? __ldg(&ksc[sb_idx * 4 + 3]) : __ldg(&ksc[sb_idx]);
-                m_b = __ldg(&s123[sb_idx * s_str + 0]);
+            if (meta16) {
+                const uint2* ksc2 = reinterpret_cast<const uint2*>(ksc);
+                const uint2 pair = __ldg(&ksc2[sb_idx * 2 + half]);
+                m_a = pair.x; // half=0: s1, half=1: s3
+                m_b = pair.y; // half=0: s2, half=1: ks
             } else {
-                m_a = __ldg(&s123[sb_idx * s_str + 1]);
-                m_b = __ldg(&s123[sb_idx * s_str + 2]);
+                if (half == 0) {
+                    m_a = __ldg(&ksc[sb_idx]);
+                    m_b = __ldg(&s123[sb_idx * 3 + 0]);
+                } else {
+                    m_a = __ldg(&s123[sb_idx * 3 + 1]);
+                    m_b = __ldg(&s123[sb_idx * 3 + 2]);
+                }
             }
         }
-        const uint32_t ks = __shfl_sync(0xffffffffu, m_a, lane & ~1);
-        const uint32_t s1_w = __shfl_sync(0xffffffffu, m_b, lane & ~1);
-        const uint32_t s2_w = __shfl_sync(0xffffffffu, m_a, lane | 1);
-        const uint32_t s3_w = __shfl_sync(0xffffffffu, m_b, lane | 1);
+        uint32_t ks, s1_w, s2_w, s3_w;
+        if (meta16) {
+            s1_w = __shfl_sync(0xffffffffu, m_a, lane & ~1);
+            s2_w = __shfl_sync(0xffffffffu, m_b, lane & ~1);
+            s3_w = __shfl_sync(0xffffffffu, m_a, lane | 1);
+            ks   = __shfl_sync(0xffffffffu, m_b, lane | 1);
+        } else {
+            ks   = __shfl_sync(0xffffffffu, m_a, lane & ~1);
+            s1_w = __shfl_sync(0xffffffffu, m_b, lane & ~1);
+            s2_w = __shfl_sync(0xffffffffu, m_a, lane | 1);
+            s3_w = __shfl_sync(0xffffffffu, m_b, lane | 1);
+        }
         if (m_valid) {
             const float sc = k32_subscale(ks, sub) * (1.0f / 127.0f);
             const int g_shift = sub * 8 + half * 4;
             const uint32_t s1 = s1_w >> g_shift;
             const uint32_t s2 = s2_w >> g_shift;
             const uint32_t s3 = s3_w >> g_shift;
-            const float M = 8388736.0f;
+            const int bank = lane & 3;
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t byte = (w_is0 >> (g * 8)) & 0xFFu;
-                const uint32_t u = smem_lut[byte & 0x7Fu];
-                float v0 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7440)) - M;
-                float v1 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7441)) - M;
-                float v2 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7442)) - M;
-                float v3 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7443)) - M;
-                v0 = __uint_as_float(__float_as_uint(v0) ^ ((byte & 0x80u) << 24));
+                const uint32_t u = smem_lut[((byte & 0x7Fu) << 2) | bank];
+                float v0 = __uint_as_float((u & 0x0000007Fu) | 0x4B000000u) - 8388608.0f;
+                float v1 = __uint_as_float((u & 0x00007F00u) | 0x47000000u) -   32768.0f;
+                float v2 = __uint_as_float((u & 0x007F0000u) | 0x43000000u) -     128.0f;
+                float v3 = __uint_as_float((u >> 24)         | 0x4B000000u) - 8388608.0f;
+                v0 = __uint_as_float(__float_as_uint(v0) ^ ((byte << 24) & 0x80000000u));
                 v1 = __uint_as_float(__float_as_uint(v1) ^ (((s1 >> g) & 1u) << 31));
                 v2 = __uint_as_float(__float_as_uint(v2) ^ (((s2 >> g) & 1u) << 31));
                 v3 = __uint_as_float(__float_as_uint(v3) ^ (((s3 >> g) & 1u) << 31));
@@ -3447,29 +3493,50 @@ __device__ __forceinline__ void dequant_16_to_As128(float (&As)[32][128],
     } else if constexpr (DTYPE == MXW_DTYPE_CF3_300) {
         const uint2* lo = static_cast<const uint2*>(p0);
         const uint32_t* ksc = static_cast<const uint32_t*>(p1);
-        const uint32_t* p2p = meta16 ? ksc : static_cast<const uint32_t*>(p2);
-        const int p_str = meta16 ? 4 : 3;
+        const uint32_t* p2p = static_cast<const uint32_t*>(p2);
         uint32_t w0_l = 0u, w1_l = 0u, m_a = 0u, m_b = 0u;
         if (m_valid) {
             if (half == 0) {
                 const uint2 w01 = __ldg(&lo[bi]);
                 w0_l = w01.x; w1_l = w01.y;
-                m_a = meta16 ? __ldg(&ksc[sb_idx * 4 + 3]) : __ldg(&ksc[sb_idx]);
-                m_b = (sub < 3) ? (__ldg(&p2p[sb_idx * p_str + sub]) & 0x00FFFFFFu) : __ldg(&p2p[sb_idx * p_str + 0]);
-            } else if (sub == 3) {
-                m_a = __ldg(&p2p[sb_idx * p_str + 1]);
-                m_b = __ldg(&p2p[sb_idx * p_str + 2]);
+            }
+            if (meta16) {
+                const uint2* ksc2 = reinterpret_cast<const uint2*>(ksc);
+                const uint2 pair = __ldg(&ksc2[sb_idx * 2 + half]);
+                m_a = pair.x; // half=0: p0, half=1: p2
+                m_b = pair.y; // half=0: p1, half=1: ks
+            } else {
+                if (half == 0) {
+                    m_a = __ldg(&ksc[sb_idx]);
+                    m_b = (sub < 3) ? (__ldg(&p2p[sb_idx * 3 + sub]) & 0x00FFFFFFu) : __ldg(&p2p[sb_idx * 3 + 0]);
+                } else if (sub == 3) {
+                    m_a = __ldg(&p2p[sb_idx * 3 + 1]);
+                    m_b = __ldg(&p2p[sb_idx * 3 + 2]);
+                }
             }
         }
         const uint32_t w0 = __shfl_sync(0xffffffffu, w0_l, lane & ~1);
         const uint32_t w1 = __shfl_sync(0xffffffffu, w1_l, lane & ~1);
-        const uint32_t ks = __shfl_sync(0xffffffffu, m_a,  lane & ~1);
-        const uint32_t p0w = __shfl_sync(0xffffffffu, m_b, lane & ~1);
-        const uint32_t p1w = __shfl_sync(0xffffffffu, m_a, lane | 1);
-        const uint32_t p2w = __shfl_sync(0xffffffffu, m_b, lane | 1);
+        uint32_t ks, p0w, p1w, p2w;
+        if (meta16) {
+            p0w = __shfl_sync(0xffffffffu, m_a, lane & ~1);
+            p1w = __shfl_sync(0xffffffffu, m_b, lane & ~1);
+            p2w = __shfl_sync(0xffffffffu, m_a, lane | 1);
+            ks  = __shfl_sync(0xffffffffu, m_b, lane | 1);
+        } else {
+            ks  = __shfl_sync(0xffffffffu, m_a, lane & ~1);
+            p0w = __shfl_sync(0xffffffffu, m_b, lane & ~1);
+            p1w = __shfl_sync(0xffffffffu, m_a, lane | 1);
+            p2w = __shfl_sync(0xffffffffu, m_b, lane | 1);
+        }
         if (m_valid) {
             const float sc = uf12_4x5_subscale(ks, sub) * MXW_CF3_INV_NORM;
-            const uint32_t w2_24 = (sub < 3) ? p0w : ((p0w >> 24) | ((p1w >> 16) & 0xFF00u) | ((p2w >> 8) & 0xFF0000u));
+            const uint32_t w2_24 = meta16
+                ? ((sub == 0) ? (p0w & 0x00FFFFFFu)
+                 : (sub == 1) ? (p1w & 0x00FFFFFFu)
+                 : (sub == 2) ? (p2w & 0x00FFFFFFu)
+                              : ((p0w >> 24) | ((p1w >> 16) & 0xFF00u) | ((p2w >> 8) & 0xFF0000u)))
+                : ((sub < 3) ? p0w : ((p0w >> 24) | ((p1w >> 16) & 0xFF00u) | ((p2w >> 8) & 0xFF0000u)));
             const uint32_t cw = w2_24 << 2;
             const uint32_t pw = w0 ^ w1 ^ cw;
             const uint32_t dw = cf3_300_build_D(w0, w1, pw);
@@ -3586,10 +3653,10 @@ k_gemm_v3_128x64(const void* p0, const void* p1, const void* p2,
                  const float* resid, int M, int N, int K, int x_stride, bool meta16 = false) {
     alignas(16) __shared__ float As[32][128]; // 16384 B
     alignas(16) __shared__ float Bs[32][64];  //  8192 B
-    __shared__ uint32_t smem_lut[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
+    __shared__ uint32_t smem_lut[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1][DTYPE == MXW_DTYPE_IQ3_300 ? 4 : 1];
 
     if constexpr (DTYPE == MXW_DTYPE_IQ3_300) {
-        init_smem_iq3_lut(smem_lut, p2);
+        init_smem_iq3_lut_rep(smem_lut, p2);
         __syncthreads();
     }
 
@@ -3642,7 +3709,7 @@ k_gemm_v3_128x64(const void* p0, const void* p1, const void* p2,
 #pragma unroll 1
     for (int kb = 0; kb < nb; ++kb) {
         dequant_16_to_As128<DTYPE>(As, p0, p1, p2, m_glob, m_valid, kb, nb,
-                                   half, lane, k_base, col_st, smem_lut, meta16);
+                                   half, lane, k_base, col_st, &smem_lut[0][0], meta16);
 
         Bs[k4 * 4 + 0][b_col0] = pf_x0.x; Bs[k4 * 4 + 1][b_col0] = pf_x0.y;
         Bs[k4 * 4 + 2][b_col0] = pf_x0.z; Bs[k4 * 4 + 3][b_col0] = pf_x0.w;
@@ -3753,12 +3820,12 @@ k_gemm_v3_gateup_swiglu_128x64(const void* gp0, const void* gp1, const void* gp2
                                int M, int N, int K, bool meta16 = false) {
     alignas(16) __shared__ float As[32][128]; // 16384 B (0..63 = gate, 64..127 = up)
     alignas(16) __shared__ float Bs[32][64];  //  8192 B
-    __shared__ uint32_t smem_lut_g[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
-    __shared__ uint32_t smem_lut_u[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1];
+    __shared__ uint32_t smem_lut_g[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1][DTYPE == MXW_DTYPE_IQ3_300 ? 4 : 1];
+    __shared__ uint32_t smem_lut_u[DTYPE == MXW_DTYPE_IQ3_300 ? 128 : 1][DTYPE == MXW_DTYPE_IQ3_300 ? 4 : 1];
 
     if constexpr (DTYPE == MXW_DTYPE_IQ3_300) {
-        init_smem_iq3_lut(smem_lut_g, gp2);
-        init_smem_iq3_lut(smem_lut_u, up2);
+        init_smem_iq3_lut_rep(smem_lut_g, gp2);
+        init_smem_iq3_lut_rep(smem_lut_u, up2);
         __syncthreads();
     }
 
@@ -3797,7 +3864,7 @@ k_gemm_v3_gateup_swiglu_128x64(const void* gp0, const void* gp1, const void* gp2
     const void* wp0 = is_up ? up0 : gp0;
     const void* wp1 = is_up ? up1 : gp1;
     const void* wp2 = is_up ? up2 : gp2;
-    const uint32_t* lut_ptr = is_up ? smem_lut_u : smem_lut_g;
+    const uint32_t* lut_ptr = is_up ? &smem_lut_u[0][0] : &smem_lut_g[0][0];
 
     const int k4        = tid & 7;
     const int n_base    = tid >> 3;
@@ -4090,6 +4157,7 @@ cudaError_t launch_gemm_v3_typed(const V3WeightView& w, const float* x, float* y
                                  const float* resid, int M, int N, int K, int x_stride, cudaStream_t st) {
     const int eff_xs = (x_stride > 0) ? x_stride : K;
     if constexpr (DTYPE == MXW_DTYPE_IQ3_300 || DTYPE == MXW_DTYPE_Q4_K32 ||
+                  DTYPE == MXW_DTYPE_Q5_K32 || DTYPE == MXW_DTYPE_Q5_S32_F16 ||
                   DTYPE == MXW_DTYPE_CF3_300 || DTYPE == MXW_DTYPE_CF3_K32) {
         if (N > 32) {
             const int grid_1d = ((M + 127) >> 7) * ((N + 63) >> 6);
@@ -4807,6 +4875,12 @@ int v3_kernels_check_attrs(bool verbose,
         {"gemm_v3_128x64_q4_k32",           (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q4_K32,    false, true>,          256,     0},
         {"gemm_v3_128x64_q4_k32_unaligned", (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q4_K32,    false, false>,         256,     0},
         {"gemm_v3_128x64_q4_k32_resid",     (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q4_K32,    true,  true>,          256,     0},
+        {"gemm_v3_128x64_q5_k32",           (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q5_K32,    false, true>,          256,     0},
+        {"gemm_v3_128x64_q5_k32_unaligned", (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q5_K32,    false, false>,         256,     0},
+        {"gemm_v3_128x64_q5_k32_resid",     (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q5_K32,    true,  true>,          256,     0},
+        {"gemm_v3_128x64_q5_s32_f16",       (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q5_S32_F16,false, true>,          256,     0},
+        {"gemm_v3_128x64_q5_s32_f16_unal",  (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q5_S32_F16,false, false>,         256,     0},
+        {"gemm_v3_128x64_q5_s32_f16_resid", (const void*)k_gemm_v3_128x64<MXW_DTYPE_Q5_S32_F16,true,  true>,          256,     0},
         {"gemm_v3_gateup_128x64_iq3",       (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_IQ3_300, true>,     256,     0},
         {"gemm_v3_gateup_128x64_iq3_unal",  (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_IQ3_300, false>,    256,     0},
         {"gemm_v3_gateup_128x64_cf3_300",   (const void*)k_gemm_v3_gateup_swiglu_128x64<MXW_DTYPE_CF3_300, true>,     256,     0},
