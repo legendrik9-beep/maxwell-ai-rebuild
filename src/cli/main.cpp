@@ -550,7 +550,7 @@ void print_stats(const mxw::InferenceEngine& engine,
     std::printf("\n[stats] prefill: %zu tok (%.2f ms, %.2f tok/s) | "
                 "decode: %zu tok (%.2f ms / %zu steps, %.2f tok/s) | "
                 "ctx: %u/%u | "
-                "arena: %.2f MiB (w=%.2f, kv=%.2f, act=%.2f MiB)\n",
+                "arena: %.2f MiB (w=%.2f, kv=%.2f, act=%.2f MiB)",
                 st.prefill_tokens, st.prefill_ms, prefill_tps,
                 st.generated_tokens, st.decode_ms, st.decode_steps, decode_tps,
                 current_pos, max_seq,
@@ -558,6 +558,10 @@ void print_stats(const mxw::InferenceEngine& engine,
                 bytes_to_mib(mem.weights_bytes),
                 bytes_to_mib(mem.kv_cache_bytes),
                 bytes_to_mib(mem.activations_bytes));
+    if (st.spec_drafted > 0) {
+        std::printf(" | drafts: %zu/%zu", st.spec_accepted, st.spec_drafted);
+    }
+    std::printf("\n");
     std::fflush(stdout);
 }
 
@@ -909,8 +913,12 @@ bool run_turn(mxw::InferenceEngine& engine,
         int n_draft = 0;
         if (specdec_active && state.current_pos + 4u < opts.max_seq && remaining >= 2u) {
             const int max_d = static_cast<int>((remaining - 1u < 3u) ? (remaining - 1u) : 3u);
-            n_draft = drafter.draft_next(pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts,
-                                         /*high_verify_cost=*/is_qwen35);
+            if (is_qwen35 && engine.backend_kind() == mxw::BackendKind::CUDA) {
+                n_draft = engine.draft_tokens(pending_tok, max_d, accept_streak, drafts);
+            } else {
+                n_draft = drafter.draft_next(pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts,
+                                             /*high_verify_cost=*/is_qwen35);
+            }
         }
 
         if (n_draft >= 1) {
@@ -980,7 +988,7 @@ bool run_turn(mxw::InferenceEngine& engine,
             }
             state.current_pos += static_cast<uint32_t>(n_commit);
             st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-            st.decode_steps += static_cast<size_t>(n_commit);
+            ++st.decode_steps;
             ++st.spec_rounds;
             st.spec_drafted += static_cast<size_t>(n_draft);
             st.spec_accepted += static_cast<size_t>(accepted);
@@ -2221,9 +2229,11 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
             if (rem >= 2u) {
                 const int max_d = static_cast<int>((rem - 1u < 3u) ? (rem - 1u) : 3u);
                 uint32_t drafts[mxw::PromptLookupDrafter::kMaxDrafts];
-                const int n_draft = drafter.draft_next(
-                    pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts,
-                    /*high_verify_cost=*/is_qwen35);
+                const int n_draft = (is_qwen35 && engine.backend_kind() == mxw::BackendKind::CUDA)
+                                        ? engine.draft_tokens(pending_tok, max_d, accept_streak, drafts)
+                                        : drafter.draft_next(
+                                              pending_tok, stop_tokens, max_d, accept_streak, greedy_like, drafts,
+                                              /*high_verify_cost=*/is_qwen35);
 
                 if (n_draft >= 1) {
                     const int B = n_draft + 1;
@@ -2305,7 +2315,7 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
                     }
                     state.current_pos += static_cast<uint32_t>(n_commit);
                     st.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    st.decode_steps += static_cast<size_t>(n_commit);
+                    ++st.decode_steps;
                     ++st.spec_rounds;
                     st.spec_drafted += static_cast<size_t>(n_draft);
                     st.spec_accepted += static_cast<size_t>(accepted);

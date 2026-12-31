@@ -248,6 +248,42 @@ cudaError_t attention_prefill_d256_f32_v3(const float* q,
                                           cudaStream_t st = 0);
 
 // ============================================================================
+// Part B.5: GPU-Resident Hybrid SpecDec Drafter (Suffix-Scan + 4-Way MXNG)
+// ============================================================================
+static constexpr uint32_t kMxngMagic       = 0x474E584Du; // "MXNG"
+static constexpr uint32_t kMxngVersion     = 1u;
+static constexpr uint32_t kMxngNumBuckets  = 131072u;     // 2^17
+static constexpr uint32_t kMxngWays        = 4u;
+static constexpr size_t   kMxngHeaderBytes = 64u;
+static constexpr size_t   kMxngTableBytes  = static_cast<size_t>(kMxngNumBuckets) * kMxngWays * sizeof(uint2); // 4,194,304 B
+static constexpr size_t   kMxngFileBytes   = kMxngHeaderBytes + kMxngTableBytes;                               // 4,194,368 B
+
+struct MxngHeader {
+    uint32_t magic;        // kMxngMagic ("MXNG")
+    uint32_t version;      // 1
+    uint32_t vocab_size;   // 248320
+    uint32_t active_vocab; // 248070
+    uint32_t num_buckets;  // 131072
+    uint32_t ways;         // 4
+    uint32_t min_order;    // 2
+    uint32_t max_order;    // 5
+    uint32_t reserved[8];  // 0
+};
+static_assert(sizeof(MxngHeader) == kMxngHeaderBytes, "MxngHeader must be 64 bytes");
+
+cudaError_t specdec_draft_gpu_v3(const uint32_t* d_hist,
+                                 uint32_t hist_start,
+                                 uint32_t hist_len,
+                                 uint32_t next_tok,
+                                 const uint2* d_ngram_buckets,
+                                 uint32_t num_buckets_mask,
+                                 uint32_t active_vocab,
+                                 int max_draft,
+                                 int accept_streak,
+                                 uint32_t* d_out,
+                                 cudaStream_t st = 0);
+
+// ============================================================================
 // Part C: Kernel Attributes, Spill & Occupancy Verification
 // ============================================================================
 int qwen35_kernels_check_attrs(bool verbose,

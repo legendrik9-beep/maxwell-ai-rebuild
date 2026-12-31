@@ -1192,6 +1192,105 @@ void bench_k620() {
     std::printf("  PASS [4]\n");
 }
 
+void test_specdec_draft_gpu() {
+    std::printf("[5] GPU-Resident Hybrid SpecDec Drafter (Stage 1 Suffix + Stage 2 MXNG)...\n");
+
+    auto host_mix64 = [](uint32_t order, const uint32_t* ctx, uint32_t num_buckets,
+                         uint32_t& out_bucket, uint32_t& out_fp) {
+        uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(order) * 0xBF58476D1CE4E5B9ULL);
+        for (uint32_t i = 0; i < order; ++i) {
+            h ^= static_cast<uint64_t>(ctx[i]) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            h *= 0x94D049BB133111EBULL;
+            h ^= (h >> 31);
+        }
+        out_bucket = static_cast<uint32_t>(h) & (num_buckets - 1u);
+        out_fp     = static_cast<uint32_t>(h >> 32) | 1u;
+    };
+
+    const uint32_t active_vocab = 248070u;
+    const uint32_t num_buckets  = 1024u;
+    const uint32_t mask         = num_buckets - 1u;
+
+    uint32_t* d_hist = nullptr;
+    uint32_t* d_out  = nullptr;
+    uint2*    d_ng   = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_hist, 64u * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out,  4u  * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ng,   num_buckets * 4u * sizeof(uint2)));
+
+    // 1. Stage 1: Suffix match (len=3, most recent wins)
+    // History: [10, 20, 30, 100, 101, 102, 10, 20, 30, 200, 201, 202, 10, 20] + next_tok=30
+    const uint32_t h_hist1[] = {10, 20, 30, 100, 101, 102, 10, 20, 30, 200, 201, 202, 10, 20};
+    CUDA_CHECK(cudaMemcpy(d_hist, h_hist1, sizeof(h_hist1), cudaMemcpyHostToDevice));
+    uint32_t h_out[4] = {0, 0, 0, 0};
+
+    CUDA_CHECK(mxw_cuda::specdec_draft_gpu_v3(d_hist, 0, 14, 30, nullptr, 0, active_vocab, 3, 0, d_out));
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(h_out[0] == 3 && h_out[1] == 200 && h_out[2] == 201 && h_out[3] == 202,
+               "Stage 1 len=3 recent match failed: nd=%u [%u,%u,%u]", h_out[0], h_out[1], h_out[2], h_out[3]);
+
+    // Stage 1: len=2 gated by accept_streak
+    const uint32_t h_hist2[] = {50, 60, 777, 888, 99, 50};
+    CUDA_CHECK(cudaMemcpy(d_hist, h_hist2, sizeof(h_hist2), cudaMemcpyHostToDevice));
+    CUDA_CHECK(mxw_cuda::specdec_draft_gpu_v3(d_hist, 0, 6, 60, nullptr, 0, active_vocab, 3, 0, d_out));
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(h_out[0] == 0, "Stage 1 len=2 should be gated when accept_streak=0, got nd=%u", h_out[0]);
+
+    CUDA_CHECK(mxw_cuda::specdec_draft_gpu_v3(d_hist, 0, 6, 60, nullptr, 0, active_vocab, 2, 1, d_out));
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(h_out[0] == 2 && h_out[1] == 777 && h_out[2] == 888,
+               "Stage 1 len=2 with accept_streak=1 failed: nd=%u [%u,%u]", h_out[0], h_out[1], h_out[2]);
+
+    // 2. Stage 2: MXNG 4-order lookup + confidence gating
+    std::vector<uint2> h_ng(num_buckets * 4u, make_uint2(0u, 0u));
+    auto insert_ng = [&](uint32_t order, const uint32_t* ctx, uint32_t tok, uint32_t conf) {
+        uint32_t b = 0, fp = 0;
+        host_mix64(order, ctx, num_buckets, b, fp);
+        uint32_t val = (tok & 0x3FFFFu) | ((conf & 0xFFu) << 18) | ((order & 0x7u) << 26);
+        for (uint32_t w = 0; w < 4u; ++w) {
+            if (h_ng[b * 4u + w].x == 0u) {
+                h_ng[b * 4u + w] = make_uint2(fp, val);
+                return;
+            }
+        }
+    };
+
+    // Context: [1001, 1002, 1003, 1004] + next_tok=1005
+    // Insert order=2 (1004,1005 -> 5000, conf=200) and order=4 (1002,1003,1004,1005 -> 6000, conf=220)
+    // Higher order (4) must win -> tok0 = 6000!
+    // Chain (order >= 3): (1004, 1005, 6000) -> 6001 (conf=200 >= 191)
+    // Stage 2 is capped at 2 drafts (B <= 3).
+    const uint32_t c_o2[] = {1004, 1005};
+    const uint32_t c_o4[] = {1002, 1003, 1004, 1005};
+    const uint32_t c_d1[] = {1004, 1005, 6000};
+    const uint32_t c_low[] = {2000, 2001, 2002};
+    insert_ng(2, c_o2, 5000, 200);
+    insert_ng(4, c_o4, 6000, 220);
+    insert_ng(3, c_d1, 6001, 200);
+    insert_ng(3, c_low, 7000, 165); // below 166 threshold -> must be rejected
+
+    CUDA_CHECK(cudaMemcpy(d_ng, h_ng.data(), h_ng.size() * sizeof(uint2), cudaMemcpyHostToDevice));
+
+    const uint32_t h_hist3[] = {1001, 1002, 1003, 1004};
+    CUDA_CHECK(cudaMemcpy(d_hist, h_hist3, sizeof(h_hist3), cudaMemcpyHostToDevice));
+    CUDA_CHECK(mxw_cuda::specdec_draft_gpu_v3(d_hist, 0, 4, 1005, d_ng, mask, active_vocab, 3, 0, d_out));
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(h_out[0] == 2 && h_out[1] == 6000 && h_out[2] == 6001,
+               "Stage 2 MXNG 2-draft chain failed: nd=%u [%u,%u]", h_out[0], h_out[1], h_out[2]);
+
+    // Low confidence rejection (conf0 = 165 < 166)
+    const uint32_t h_hist4[] = {2000, 2001};
+    CUDA_CHECK(cudaMemcpy(d_hist, h_hist4, sizeof(h_hist4), cudaMemcpyHostToDevice));
+    CUDA_CHECK(mxw_cuda::specdec_draft_gpu_v3(d_hist, 0, 2, 2002, d_ng, mask, active_vocab, 3, 0, d_out));
+    CUDA_CHECK(cudaMemcpy(h_out, d_out, sizeof(h_out), cudaMemcpyDeviceToHost));
+    CHECK_TRUE(h_out[0] == 0, "Stage 2 low-conf (165) should be rejected, got nd=%u", h_out[0]);
+
+    cudaFree(d_hist);
+    cudaFree(d_out);
+    cudaFree(d_ng);
+    std::printf("  PASS [5]\n");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -1201,6 +1300,7 @@ int main() {
     test_deltanet_recurrence();
     test_d256_attention();
     bench_k620();
+    test_specdec_draft_gpu();
     std::printf("\nALL QWEN3.5 CUDA OPS TESTS & K620 BENCHMARKS PASSED!\n");
     return 0;
 }

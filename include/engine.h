@@ -171,6 +171,16 @@ public:
         if (err) *err = "forward_verify_logits not supported";
         return false;
     }
+
+    /* GPU-resident hybrid speculative drafter (Stage 1 history suffix-scan + Stage 2 VRAM MXNG).
+     * Returns number of drafted tokens (0..max_draft) written to out_drafts[0..nd-1]. */
+    virtual int draft_tokens(uint32_t next_tok,
+                             int max_draft,
+                             int accept_streak,
+                             uint32_t* out_drafts) {
+        (void)next_tok; (void)max_draft; (void)accept_streak; (void)out_drafts;
+        return 0;
+    }
 };
 
 /* Backend factory functions. */
