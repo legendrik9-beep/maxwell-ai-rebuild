@@ -1749,6 +1749,11 @@ public:
         if (!impl_) { set_err(err, "engine not loaded"); return false; }
         return impl_->forward_verify_logits(tokens, B, pos, host_logits_out, err);
     }
+    int draft_tokens(uint32_t next_tok, int max_draft, int accept_streak,
+                     uint32_t* out_drafts) override {
+        if (!impl_) return 0;
+        return impl_->draft_tokens(next_tok, max_draft, accept_streak, out_drafts);
+    }
 
 private:
     std::unique_ptr<InferenceEngine> impl_;

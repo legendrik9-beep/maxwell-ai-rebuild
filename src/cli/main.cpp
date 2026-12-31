@@ -543,8 +543,8 @@ void print_stats(const mxw::InferenceEngine& engine,
     const double prefill_tps = (st.valid && st.prefill_ms > 0.0)
                                    ? (static_cast<double>(st.prefill_tokens) * 1000.0 / st.prefill_ms)
                                    : 0.0;
-    const double decode_tps = (st.valid && st.decode_steps > 0 && st.decode_ms > 0.0)
-                                  ? (static_cast<double>(st.decode_steps) * 1000.0 / st.decode_ms)
+    const double decode_tps = (st.valid && st.generated_tokens > 0 && st.decode_ms > 0.0)
+                                  ? (static_cast<double>(st.generated_tokens) * 1000.0 / st.decode_ms)
                                   : 0.0;
 
     std::printf("\n[stats] prefill: %zu tok (%.2f ms, %.2f tok/s) | "
@@ -2577,8 +2577,8 @@ void run_stdio_json_turn(mxw::InferenceEngine& engine,
     const double prefill_tps = (st.prefill_ms > 0.0)
                                    ? (static_cast<double>(st.prefill_tokens) * 1000.0 / st.prefill_ms)
                                    : 0.0;
-    const double decode_tps = (st.decode_steps > 0 && st.decode_ms > 0.0)
-                                  ? (static_cast<double>(st.decode_steps) * 1000.0 / st.decode_ms)
+    const double decode_tps = (st.generated_tokens > 0 && st.decode_ms > 0.0)
+                                  ? (static_cast<double>(st.generated_tokens) * 1000.0 / st.decode_ms)
                                   : 0.0;
 
     char tail[448];
